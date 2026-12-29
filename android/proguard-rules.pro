@@ -1,0 +1,12 @@
+-dontoptimize
+-dontwarn **
+-keep public class com.socialwhisper.voiceoverflow.MainActivity { *; }
+-keep public class com.socialwhisper.voiceoverflow.ShareProvider { *; }
+-keep class **.R { *; }
+-keep class **.R$* { *; }
+-keepattributes Signature,Exceptions,InnerClasses,EnclosingMethod
+# Internal ear (Vosk + JNA): native/JNI entry points must keep names
+-keep class org.vosk.** { *; }
+-keep class com.sun.jna.** { *; }
+-keep class com.socialwhisper.voiceoverflow.InternalEar { *; }
+-keep class com.socialwhisper.voiceoverflow.WhisperEar { *; }

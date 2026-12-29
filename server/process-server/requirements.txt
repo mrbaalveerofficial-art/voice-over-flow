@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+python-multipart
+faster-whisper
+silero-vad
+onnxruntime
+audiosronnx
+rapidfuzz
+unidecode
+soundfile
+numpy

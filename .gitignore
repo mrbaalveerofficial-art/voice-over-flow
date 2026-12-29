@@ -1,0 +1,43 @@
+# --- Secrets: NEVER commit ---
+*.keystore
+*.jks
+keystore-password.txt
+*password*.txt
+.env
+.env.*
+!.env.example
+*secret*
+*credentials*
+google-*-client-id.txt
+local.properties
+
+# --- Build output ---
+build/
+*.apk
+*.aab
+*.dex
+*.class
+.gradle/
+captures/
+
+# --- Large binaries: GitHub Releases / Git LFS, not git history ---
+android/assets/model/*.bin
+android/assets/model/*.zip
+*.so
+*.jar
+*.aar
+
+# --- Python server ---
+__pycache__/
+*.pyc
+.venv/
+venv/
+outputs/
+
+# --- IDE / OS ---
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+*.log

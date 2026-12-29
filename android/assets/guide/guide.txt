@@ -1,0 +1,30 @@
+## Getting started
+Paste your script, lock it, speak line by line. The app checks every line and joins perfect takes into one ready voice-over.
+
+## Hold and Tap mic
+Hold mode: press and hold the big round mic, speak, release to check. Tap mode: tap once to start, tap again to stop. Switch with the Hold/Tap buttons above the mic.
+
+## Line suno
+Tap Line suno beside the mic to hear the line before speaking. Mic tap stops the voice instantly.
+
+## Internet rule
+The app opens offline, but locking a script, final enhance and download need internet approval from the server, because ads need internet.
+
+## Noise and silence
+Takes stay raw while recording. Only at the end the app analyses the whole audio, enhances it, and cuts silence naturally.
+
+## Gemini free key
+Home card opens Google AI Studio with your same Gmail. Create the free key, copy it, come back, paste and test.
+
+## AI Assistant
+Ask by voice or text for hooks, titles and line help. With a Gemini key it answers smartly in Hindi.
+
+## Founder control
+Only the founder Gmail sees PIN and Owner Control: maintenance, users, premium, managers, ads, support inbox, audit.
+
+## Fresh account
+Every new user gets a fresh empty account. Your scripts and recordings stay only in your account.
+
+## Privacy
+Microphone is used only to record your voice when you tap record, never in background. Voice Over Flow by Social Whisper.
+

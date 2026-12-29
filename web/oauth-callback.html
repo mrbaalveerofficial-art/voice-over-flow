@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Voice Over Flow — Google Sign-In</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#0B1226;color:#eef2ff;margin:0;padding:48px 20px;text-align:center}
+h1{font-size:30px;margin:0 0 6px}
+p{max-width:520px;margin:12px auto;line-height:1.6;color:#c7d2fe}
+.big{font-size:22px;font-weight:700;color:#eef2ff}
+.btn{display:inline-block;margin-top:22px;background:#22d3ee;color:#06222b;font-weight:700;font-size:18px;padding:16px 28px;border-radius:16px;text-decoration:none}
+.small{font-size:14px;color:#9fb3d9}
+</style>
+</head>
+<body>
+<h1>Voice Over Flow</h1>
+<p><strong>by Social Whisper</strong></p>
+<p class="big" id="msg">Sign-in complete. Now go back to the Voice Over Flow app.<br>साइन-इन पूरा हो गया। अब वॉइस ओवर फ्लो ऐप में वापस जाओ।</p>
+<a class="btn" id="open" href="#">Open Voice Over Flow / ऐप खोलो</a>
+<p class="small">The app will finish sign-in by itself when you return to it. The button above is only a shortcut.<br>ऐप में वापस जाते ही साइन-इन अपने आप पूरा हो जाएगा। ऊपर वाला बटन सिर्फ़ शॉर्टकट है।</p>
+<script>
+(function () {
+  var q = new URLSearchParams(window.location.search);
+  var code = q.get('code') || '';
+  var state = q.get('state') || '';
+  var error = q.get('error') || '';
+  if (!code && !error) error = 'no_code_returned';
+  // Store the result on the server; the app polls for it. No deep link needed.
+  try {
+    fetch('/api/oauth-callback-store', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: code || null, state: state, error: error === 'no_code_returned' && code ? null : (error || null) })
+    }).catch(function () {});
+  } catch (e) {}
+  var params = new URLSearchParams();
+  if (code) params.set('code', code);
+  if (state) params.set('state', state);
+  if (error) params.set('error', error);
+  var deep = 'com.socialwhisper.voiceoverflow://oauth2redirect?' + params.toString();
+  document.getElementById('open').setAttribute('href', deep);
+  if (error && !code) {
+    document.getElementById('msg').innerHTML =
+      'Google sign-in did not finish. Go back to the Voice Over Flow app and try again.<br>' +
+      'गूगल साइन-इन पूरा नहीं हुआ। वॉइस ओवर फ्लो ऐप में वापस जाकर फिर कोशिश करो।';
+  }
+  // No auto-redirect: custom-scheme redirects are blocked in Chrome.
+})();
+</script>
+</body>
+</html>

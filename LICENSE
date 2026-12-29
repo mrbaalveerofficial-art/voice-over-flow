@@ -1,0 +1,18 @@
+Voice Over Flow — Proprietary License
+
+Copyright (c) 2026 Social Whisper. All rights reserved.
+
+This software and its source code are the proprietary property of
+Social Whisper (founder: Bilal Khan). No part of this repository may be
+copied, modified, distributed, sublicensed, sold, or used to create
+derivative works without prior written permission from Social Whisper.
+
+Viewing this repository (if access was granted to you) does not grant any
+license to use the code.
+
+Third-party components bundled or referenced by this project remain under
+their own licenses, including but not limited to:
+- Noto fonts — SIL Open Font License 1.1
+- whisper.cpp — MIT License
+- Vosk / vosk-android — Apache License 2.0
+- JNA — Apache License 2.0 / LGPL (used under Apache-2.0)
