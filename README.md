@@ -13,7 +13,7 @@ By **Social Whisper** · Founded by **Bilal Khan**
 ![Min SDK](https://img.shields.io/badge/minSdk-24-0A1122?style=for-the-badge)
 ![Target SDK](https://img.shields.io/badge/targetSdk-34-0A1122?style=for-the-badge)
 ![Languages](https://img.shields.io/badge/UI_languages-14-00B4D8?style=for-the-badge)
-![License](https://img.shields.io/badge/license-Proprietary-red?style=for-the-badge)
+![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=for-the-badge)
 
 </div>
 
@@ -68,7 +68,7 @@ voice-over-flow/
 ├── CHANGELOG.md
 ├── CONTRIBUTING.md
 ├── SECURITY.md
-├── LICENSE             # Proprietary — all rights reserved
+├── LICENSE             # Apache License 2.0
 └── README.md
 ```
 
@@ -108,8 +108,8 @@ Displayed version stays **1.0** until the founder raises it; internal `versionCo
 
 ## License
 
-Proprietary software. Copyright © 2026 Social Whisper. All rights reserved.
-See [LICENSE](LICENSE). Third-party components keep their own licenses
+Licensed under the **Apache License, Version 2.0**. Copyright © 2026 Social Whisper (Bilal Khan).
+See [LICENSE](LICENSE) and [NOTICE](NOTICE). Third-party components keep their own licenses
 (Noto fonts — SIL OFL 1.1; whisper.cpp / Vosk / JNA — Apache-2.0 family; see `android/ASSETS.md`).
 
 ## Support

@@ -1,7 +1,7 @@
 # Contributing
 
-Voice Over Flow is a proprietary product of Social Whisper. This repository is private;
-contributions are by invitation from the founder only.
+Voice Over Flow is an open-source project by Social Whisper, licensed under Apache-2.0.
+Contributions are welcome via issues and pull requests; the founder reviews and merges.
 
 ## Rules for invited contributors
 1. Never commit secrets: keystore, passwords, API keys, client secrets, `.env` files. See `.gitignore` and `SECURITY.md`.

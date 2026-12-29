@@ -1,0 +1,10 @@
+Voice Over Flow
+Copyright 2026 Social Whisper (Bilal Khan)
+
+Licensed under the Apache License, Version 2.0.
+
+Third-party components keep their own licenses, including:
+- Noto fonts — SIL Open Font License 1.1
+- whisper.cpp — MIT License
+- Vosk / vosk-android — Apache License 2.0
+- JNA — Apache License 2.0 / LGPL (used under Apache-2.0)

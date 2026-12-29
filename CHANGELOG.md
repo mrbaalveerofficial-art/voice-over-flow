@@ -4,6 +4,8 @@ All notable changes to Voice Over Flow are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/). Displayed version stays 1.0 until the founder raises it; internal versionCode is noted per build.
 
 ## [Unreleased]
+### Changed
+- License changed to Apache-2.0 (open source) by founder decision; repository made public.
 ### Added
 - Professional repository structure (android / server / web / docs), README, templates, security & contributing notes.
 
