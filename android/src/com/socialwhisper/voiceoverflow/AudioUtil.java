@@ -42,18 +42,25 @@ public final class AudioUtil {
         b[off] = (byte) v; b[off + 1] = (byte) (v >> 8);
     }
 
-    /** Returns PCM bytes of a WAV written by writeWav (44-byte header).
-     *  Single allocation: header is skipped, PCM read straight into place. */
+    /** Returns PCM bytes of a WAV file (parses chunks properly). */
     public static byte[] readPcm(File wav) throws IOException {
-        long dataLen = Math.max(0, wav.length() - 44);
-        if (dataLen == 0) return new byte[0];
+        if (wav == null || !wav.exists()) return new byte[0];
+        WavInfo w = parseWav(wav);
+        long start = w.valid ? w.dataOffset : (wav.length() > 44 && isWavHeader(wav) ? 44 : 0);
+        long dataLen = w.valid ? w.dataLength : Math.max(0, wav.length() - start);
+        if (dataLen <= 0) return new byte[0];
+        if (dataLen > Integer.MAX_VALUE - 8) throw new IOException("WAV too large for memory read");
         byte[] pcm = new byte[(int) dataLen];
         try (FileInputStream fis = new FileInputStream(wav)) {
             long skipped = 0;
-            while (skipped < 44) {
-                long n = fis.skip(44 - skipped);
-                if (n <= 0) break;
-                skipped += n;
+            while (skipped < start) {
+                long n = fis.skip(start - skipped);
+                if (n <= 0) {
+                    if (fis.read() < 0) return new byte[0];
+                    skipped++;
+                } else {
+                    skipped += n;
+                }
             }
             int read = 0;
             while (read < pcm.length) {
@@ -68,18 +75,52 @@ public final class AudioUtil {
         }
     }
 
+    private static boolean isWavHeader(File f) {
+        try (FileInputStream fis = new FileInputStream(f)) {
+            byte[] h = new byte[12];
+            if (fis.read(h) < 12) return false;
+            return "RIFF".equals(new String(h, 0, 4, "US-ASCII"))
+                    && "WAVE".equals(new String(h, 8, 4, "US-ASCII"));
+        } catch (Exception e) { return false; }
+    }
+
     /** Stream a raw PCM temp file into a WAV without loading it into RAM. */
     public static void writeWavFromPcmFile(File out, File rawPcm) throws IOException {
-        long dataLen = rawPcm == null ? 0 : rawPcm.length();
-        try (FileOutputStream fos = new FileOutputStream(out)) {
-            writeHeader(fos, (int) dataLen);
-            if (rawPcm != null && rawPcm.exists()) {
-                try (FileInputStream fis = new FileInputStream(rawPcm)) {
-                    byte[] buf = new byte[8192];
-                    int r;
-                    while ((r = fis.read(buf)) > 0) fos.write(buf, 0, r);
+        if (out == null) throw new IOException("Output file is null");
+        long dataLen = (rawPcm != null && rawPcm.exists()) ? rawPcm.length() : 0;
+        dataLen -= (dataLen % 2); // keep 16-bit frame alignment
+        if (dataLen > 0x7FFFFFD0L) throw new IOException("Audio exceeds 2 GiB WAV limit");
+        File dir = out.getParentFile();
+        if (dir != null) dir.mkdirs();
+        File tmp = File.createTempFile(out.getName() + ".", ".wav.tmp", dir);
+        boolean ok = false;
+        try {
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                writeHeader(fos, (int) dataLen);
+                if (rawPcm != null && rawPcm.exists() && dataLen > 0) {
+                    try (FileInputStream fis = new FileInputStream(rawPcm)) {
+                        byte[] buf = new byte[8192];
+                        long rem = dataLen;
+                        while (rem > 0) {
+                            int r = fis.read(buf, 0, (int) Math.min(buf.length, rem));
+                            if (r <= 0) break;
+                            fos.write(buf, 0, r);
+                            rem -= r;
+                        }
+                    }
                 }
             }
+            if (out.exists()) out.delete();
+            if (!tmp.renameTo(out)) {
+                try (FileInputStream in = new FileInputStream(tmp);
+                     FileOutputStream fos = new FileOutputStream(out)) {
+                    byte[] buf = new byte[8192]; int r;
+                    while ((r = in.read(buf)) > 0) fos.write(buf, 0, r);
+                }
+            }
+            ok = true;
+        } finally {
+            if (!ok || tmp.exists()) tmp.delete();
         }
     }
 
@@ -114,7 +155,7 @@ public final class AudioUtil {
         if (peak == 0) return pcm;
         double target = 32767 * 0.89;
         double gain = Math.min(target / peak, 4.0);
-        if (gain <= 1.01) return pcm;
+        if (gain > 0.99 && gain <= 1.01) return pcm;
         byte[] out = new byte[pcm.length];
         for (int i = 0; i < frames; i++) {
             int v = (int) Math.round(sample(pcm, i) * gain);
@@ -127,66 +168,87 @@ public final class AudioUtil {
 
     /**
      * Final enhance + merge, only at the end: trim each take's excess edge
-     * silence, lift loudness, join with natural ~260 ms gaps. Never speeds up.
+     * silence, lift loudness, join with natural ~260 ms gaps. Atomic temp output.
      */
     public static void mergeFinal(List<File> takes, File out) throws IOException {
-        // Streaming merge: two chunked passes per take (trim/peak scan, then
-        // copy with gain). Whole takes / whole merge never sit in RAM, so a
-        // long voice-over uses a fixed ~16 KB working set on the phone.
         int gapFrames = SAMPLE_RATE * 260 / 1000;
-        File tmp = new File(out.getParentFile(), out.getName() + ".tmp");
+        File dir = out.getParentFile();
+        if (dir != null) dir.mkdirs();
+        File bodyTmp = File.createTempFile(out.getName() + ".", ".body.tmp", dir);
+        File wavTmp = File.createTempFile(out.getName() + ".", ".wav.tmp", dir);
         long total = 0;
         boolean first = true;
         byte[] silence = new byte[8192];
-        try (FileOutputStream fos = new FileOutputStream(tmp)) {
-            for (File t : takes) {
-                if (t == null || !t.exists()) continue;
-                long frames = Math.max(0, (t.length() - 44) / 2);
-                if (frames == 0) continue;
-                long[] bounds = trimBounds(t, frames);
-                long from = bounds[0], to = bounds[1];
-                if (to < from) continue;
-                int peak = peakInRange(t, from, to);
-                double gain = 1.0;
-                if (peak > 0) {
-                    double target = 32767 * 0.89;
-                    gain = Math.min(target / peak, 4.0);
-                    if (gain <= 1.01) gain = 1.0;
-                }
-                if (!first) {
-                    long gapBytes = gapFrames * 2L;
-                    while (gapBytes > 0) {
-                        int n = (int) Math.min(silence.length, gapBytes);
-                        fos.write(silence, 0, n);
-                        gapBytes -= n;
-                        total += n;
+        try {
+            try (FileOutputStream fos = new FileOutputStream(bodyTmp)) {
+                for (File t : takes) {
+                    if (t == null || !t.exists()) continue;
+                    WavInfo wi = parseWav(t);
+                    long dataOff = wi.valid ? wi.dataOffset : 44;
+                    long frames = wi.valid ? wi.dataLength / 2 : Math.max(0, (t.length() - 44) / 2);
+                    if (frames <= 0) continue;
+                    long[] bounds = trimBounds(t, dataOff, frames);
+                    long from = bounds[0], to = bounds[1];
+                    if (to < from) continue;
+                    int peak = peakInRange(t, dataOff, from, to);
+                    double gain = 1.0;
+                    if (peak > 0) {
+                        double target = 32767 * 0.89;
+                        gain = Math.min(target / peak, 4.0);
+                        if (gain > 0.99 && gain <= 1.01) gain = 1.0;
                     }
+                    if (!first) {
+                        long gapBytes = gapFrames * 2L;
+                        while (gapBytes > 0) {
+                            int n = (int) Math.min(silence.length, gapBytes);
+                            fos.write(silence, 0, n);
+                            gapBytes -= n;
+                            total += n;
+                        }
+                    }
+                    total += copyRangeWithGain(t, dataOff, from, to, gain, fos);
+                    first = false;
                 }
-                total += copyRangeWithGain(t, from, to, gain, fos);
-                first = false;
             }
-        }
-        try (FileOutputStream fos = new FileOutputStream(out);
-             FileInputStream fis = new FileInputStream(tmp)) {
-            writeHeader(fos, (int) total);
-            byte[] buf = new byte[8192];
-            int r;
-            while ((r = fis.read(buf)) > 0) fos.write(buf, 0, r);
+            if (total > 0x7FFFFFD0L) throw new IOException("Merged WAV exceeds 2 GiB limit");
+            try (FileOutputStream fos = new FileOutputStream(wavTmp);
+                 FileInputStream fis = new FileInputStream(bodyTmp)) {
+                writeHeader(fos, (int) total);
+                byte[] buf = new byte[8192];
+                int r;
+                while ((r = fis.read(buf)) > 0) fos.write(buf, 0, r);
+            }
+            if (out.exists()) out.delete();
+            if (!wavTmp.renameTo(out)) {
+                try (FileInputStream in = new FileInputStream(wavTmp);
+                     FileOutputStream fos = new FileOutputStream(out)) {
+                    byte[] buf = new byte[8192]; int r;
+                    while ((r = in.read(buf)) > 0) fos.write(buf, 0, r);
+                }
+            }
         } finally {
-            tmp.delete();
+            bodyTmp.delete();
+            wavTmp.delete();
         }
     }
 
-    /** First/last non-silent frame (60 ms pad kept), chunked scan. */
-    private static long[] trimBounds(File wav, long frames) throws IOException {
+    /** First/last non-silent frame (60 ms pad kept), odd-byte-safe chunked scan. */
+    private static long[] trimBounds(File wav, long dataOffset, long frames) throws IOException {
         int threshold = 350;
         long first = -1, last = -1, idx = 0;
         try (RandomAccessFile raf = new RandomAccessFile(wav, "r")) {
-            raf.seek(44);
+            raf.seek(dataOffset);
+            long rem = frames * 2L;
             byte[] buf = new byte[8192];
-            int r;
-            while ((r = raf.read(buf)) > 0) {
-                for (int i = 0; i + 1 < r; i += 2) {
+            int carryLen = 0;
+            while (rem > 0) {
+                int want = (int) Math.min(buf.length - carryLen, rem);
+                int r = raf.read(buf, carryLen, want);
+                if (r <= 0) break;
+                rem -= r;
+                int avail = carryLen + r;
+                int even = avail & ~1;
+                for (int i = 0; i < even; i += 2) {
                     int v = (buf[i] & 0xFF) | (buf[i + 1] << 8);
                     if (Math.abs(v) >= threshold) {
                         if (first < 0) first = idx;
@@ -194,6 +256,7 @@ public final class AudioUtil {
                     }
                     idx++;
                 }
+                if (avail > even) { buf[0] = buf[even]; carryLen = 1; } else carryLen = 0;
             }
         }
         if (first < 0) return new long[]{0, frames - 1}; // all quiet: keep
@@ -202,38 +265,46 @@ public final class AudioUtil {
                 Math.min(frames - 1, last + pad)};
     }
 
-    private static int peakInRange(File wav, long from, long to) throws IOException {
+    private static int peakInRange(File wav, long dataOffset, long from, long to) throws IOException {
         int peak = 0;
         try (RandomAccessFile raf = new RandomAccessFile(wav, "r")) {
-            raf.seek(44 + from * 2);
+            raf.seek(dataOffset + from * 2);
             long remaining = (to - from + 1) * 2;
             byte[] buf = new byte[8192];
+            int carryLen = 0;
             while (remaining > 0) {
-                int r = raf.read(buf, 0, (int) Math.min(buf.length, remaining));
+                int r = raf.read(buf, carryLen, (int) Math.min(buf.length - carryLen, remaining));
                 if (r <= 0) break;
-                for (int i = 0; i + 1 < r; i += 2) {
+                remaining -= r;
+                int avail = carryLen + r;
+                int even = avail & ~1;
+                for (int i = 0; i < even; i += 2) {
                     int v = (buf[i] & 0xFF) | (buf[i + 1] << 8);
                     peak = Math.max(peak, Math.abs(v));
                 }
-                remaining -= r;
+                if (avail > even) { buf[0] = buf[even]; carryLen = 1; } else carryLen = 0;
             }
         }
         return peak;
     }
 
-    private static long copyRangeWithGain(File wav, long from, long to,
+    private static long copyRangeWithGain(File wav, long dataOffset, long from, long to,
                                           double gain, FileOutputStream fos)
             throws IOException {
         long written = 0;
         try (RandomAccessFile raf = new RandomAccessFile(wav, "r")) {
-            raf.seek(44 + from * 2);
+            raf.seek(dataOffset + from * 2);
             long remaining = (to - from + 1) * 2;
             byte[] buf = new byte[8192];
+            int carryLen = 0;
             while (remaining > 0) {
-                int r = raf.read(buf, 0, (int) Math.min(buf.length, remaining));
+                int r = raf.read(buf, carryLen, (int) Math.min(buf.length - carryLen, remaining));
                 if (r <= 0) break;
+                remaining -= r;
+                int avail = carryLen + r;
+                int even = avail & ~1;
                 if (gain != 1.0) {
-                    for (int i = 0; i + 1 < r; i += 2) {
+                    for (int i = 0; i < even; i += 2) {
                         int v = (buf[i] & 0xFF) | (buf[i + 1] << 8);
                         int o = (int) Math.round(v * gain);
                         o = Math.max(-32768, Math.min(32767, o));
@@ -241,9 +312,11 @@ public final class AudioUtil {
                         buf[i + 1] = (byte) (o >> 8);
                     }
                 }
-                fos.write(buf, 0, r);
-                written += r;
-                remaining -= r;
+                if (even > 0) {
+                    fos.write(buf, 0, even);
+                    written += even;
+                }
+                if (avail > even) { buf[0] = buf[even]; carryLen = 1; } else carryLen = 0;
             }
         }
         return written;
@@ -251,6 +324,11 @@ public final class AudioUtil {
 
     public static long durationMs(File wav) {
         if (wav == null || !wav.exists()) return 0;
+        WavInfo w = parseWav(wav);
+        if (w.valid && w.sampleRate > 0 && w.channels > 0 && w.bits > 0) {
+            long bytesPerSec = (long) w.sampleRate * w.channels * Math.max(1, w.bits / 8);
+            if (bytesPerSec > 0) return w.dataLength * 1000L / bytesPerSec;
+        }
         long bytes = Math.max(0, wav.length() - 44);
         return bytes * 1000 / (SAMPLE_RATE * 2);
     }
@@ -264,6 +342,7 @@ public final class AudioUtil {
         public double voiceRatio;// fraction of 20ms frames above -45 dBFS
         public double seconds;
         public boolean silent;   // no real voice reached the file
+        public boolean clipped;  // peak near full scale (>= 32400)
         public int level;        // 0..100 friendly mic level
     }
     public static Stats analyse(byte[] pcm) {
@@ -271,53 +350,88 @@ public final class AudioUtil {
         int frames = pcm == null ? 0 : pcm.length / 2;
         st.seconds = frames / (double) SAMPLE_RATE;
         if (frames == 0) { st.silent = true; st.rmsDb = -120; st.peakDb = -120; return st; }
-        double sum = 0; int peak = 0;
+        double mean = 0;
+        for (int i = 0; i < frames; i++) mean += sample(pcm, i);
+        mean /= frames;
+        double sum = 0; double peak = 0;
         int frame = SAMPLE_RATE / 50; int voiceFrames = 0, totalFrames = 0;
         for (int f = 0; f + frame <= frames; f += frame) {
             double fs = 0;
             for (int i = f; i < f + frame; i++) {
-                int v = sample(pcm, i); fs += (double) v * v;
+                double v = sample(pcm, i) - mean; fs += v * v;
             }
             double frms = Math.sqrt(fs / frame);
             totalFrames++;
             if (frms > 180) voiceFrames++; // about -45 dBFS
         }
         for (int i = 0; i < frames; i++) {
-            int v = sample(pcm, i);
-            sum += (double) v * v;
+            int raw = sample(pcm, i);
+            double v = raw - mean;
+            sum += v * v;
             peak = Math.max(peak, Math.abs(v));
+            if (Math.abs(raw) >= 32400) st.clipped = true;
         }
         st.rms = Math.sqrt(sum / frames);
         st.peak = peak;
         st.rmsDb = 20 * Math.log10(Math.max(1e-6, st.rms / 32768.0));
         st.peakDb = 20 * Math.log10(Math.max(1e-6, st.peak / 32768.0));
         st.voiceRatio = totalFrames > 0 ? (double) voiceFrames / totalFrames : 0;
-        // Silent = peak tiny AND almost no voice frames. A quiet-but-real
-        // voice (peak > ~600, some voice frames) is NOT silent.
-        st.silent = st.peak < 350 && st.voiceRatio < 0.03;
-        st.level = (int) Math.max(0, Math.min(100, st.peak / 160.0));
+        st.silent = (st.rms < 90 && st.voiceRatio < 0.03) || (st.peak < 350 && st.voiceRatio < 0.03);
+        st.level = (int) Math.max(0, Math.min(100, Math.round((st.peakDb + 50.0) * 2.0)));
         return st;
     }
-    /** Streaming analyse: fixed 8 KB chunk, same result as analyse(byte[]),
-     *  so judging a long take never loads the whole WAV into RAM. */
+    /** Streaming analyse: fixed 8 KB chunk, odd-byte safe, DC-corrected. */
     public static Stats analyseFile(File wav) {
         Stats st = new Stats();
         try {
-            long frames = Math.max(0, (wav.length() - 44) / 2);
+            if (wav == null || !wav.exists()) { st.silent = true; st.rmsDb = -120; st.peakDb = -120; return st; }
+            WavInfo wi = parseWav(wav);
+            long dataOff = wi.valid ? wi.dataOffset : 44;
+            long dataLen = wi.valid ? wi.dataLength : Math.max(0, wav.length() - 44);
+            long frames = Math.max(0, dataLen / 2);
             st.seconds = frames / (double) SAMPLE_RATE;
             if (frames == 0) { st.silent = true; st.rmsDb = -120; st.peakDb = -120; return st; }
+            // Pass 1: DC mean
+            double totalSum = 0; long seen = 0;
+            byte[] buf = new byte[8192];
+            try (RandomAccessFile raf = new RandomAccessFile(wav, "r")) {
+                raf.seek(dataOff);
+                long rem = frames * 2L;
+                int carryLen = 0;
+                while (rem > 0) {
+                    int r = raf.read(buf, carryLen, (int) Math.min(buf.length - carryLen, rem));
+                    if (r <= 0) break;
+                    rem -= r;
+                    int avail = carryLen + r, even = avail & ~1;
+                    for (int i = 0; i < even; i += 2) {
+                        totalSum += (buf[i] & 0xFF) | (buf[i + 1] << 8);
+                        seen++;
+                    }
+                    if (avail > even) { buf[0] = buf[even]; carryLen = 1; } else carryLen = 0;
+                }
+            }
+            if (seen == 0) { st.silent = true; st.rmsDb = -120; st.peakDb = -120; return st; }
+            double mean = totalSum / seen;
+            st.seconds = seen / (double) SAMPLE_RATE;
+            // Pass 2: DC-removed RMS, peak, clip, voiceRatio
             int frame = SAMPLE_RATE / 50;
-            double sum = 0; int peak = 0;
+            double sum = 0, peak = 0;
             double frameSum = 0; int frameCount = 0;
             int voiceFrames = 0, totalFrames = 0;
             try (RandomAccessFile raf = new RandomAccessFile(wav, "r")) {
-                raf.seek(44);
-                byte[] buf = new byte[8192];
-                int r;
-                while ((r = raf.read(buf)) > 0) {
-                    for (int i = 0; i + 1 < r; i += 2) {
-                        int v = (buf[i] & 0xFF) | (buf[i + 1] << 8);
-                        double sq = (double) v * v;
+                raf.seek(dataOff);
+                long rem = seen * 2L;
+                int carryLen = 0;
+                while (rem > 0) {
+                    int r = raf.read(buf, carryLen, (int) Math.min(buf.length - carryLen, rem));
+                    if (r <= 0) break;
+                    rem -= r;
+                    int avail = carryLen + r, even = avail & ~1;
+                    for (int i = 0; i < even; i += 2) {
+                        int raw = (buf[i] & 0xFF) | (buf[i + 1] << 8);
+                        if (Math.abs(raw) >= 32400) st.clipped = true;
+                        double v = raw - mean;
+                        double sq = v * v;
                         sum += sq;
                         peak = Math.max(peak, Math.abs(v));
                         frameSum += sq;
@@ -327,41 +441,50 @@ public final class AudioUtil {
                             frameSum = 0; frameCount = 0;
                         }
                     }
+                    if (avail > even) { buf[0] = buf[even]; carryLen = 1; } else carryLen = 0;
                 }
             }
-            st.rms = Math.sqrt(sum / frames);
+            st.rms = Math.sqrt(sum / seen);
             st.peak = peak;
             st.rmsDb = 20 * Math.log10(Math.max(1e-6, st.rms / 32768.0));
             st.peakDb = 20 * Math.log10(Math.max(1e-6, st.peak / 32768.0));
             st.voiceRatio = totalFrames > 0 ? (double) voiceFrames / totalFrames : 0;
-            st.silent = st.peak < 350 && st.voiceRatio < 0.03;
-            st.level = (int) Math.max(0, Math.min(100, st.peak / 160.0));
+            st.silent = (st.rms < 90 && st.voiceRatio < 0.03) || (st.peak < 350 && st.voiceRatio < 0.03);
+            st.level = (int) Math.max(0, Math.min(100, Math.round((st.peakDb + 50.0) * 2.0)));
             return st;
         } catch (Exception e) {
             st.silent = true; st.rmsDb = -120; st.peakDb = -120; return st;
         }
     }
 
-    /** Waveform peaks (0..1) by streaming the WAV in chunks. */
+    /** Waveform peaks (0..1) by streaming the WAV in chunks, evenly bucketed. */
     public static float[] peaks(File wav, int buckets) {
         float[] out = new float[Math.max(1, buckets)];
         try {
-            long frames = Math.max(0, (wav.length() - 44) / 2);
-            if (frames == 0) return out;
-            long bucket = Math.max(1, frames / out.length);
+            if (wav == null || !wav.exists()) return out;
+            WavInfo wi = parseWav(wav);
+            long dataOff = wi.valid ? wi.dataOffset : 44;
+            long frames = wi.valid ? wi.dataLength / 2 : Math.max(0, (wav.length() - 44) / 2);
+            if (frames <= 0) return out;
             try (RandomAccessFile raf = new RandomAccessFile(wav, "r")) {
-                raf.seek(44);
+                raf.seek(dataOff);
+                long rem = frames * 2L;
                 byte[] buf = new byte[8192];
                 long idx = 0;
-                int r;
-                while ((r = raf.read(buf)) > 0) {
-                    for (int i = 0; i + 1 < r; i += 2) {
-                        int b = (int) Math.min(out.length - 1, idx / bucket);
+                int carryLen = 0;
+                while (rem > 0) {
+                    int r = raf.read(buf, carryLen, (int) Math.min(buf.length - carryLen, rem));
+                    if (r <= 0) break;
+                    rem -= r;
+                    int avail = carryLen + r, even = avail & ~1;
+                    for (int i = 0; i < even; i += 2) {
+                        int b = (int) Math.min(out.length - 1, (idx * out.length) / frames);
                         int v = Math.abs((buf[i] & 0xFF) | (buf[i + 1] << 8));
                         float a = v / 32768f;
                         if (a > out[b]) out[b] = a;
                         idx++;
                     }
+                    if (avail > even) { buf[0] = buf[even]; carryLen = 1; } else carryLen = 0;
                 }
             }
         } catch (Exception ignored) {}
@@ -370,8 +493,10 @@ public final class AudioUtil {
     /** Pick calibration winner: highest voice-frame RMS, peak as tiebreak.
      *  Returns -1 when every source was silent. Pure logic, desktop-tested. */
     public static int chooseBestSource(double[] rmsPerSource, double[] peakPerSource) {
+        if (rmsPerSource == null || peakPerSource == null) return -1;
+        int n = Math.min(rmsPerSource.length, peakPerSource.length);
         int best = -1; double bestScore = 0;
-        for (int i = 0; i < rmsPerSource.length; i++) {
+        for (int i = 0; i < n; i++) {
             double score = rmsPerSource[i] + peakPerSource[i] * 0.05;
             if (rmsPerSource[i] > 60 && score > bestScore) { bestScore = score; best = i; }
         }
@@ -380,13 +505,10 @@ public final class AudioUtil {
     /** Next source to auto-try after a silent take (rotation, never same). */
     public static int nextSourceIndex(int current, int count) {
         if (count <= 1) return 0;
-        return (current + 1) % count;
+        return Math.floorMod(current + 1, count);
     }
 
     // ---------- mic route descriptor (v15 calibration) ----------
-    /** One capture route that calibration can test and recording can use.
-     *  kind 0=AudioRecord PCM, 1=MediaRecorder encoded file.
-     *  format 0=PCM, 1=AAC/M4A, 2=AMR. Pure data, desktop-tested. */
     public static final class Route {
         public final int kind, source, sampleRate, channels, format;
         public final boolean bluetooth;
@@ -402,12 +524,14 @@ public final class AudioUtil {
         }
         public static Route decode(String s, Route fallback) {
             try {
+                if (s == null) return fallback;
                 String[] a = s.split(",");
                 if (a.length != 6) return fallback;
                 Route r = new Route(Integer.parseInt(a[0]), Integer.parseInt(a[1]),
                         Integer.parseInt(a[2]), Integer.parseInt(a[3]),
                         Integer.parseInt(a[4]), "1".equals(a[5]));
-                if (r.sampleRate < 8000 || r.sampleRate > 48000
+                if (r.kind < 0 || r.kind > 1 || r.format < 0 || r.format > 2
+                        || r.sampleRate < 8000 || r.sampleRate > 192000
                         || r.channels < 1 || r.channels > 2) return fallback;
                 return r;
             } catch (Exception e) { return fallback; }
@@ -420,38 +544,29 @@ public final class AudioUtil {
                     + (bluetooth ? " Bluetooth-SCO" : "");
         }
     }
-    /** Calibration winner from per-route scores; -1 if every route silent.
-     *  Score already includes any preference bonus. Pure, desktop-tested. */
+    /** Calibration winner from per-route scores; -1 if every route silent. */
     public static int chooseBestRoute(double[] rmsPerRoute, double[] scorePerRoute) {
+        if (rmsPerRoute == null || scorePerRoute == null) return -1;
+        int n = Math.min(rmsPerRoute.length, scorePerRoute.length);
         int best = -1; double bestScore = 0;
-        for (int i = 0; i < rmsPerRoute.length; i++) {
+        for (int i = 0; i < n; i++) {
             if (rmsPerRoute[i] > 60 && scorePerRoute[i] > bestScore) {
                 bestScore = scorePerRoute[i]; best = i;
             }
         }
         return best;
     }
-    /** Streaming downmix + resample to 16 kHz mono PCM16.
-     *  v27 audit fix: the old version duplicated the first frame,
-     *  dropped the last frame and used plain nearest-phase linear
-     *  interpolation with no anti-alias filtering, so 44.1/48 kHz
-     *  takes reached Whisper slightly time-shifted and aliased.
-     *  This version tracks the absolute input-frame position of the
-     *  next output sample across chunks (no click/drift at chunk
-     *  boundaries), downmixes ALL channels by averaging, and when
-     *  downsampling applies a triangular anti-alias kernel whose
-     *  width is the rate ratio (proper interpolation, not sample
-     *  dropping). Upsampling uses linear interpolation.
-     *  Output count for N input frames is round(N * 16000 / inRate)
-     *  within one sample: 2 s at 48 kHz stereo -> ~32000 samples. */
+
+    /** Streaming downmix + resample to 16 kHz mono PCM16 with pending byte carry-over,
+     *  preserved multi-chunk history, and flush() for clean tail samples. */
     public static final class Resampler {
         private final int inRate, channels;
-        private final double step;          // input frames per output
-        private double nextPos = 0;         // absolute input frame of next output
-        private long framesSeen = 0;        // input frames received so far
-        // last few mono samples before the current chunk (kernel reach)
+        private final double step;
+        private double nextPos = 0;
+        private long framesSeen = 0;
         private int[] history = new int[0];
-        private long historyStart = 0;      // absolute index of history[0]
+        private long historyStart = 0;
+        private byte[] pending = new byte[0];
 
         public Resampler(int inRate, int channels) {
             this.inRate = Math.max(8000, Math.min(192000, inRate));
@@ -462,22 +577,51 @@ public final class AudioUtil {
         public int inputChannels() { return channels; }
 
         public byte[] process(byte[] pcm, int len) {
-            int frames = len / (2 * channels);
+            if (pcm == null || len <= 0) return new byte[0];
+            int safeLen = Math.min(len, pcm.length);
+            byte[] combined;
+            if (pending.length > 0) {
+                combined = new byte[pending.length + safeLen];
+                System.arraycopy(pending, 0, combined, 0, pending.length);
+                System.arraycopy(pcm, 0, combined, pending.length, safeLen);
+            } else {
+                combined = pcm;
+            }
+            int totalBytes = (pending.length > 0) ? combined.length : safeLen;
+            int bpf = 2 * channels;
+            int frames = totalBytes / bpf;
+            int usedBytes = frames * bpf;
+            int rem = totalBytes - usedBytes;
+            if (rem > 0) {
+                pending = new byte[rem];
+                System.arraycopy(combined, usedBytes, pending, 0, rem);
+            } else {
+                pending = new byte[0];
+            }
             if (frames == 0) return new byte[0];
-            // downmix every channel by averaging (no clipping: sum in long)
             int[] mono = new int[frames];
             for (int i = 0; i < frames; i++) {
                 long sum = 0;
                 for (int ch = 0; ch < channels; ch++)
-                    sum += sampleAt(pcm, i * channels + ch);
+                    sum += sampleAt(combined, i * channels + ch);
                 mono[i] = (int) Math.round(sum / (double) channels);
             }
+            return emit(mono, false);
+        }
+
+        /** Flush tail samples remaining in the resampler kernel at stream EOF. */
+        public byte[] flush() {
+            return emit(new int[0], true);
+        }
+
+        private byte[] emit(int[] mono, boolean flushing) {
             long chunkStart = framesSeen;
-            framesSeen += frames;
+            framesSeen += mono.length;
+            if (framesSeen == 0) return new byte[0];
             if (inRate == SAMPLE_RATE) {
-                // identity rate: downmix only, no smoothing of the voice
-                byte[] out = new byte[frames * 2];
-                for (int i = 0; i < frames; i++) {
+                if (mono.length == 0) return new byte[0];
+                byte[] out = new byte[mono.length * 2];
+                for (int i = 0; i < mono.length; i++) {
                     int v = Math.max(-32768, Math.min(32767, mono[i]));
                     out[i * 2] = (byte) v; out[i * 2 + 1] = (byte) (v >> 8);
                 }
@@ -487,12 +631,10 @@ public final class AudioUtil {
             }
             long lastIndex = framesSeen - 1;
             double radius = Math.max(1.0, step);
-            java.io.ByteArrayOutputStream bos =
-                    new java.io.ByteArrayOutputStream();
-            // Emit every output whose kernel is fully inside the audio
-            // received so far; the tail (<1 output) waits for the next
-            // chunk, so streaming and one-shot results agree.
-            while (nextPos + radius <= lastIndex + 1) {
+            int estOut = Math.max(16, (int) Math.ceil((mono.length + history.length) / step) + 4);
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(estOut * 2);
+            double limit = flushing ? (lastIndex + 0.5) : (lastIndex + 1 - radius);
+            while (nextPos <= limit) {
                 double acc = 0, wsum = 0;
                 long from = (long) Math.ceil(nextPos - radius);
                 long to = (long) Math.floor(nextPos + radius);
@@ -511,21 +653,34 @@ public final class AudioUtil {
                 bos.write(v & 0xff); bos.write((v >> 8) & 0xff);
                 nextPos += step;
             }
-            // keep the tail the next chunk's kernel can still reach
-            int keep = (int) Math.min(frames, Math.ceil(radius) + 2);
-            history = new int[keep];
-            System.arraycopy(mono, frames - keep, history, 0, keep);
-            historyStart = framesSeen - keep;
+            if (flushing) {
+                history = new int[0];
+                historyStart = framesSeen;
+                pending = new byte[0];
+                return bos.toByteArray();
+            }
+            // Merge old history + current mono so tiny chunks never discard prior frames.
+            int keepMax = (int) Math.ceil(radius) + 2;
+            int totalAvail = history.length + mono.length;
+            int keep = Math.min(totalAvail, keepMax);
+            int[] newHist = new int[keep];
+            long newStart = framesSeen - keep;
+            for (int i = 0; i < keep; i++) {
+                newHist[i] = monoAt(mono, chunkStart, newStart + i);
+            }
+            history = newHist;
+            historyStart = newStart;
             return bos.toByteArray();
         }
         private int monoAt(int[] mono, long chunkStart, long idx) {
-            if (idx >= chunkStart) {
+            if (mono.length > 0 && idx >= chunkStart) {
                 int i = (int) (idx - chunkStart);
                 return i < mono.length ? mono[i] : mono[mono.length - 1];
             }
             long h = idx - historyStart;
             if (h >= 0 && h < history.length) return history[(int) h];
-            return history.length > 0 ? history[0] : mono[0];
+            if (history.length > 0) return h < 0 ? history[0] : history[history.length - 1];
+            return mono.length > 0 ? mono[0] : 0;
         }
         private int sampleAt(byte[] pcm, int sampleIndex) {
             int i = sampleIndex * 2;
@@ -534,8 +689,7 @@ public final class AudioUtil {
         }
     }
 
-    /** PCM16 LE bytes -> float samples in -1..1 (Whisper input).
-     *  Scale is /32768 and every value is clamped, so peak <= 1.0. */
+    /** PCM16 LE bytes -> float samples in -1..1 (Whisper input). */
     public static float[] pcm16ToFloat(byte[] pcm) {
         int n = pcm == null ? 0 : pcm.length / 2;
         float[] f = new float[n];
@@ -553,8 +707,7 @@ public final class AudioUtil {
         return peak;
     }
 
-    // ---------- ASR input preparation (v18 internal-ear fix) ----------
-    /** Parsed WAV header: real rate/channels/bits/data offset, any chunk layout. */
+    // ---------- ASR input preparation ----------
     public static final class WavInfo {
         public int sampleRate = SAMPLE_RATE, channels = 1, bits = 16;
         public int audioFormat = 1; // 1 = PCM integer, 3 = IEEE float
@@ -563,13 +716,16 @@ public final class AudioUtil {
     }
     public static WavInfo parseWav(File wav) {
         WavInfo w = new WavInfo();
+        if (wav == null || !wav.exists()) return w;
         try (RandomAccessFile raf = new RandomAccessFile(wav, "r")) {
             byte[] head = new byte[12];
             if (raf.read(head) < 12) return w;
             if (!"RIFF".equals(new String(head, 0, 4, "US-ASCII"))
                     || !"WAVE".equals(new String(head, 8, 4, "US-ASCII"))) return w;
+            boolean fmtSeen = false, dataSeen = false;
             long pos = 12;
-            while (pos + 8 <= raf.length()) {
+            long fileLen = raf.length();
+            while (pos + 8 <= fileLen) {
                 raf.seek(pos);
                 byte[] ch = new byte[8];
                 if (raf.read(ch) < 8) break;
@@ -584,99 +740,131 @@ public final class AudioUtil {
                     w.sampleRate = (f[4] & 0xff) | ((f[5] & 0xff) << 8)
                             | ((f[6] & 0xff) << 16) | ((f[7] & 0xff) << 24);
                     w.bits = (f[14] & 0xff) | ((f[15] & 0xff) << 8);
+                    // Handle WAVE_FORMAT_EXTENSIBLE (0xFFFE) subformat code.
+                    if (w.audioFormat == 0xFFFE && size >= 40) {
+                        raf.seek(pos + 8 + 24);
+                        byte[] sub = new byte[2];
+                        raf.readFully(sub);
+                        w.audioFormat = (sub[0] & 0xff) | ((sub[1] & 0xff) << 8);
+                    }
+                    fmtSeen = true;
                 } else if ("data".equals(id)) {
                     w.dataOffset = pos + 8;
-                    w.dataLength = Math.min(size, raf.length() - w.dataOffset);
-                    w.valid = w.sampleRate > 0 && w.channels > 0 && w.dataLength > 0;
-                    return w;
+                    w.dataLength = Math.max(0, Math.min(size, fileLen - w.dataOffset));
+                    dataSeen = true;
                 }
-                pos += 8 + size + (size % 2);
+                if (fmtSeen && dataSeen) break;
+                long next = pos + 8 + size + (size & 1L);
+                if (next <= pos) break;
+                pos = next;
             }
+            boolean fmtOk = (w.audioFormat == 1 && (w.bits == 8 || w.bits == 16 || w.bits == 24 || w.bits == 32))
+                    || (w.audioFormat == 3 && w.bits == 32);
+            w.valid = fmtSeen && dataSeen && fmtOk
+                    && w.sampleRate >= 8000 && w.sampleRate <= 192000
+                    && w.channels >= 1 && w.channels <= 8 && w.dataLength > 0;
         } catch (Exception ignored) {}
         return w;
     }
-    /** Any WAV (44.1/48k, stereo, extra chunks) -> raw 16kHz mono PCM16 LE,
-     *  NO header. This is exactly what Vosk acceptWaveForm must receive. */
+
+    /** Any supported WAV (8/16/24/32-bit PCM or 32-bit float, 1–8 ch) -> 16 kHz mono PCM16 LE. */
     public static byte[] readPcm16kMono(File wav) throws IOException {
         WavInfo w = parseWav(wav);
-        if (!w.valid) { // raw PCM fallback (our own temp files)
-            byte[] raw = readPcm(wav);
-            return raw;
-        }
-        int bytesPerFrame = Math.max(1, w.channels) * Math.max(1, w.bits / 8);
-        byte[] data = new byte[(int) Math.min(w.dataLength, Integer.MAX_VALUE - 8)];
-        try (RandomAccessFile raf = new RandomAccessFile(wav, "r")) {
-            raf.seek(w.dataOffset);
-            raf.readFully(data);
+        if (!w.valid) {
+            if (isWavHeader(wav)) throw new IOException("Unsupported or corrupt WAV format");
+            return readPcm(wav); // raw headerless PCM from byte 0
         }
         if (w.bits == 16 && w.audioFormat == 1
-                && w.sampleRate == SAMPLE_RATE && w.channels == 1)
-            return data;
-        // Convert any WAV sample format to 16-bit frames first:
-        // 8/16/24/32-bit integer PCM and 32-bit IEEE float, any
-        // channel count (downmix happens in Resampler). The old code
-        // threw on 24/32-bit and mis-framed >2 channels.
-        int ch = Math.max(1, w.channels);
-        int bytesPerSample = Math.max(1, w.bits / 8);
-        int frames = data.length / (bytesPerSample * ch);
-        byte[] pcm16 = new byte[frames * ch * 2];
-        for (int i = 0; i < frames * ch; i++) {
-            int off = i * bytesPerSample;
-            int v;
-            if (w.audioFormat == 3 && w.bits == 32) {
-                int bits32 = (data[off] & 0xff) | ((data[off + 1] & 0xff) << 8)
-                        | ((data[off + 2] & 0xff) << 16) | (data[off + 3] << 24);
-                float x = Float.intBitsToFloat(bits32);
-                if (Float.isNaN(x) || Float.isInfinite(x)) x = 0;
-                v = (int) Math.round(Math.max(-1.0, Math.min(1.0, x)) * 32767);
-            } else if (w.bits == 16) {
-                v = (data[off] & 0xff) | (data[off + 1] << 8);
-            } else if (w.bits == 8) {
-                v = ((data[off] & 0xff) - 128) << 8;
-            } else if (w.bits == 24) {
-                int x = (data[off] & 0xff) | ((data[off + 1] & 0xff) << 8)
-                        | (data[off + 2] << 16);
-                v = x >> 8;
-            } else if (w.bits == 32) {
-                int x = (data[off] & 0xff) | ((data[off + 1] & 0xff) << 8)
-                        | ((data[off + 2] & 0xff) << 16) | (data[off + 3] << 24);
-                v = x >> 16;
-            } else {
-                throw new IOException("unsupported WAV bits " + w.bits
-                        + " format " + w.audioFormat);
+                && w.sampleRate == SAMPLE_RATE && w.channels == 1) {
+            if (w.dataLength > Integer.MAX_VALUE - 8) throw new IOException("WAV too large");
+            byte[] data = new byte[(int) w.dataLength];
+            try (RandomAccessFile raf = new RandomAccessFile(wav, "r")) {
+                raf.seek(w.dataOffset);
+                raf.readFully(data);
             }
-            v = Math.max(-32768, Math.min(32767, v));
-            pcm16[i * 2] = (byte) v;
-            pcm16[i * 2 + 1] = (byte) (v >> 8);
+            return data;
         }
-        return new Resampler(w.sampleRate, ch).process(pcm16, pcm16.length);
+        int ch = w.channels;
+        int bytesPerSample = Math.max(1, w.bits / 8);
+        int bytesPerFrame = bytesPerSample * ch;
+        Resampler rs = new Resampler(w.sampleRate, ch);
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        byte[] rawBuf = new byte[bytesPerFrame * 2048];
+        try (RandomAccessFile raf = new RandomAccessFile(wav, "r")) {
+            raf.seek(w.dataOffset);
+            long rem = w.dataLength;
+            int carryLen = 0;
+            while (rem > 0) {
+                int r = raf.read(rawBuf, carryLen, (int) Math.min(rawBuf.length - carryLen, rem));
+                if (r <= 0) break;
+                rem -= r;
+                int avail = carryLen + r;
+                int frames = avail / bytesPerFrame;
+                int used = frames * bytesPerFrame;
+                if (frames > 0) {
+                    byte[] pcm16 = new byte[frames * ch * 2];
+                    int totalSamples = frames * ch;
+                    for (int i = 0; i < totalSamples; i++) {
+                        int off = i * bytesPerSample;
+                        int v;
+                        if (w.audioFormat == 3 && w.bits == 32) {
+                            int bits32 = (rawBuf[off] & 0xff) | ((rawBuf[off + 1] & 0xff) << 8)
+                                    | ((rawBuf[off + 2] & 0xff) << 16) | (rawBuf[off + 3] << 24);
+                            float x = Float.intBitsToFloat(bits32);
+                            if (Float.isNaN(x) || Float.isInfinite(x)) x = 0;
+                            v = (int) Math.round(Math.max(-1.0, Math.min(1.0, x)) * 32767);
+                        } else if (w.audioFormat == 1 && w.bits == 16) {
+                            v = (rawBuf[off] & 0xff) | (rawBuf[off + 1] << 8);
+                        } else if (w.audioFormat == 1 && w.bits == 8) {
+                            v = ((rawBuf[off] & 0xff) - 128) << 8;
+                        } else if (w.audioFormat == 1 && w.bits == 24) {
+                            int x = (rawBuf[off] & 0xff) | ((rawBuf[off + 1] & 0xff) << 8)
+                                    | (rawBuf[off + 2] << 16);
+                            v = x >> 8;
+                        } else if (w.audioFormat == 1 && w.bits == 32) {
+                            int x = (rawBuf[off] & 0xff) | ((rawBuf[off + 1] & 0xff) << 8)
+                                    | ((rawBuf[off + 2] & 0xff) << 16) | (rawBuf[off + 3] << 24);
+                            v = x >> 16;
+                        } else {
+                            throw new IOException("Unsupported WAV bits " + w.bits
+                                    + " format " + w.audioFormat);
+                        }
+                        v = Math.max(-32768, Math.min(32767, v));
+                        pcm16[i * 2] = (byte) v;
+                        pcm16[i * 2 + 1] = (byte) (v >> 8);
+                    }
+                    byte[] chunk = rs.process(pcm16, pcm16.length);
+                    if (chunk.length > 0) out.write(chunk);
+                }
+                carryLen = avail - used;
+                if (carryLen > 0) System.arraycopy(rawBuf, used, rawBuf, 0, carryLen);
+            }
+        }
+        byte[] tail = rs.flush();
+        if (tail.length > 0) out.write(tail);
+        return out.toByteArray();
     }
-    /** v20 personal-agent ear variant: high-pass (rumble/fan cut) +
-     *  soft compression + peak to -1 dBFS. Different colouring from
-     *  prepareForAsr so a second ASR pass hears what the first missed.
-     *  Judging only — the saved take stays raw. */
+
+    /** v20 personal-agent ear variant: high-pass + soft compression + peak to -1 dBFS. */
     public static byte[] prepareForAsrStrong(byte[] pcm) {
         byte[] base = prepareForAsr(pcm);
         int frames = base.length / 2;
         if (frames == 0) return base;
         byte[] out = new byte[base.length];
-        double prevIn = 0, prevOut = 0;
-        // one-pole high-pass ~120 Hz at 16 kHz
-        double alpha = 0.955;
+        double prevIn = 0, prevOut = 0, alpha = 0.955;
         int peak = 0;
         int[] tmp = new int[frames];
         for (int i = 0; i < frames; i++) {
             double x = sample(base, i);
             double y = alpha * (prevOut + x - prevIn);
             prevIn = x; prevOut = y;
-            // soft-knee compression: lift quiet consonants
             double a = Math.abs(y);
             double c = a <= 4000 ? y * 1.6
                     : Math.signum(y) * (6400 + (a - 4000) * 0.55);
             tmp[i] = (int) Math.round(c);
             peak = Math.max(peak, Math.abs(tmp[i]));
         }
-        double target = 32767 * 0.89; // -1 dBFS
+        double target = 32767 * 0.89;
         double gain = peak > 0 ? Math.min(target / peak, 8.0) : 1.0;
         for (int i = 0; i < frames; i++) {
             int v = (int) Math.round(tmp[i] * gain);
@@ -686,31 +874,43 @@ public final class AudioUtil {
         }
         return out;
     }
-    /** Trim edge silence (250ms pad kept), peak-normalize to -3 dBFS so a
-     *  quiet voice actually reaches the ASR, add 200ms silence both ends
-     *  for endpointing. Input/output raw 16k mono PCM16 LE. */
+
+    /** Trim edge silence (250ms pad kept), DC-remove, peak-normalize to -3 dBFS
+     *  (gated on silent takes so room noise is never blown up +32 dB),
+     *  fade edges 5ms, add 200ms silence both ends for endpointing. */
     public static byte[] prepareForAsr(byte[] pcm) {
         if (pcm == null || pcm.length < 2) return new byte[0];
         int frames = pcm.length / 2;
+        double mean = 0;
+        for (int i = 0; i < frames; i++) mean += sample(pcm, i);
+        mean /= frames;
         Stats st = analyse(pcm);
         int threshold = Math.max(120, (int) (st.peak * 0.02));
         int first = 0, last = frames - 1;
-        while (first < frames && Math.abs(sample(pcm, first)) < threshold) first++;
-        while (last > first && Math.abs(sample(pcm, last)) < threshold) last--;
-        if (first >= frames) { first = 0; last = frames - 1; }
-        int pad = SAMPLE_RATE / 4; // 250ms
+        while (first < frames && Math.abs(sample(pcm, first) - mean) < threshold) first++;
+        while (last > first && Math.abs(sample(pcm, last) - mean) < threshold) last--;
+        if (first >= last) { first = 0; last = frames - 1; }
+        int pad = SAMPLE_RATE / 8; // 125ms
         first = Math.max(0, first - pad);
         last = Math.min(frames - 1, last + pad);
         int count = last - first + 1;
-        int peak = 0;
+        double peak = 0;
         for (int i = first; i <= last; i++)
-            peak = Math.max(peak, Math.abs(sample(pcm, i)));
+            peak = Math.max(peak, Math.abs(sample(pcm, i) - mean));
         double target = 32767 * 0.708; // -3 dBFS
-        double gain = peak > 0 ? Math.min(target / peak, 40.0) : 1.0;
-        int silence = SAMPLE_RATE / 5; // 200ms
+        // Avoid blowing up pure silence/noise (+32 dB) which causes Whisper hallucinations.
+        double maxGain = (st.silent || st.voiceRatio < 0.02) ? 2.0 : 12.0;
+        double gain = peak > 0 ? Math.min(target / peak, maxGain) : 1.0;
+        int silence = SAMPLE_RATE / 10; // 100ms endpointing pad
+        int fade = Math.min(count / 4, SAMPLE_RATE / 200); // 5ms fade-in/out
         byte[] out = new byte[(count + silence * 2) * 2];
         for (int i = 0; i < count; i++) {
-            int v = (int) Math.round(sample(pcm, first + i) * gain);
+            double env = 1.0;
+            if (fade > 0) {
+                if (i < fade) env = (double) i / fade;
+                else if (i >= count - fade) env = (double) (count - 1 - i) / fade;
+            }
+            int v = (int) Math.round((sample(pcm, first + i) - mean) * gain * env);
             v = Math.max(-32768, Math.min(32767, v));
             int o = (silence + i) * 2;
             out[o] = (byte) v; out[o + 1] = (byte) (v >> 8);

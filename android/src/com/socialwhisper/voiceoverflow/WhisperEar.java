@@ -52,6 +52,8 @@ public final class WhisperEar {
     private static volatile String lastLanguage = "";
     private static volatile String lastModelUsed = "";
     private static volatile String lastTakePath = "";
+    private static volatile long lastElapsedMs = 0;
+    private static volatile boolean libLoaded = false;
     private static volatile boolean downloadStarted = false;
     private static volatile Context appContext = null;
 
@@ -60,15 +62,26 @@ public final class WhisperEar {
     static final String SMALL_SHA256 =
             "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898";
     static final String SMALL_URL =
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin";
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin";
     private static final String SMALL_FILE = "ggml-base-q5_1.bin";
+    private static final String SMALL_VERIFIED = "ggml-base-q5_1.verified";
 
     private WhisperEar() {}
 
     private static native long nativeLoad(String path);
     private static native String nativeTranscribe(long handle, float[] pcm16k,
                                                   int threads, String language);
+    private static native String nativeTranscribeFast(long handle, float[] pcm16k,
+                                                      int threads, String language, int maxMs);
+    private static native void nativeCancel();
     private static native void nativeFree(long handle);
+
+    /** Abort any in-flight native whisper_full() call immediately. */
+    public static void cancelActive() {
+        if (libLoaded) {
+            try { nativeCancel(); } catch (Throwable ignored) {}
+        }
+    }
 
     public static boolean isReady() { return ctx != 0; }
     public static boolean isPreparing() { return preparing; }
@@ -86,14 +99,14 @@ public final class WhisperEar {
     public static String lastLanguage() { return lastLanguage; }
     public static String lastModelUsed() { return lastModelUsed; }
     public static String lastTakePath() { return lastTakePath; }
+    public static long lastElapsedMs() { return lastElapsedMs; }
 
     /** One-line Hindi debug for the inline verdict card; tap speaks it. */
     public static String debugLineHindi(int matchPct) {
         return "जाँच जानकारी: " + lastSamples + " सैंपल, "
                 + String.format(Locale.US, "%.1f", lastDurationSec)
-                + " सेकंड, सबसे तेज़ आवाज़ "
-                + String.format(Locale.US, "%.2f", lastPeak)
-                + ", मॉडल " + (lastModelUsed.isEmpty() ? activeModel : lastModelUsed)
+                + " सेकंड, समय " + String.format(Locale.US, "%.1f", lastElapsedMs / 1000.0)
+                + " सेकंड, मॉडल " + (lastModelUsed.isEmpty() ? activeModel : lastModelUsed)
                 + ", भाषा " + ("en".equals(lastLanguage) ? "अंग्रेज़ी" : "हिंदी")
                 + "। ऐप ने सुना: "
                 + (lastTranscript.isEmpty() ? "कुछ नहीं" : lastTranscript)
@@ -102,6 +115,7 @@ public final class WhisperEar {
     public static String debugLineEnglish(int matchPct) {
         return "Debug: " + lastSamples + " samples, "
                 + String.format(Locale.US, "%.1f", lastDurationSec)
+                + "s, took " + String.format(Locale.US, "%.1f", lastElapsedMs / 1000.0)
                 + "s, peak " + String.format(Locale.US, "%.2f", lastPeak)
                 + ", model " + (lastModelUsed.isEmpty() ? activeModel : lastModelUsed)
                 + ", language " + lastLanguage
@@ -238,34 +252,65 @@ public final class WhisperEar {
                 File dir = modelDir(c);
                 File small = new File(dir, SMALL_FILE);
                 System.loadLibrary("whisper");
-                // v28: bundled small model, copied from APK assets.
+                libLoaded = true;
+                // v28: bundled model copied from APK assets; cache verification marker
+                // (size + mtime + sha) so cold start never re-hashes 60 MB every time.
+                File marker = new File(dir, SMALL_VERIFIED);
                 if (!(small.exists() && small.length() == SMALL_BYTES
-                        && verifyModel(small, SMALL_BYTES, SMALL_SHA256))) {
-                    stageReport = "तेज़ मॉडल ऐप से तैयार हो रहा है: 0%।";
+                        && (isVerifiedCached(marker, small)
+                            || verifyAndCache(marker, small, SMALL_BYTES, SMALL_SHA256)))) {
+                    stageReport = "मॉडल तैयार हो रहा है: 0%।";
                     ensureSmallCopied(c, small);
+                    writeVerifiedMarker(marker, small, SMALL_SHA256);
                 }
-                stageReport = "तेज़ मॉडल ठीक है (साइज़ और हैश मिल गया)। इंजन चालू हो रहा है।";
+                stageReport = "इंजन चालू हो रहा है…";
                 if (!loadLocked(small, "base-q5_1")) {
                     throw new IllegalStateException(
                             "whisper model load failed (handle 0)");
                 }
                 preparePercent = 100;
                 downloadPercent = 100;
-                stageReport = "तगड़ा कान तैयार है। मॉडल: small-q5_1 (ऐप के अंदर वाला)।";
+                stageReport = "कान तैयार है (ऑफ़लाइन)।";
                 return true;
             } catch (Throwable t) {
                 ctx = 0;
                 activeModel = "";
                 error = t.getClass().getSimpleName() + ": "
                         + String.valueOf(t.getMessage());
-                stageReport = "कान तैयार नहीं हो पाया। वजह: " + error
-                        + "। रिकॉर्डिंग सुरक्षित है, रीटेक या अगली लाइन दबाओ।";
+                stageReport = "कान तैयार नहीं हो पाया: " + error
+                        + "। रिकॉर्डिंग सुरक्षित है।";
                 lastDiag = "prepare failed: " + error;
                 return false;
             } finally {
                 preparing = false;
             }
         }
+    }
+
+    private static boolean isVerifiedCached(File marker, File model) {
+        if (!marker.exists() || !model.exists()) return false;
+        try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(marker))) {
+            String line = br.readLine();
+            String want = model.length() + ":" + model.lastModified() + ":" + SMALL_SHA256;
+            return want.equalsIgnoreCase(line == null ? "" : line.trim());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static void writeVerifiedMarker(File marker, File model, String sha) {
+        try (FileOutputStream fos = new FileOutputStream(marker)) {
+            String s = model.length() + ":" + model.lastModified() + ":" + sha + "\n";
+            fos.write(s.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Exception ignored) {}
+    }
+
+    private static boolean verifyAndCache(File marker, File model, long bytes, String sha) {
+        if (verifyModel(model, bytes, sha)) {
+            writeVerifiedMarker(marker, model, sha);
+            return true;
+        }
+        return false;
     }
 
     private static File modelDir(Context c) {
@@ -335,18 +380,18 @@ public final class WhisperEar {
                     (pct, done) -> {
                         downloadPercent = pct;
                         stageReport = "कान तैयार है। मॉडल: "
-                                + (activeModel.isEmpty() ? "small-q5_1 (ऐप वाला)" : activeModel)
-                                + "। तगड़ा small मॉडल डाउनलोड हो रहा है: " + pct + "%।";
+                                + (activeModel.isEmpty() ? "base-q5_1 (ऐप वाला)" : activeModel)
+                                + "। मॉडल रिपेयर डाउनलोड हो रहा है: " + pct + "%।";
                     });
             downloading = false;
             if (!ok) {
                 downloadStarted = false; // allow a later retry
-                stageReport = "तगड़ा small मॉडल डाउनलोड नहीं हो पाया (इंटरनेट जाँचो)। "
+                stageReport = "मॉडल डाउनलोड नहीं हो पाया (इंटरनेट जाँचो)। "
                         + "अभी मॉडल: " + activeModel + " चल रहा है।";
                 return;
             }
             downloadPercent = 100;
-            // swap base -> small under the lock (never mid-transcribe)
+            // swap base -> repaired base under the lock (never mid-transcribe)
             synchronized (LOCK) {
                 try {
                     System.loadLibrary("whisper");
@@ -357,16 +402,16 @@ public final class WhisperEar {
                         activeModel = "base-q5_1";
                         error = "";
                         preparePercent = 100;
-                        stageReport = "तगड़ा कान तैयार है। मॉडल: small-q5_1 (डाउनलोड वाला)।";
+                        stageReport = "तगड़ा कान तैयार है। मॉडल: base-q5_1 (डाउनलोड वाला)।";
                         if (old != 0) nativeFree(old);
                     } else {
-                        error = "nativeLoad returned 0 for small-q5_1";
-                        stageReport = "small मॉडल डाउनलोड हो गया पर चालू नहीं हुआ। "
+                        error = "nativeLoad returned 0 for base-q5_1";
+                        stageReport = "मॉडल डाउनलोड हो गया पर चालू नहीं हुआ। "
                                 + "अभी मॉडल: " + activeModel + " चल रहा है। वजह: " + error;
                     }
                 } catch (Throwable th) {
                     error = th.getClass().getSimpleName() + ": " + th.getMessage();
-                    stageReport = "small मॉडल चालू नहीं हुआ। अभी मॉडल: "
+                    stageReport = "मॉडल चालू नहीं हुआ। अभी मॉडल: "
                             + activeModel + "। वजह: " + error;
                 }
             }
@@ -385,6 +430,10 @@ public final class WhisperEar {
      *  Audio is converted to true 16 kHz mono float -1..1 first.
      *  Returns transcript or null on failure (stage report says why). */
     public static String transcribe(File wav, String expectedLine) {
+        return transcribe(wav, expectedLine, 5800);
+    }
+
+    public static String transcribe(File wav, String expectedLine, int maxMs) {
         synchronized (LOCK) {
             if (ctx == 0) {
                 lastDiag = "not run: model not ready (" + error + ")";
@@ -406,26 +455,28 @@ public final class WhisperEar {
                 lastLanguage = lang;
                 lastModelUsed = activeModel;
                 lastTakePath = wav.getAbsolutePath();
-                int threads = Math.max(2, Math.min(6,
+                int threads = Math.max(2, Math.min(8,
                         Runtime.getRuntime().availableProcessors()));
-                // cap ASR audio at 25 s (lines are short; a runaway
-                // recording must not make checking crawl)
-                if (f.length > 16000 * 25) {
-                    float[] capped = new float[16000 * 25];
+                // Cap ASR audio at 20 s for snappy line checks.
+                if (f.length > 16000 * 20) {
+                    float[] capped = new float[16000 * 20];
                     System.arraycopy(f, 0, capped, 0, capped.length);
                     f = capped;
                     lastSamples = f.length;
                     lastDurationSec = f.length / 16000.0;
                 }
-                String text = nativeTranscribe(ctx, f, threads, lang);
+                int budgetMs = Math.max(800, Math.min(6200, maxMs));
+                String text = nativeTranscribeFast(ctx, f, threads, lang, budgetMs);
                 long ms = System.currentTimeMillis() - t0;
+                lastElapsedMs = ms;
                 lastTranscript = text == null ? "" : text.trim();
                 lastDiag = String.format(Locale.US,
-                        "whisper-%s lang=%s %d samples %.1fs peak=%.2f %d threads %dms -> \"%s\"",
+                        "whisper-%s lang=%s %d samples %.1fs peak=%.2f %d threads %dms (cap %dms) -> \"%s\"",
                         activeModel, lang, f.length, lastDurationSec,
-                        lastPeak, threads, ms, lastTranscript);
+                        lastPeak, threads, ms, budgetMs, lastTranscript);
                 return lastTranscript;
             } catch (Throwable t) {
+                lastElapsedMs = 0;
                 error = t.getClass().getSimpleName() + ": "
                         + String.valueOf(t.getMessage());
                 lastDiag = "ERROR " + error;

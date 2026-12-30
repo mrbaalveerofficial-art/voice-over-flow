@@ -69,15 +69,21 @@ public final class TextUtil {
     }
 
     private static boolean isSentenceEnd(String word) {
-        if (word.isEmpty()) return false;
-        char c = word.charAt(word.length() - 1);
-        return c == '.' || c == '।' || c == '!' || c == '?';
+        if (word == null || word.isEmpty()) return false;
+        int end = word.length() - 1;
+        while (end > 0 && "\"')]}”’".indexOf(word.charAt(end)) >= 0) end--;
+        char c = word.charAt(end);
+        return c == '.' || c == '।' || c == '॥' || c == '!' || c == '?'
+                || c == '۔' || c == '؟';
     }
     private static boolean isBoundary(String word) {
-        if (word.isEmpty()) return false;
-        char c = word.charAt(word.length() - 1);
-        return c == '.' || c == '।' || c == ',' || c == ';' || c == ':'
-                || c == '!' || c == '?' || c == '…' || c == '—';
+        if (word == null || word.isEmpty()) return false;
+        int end = word.length() - 1;
+        while (end > 0 && "\"')]}”’".indexOf(word.charAt(end)) >= 0) end--;
+        char c = word.charAt(end);
+        return c == '.' || c == '।' || c == '॥' || c == ',' || c == ';' || c == ':'
+                || c == '!' || c == '?' || c == '…' || c == '—'
+                || c == '۔' || c == '؟' || c == '،' || c == '؛';
     }
 
     public static int wordCount(String s) {
@@ -91,23 +97,43 @@ public final class TextUtil {
         FOLD.put('\u0901', '\u0902');
     }
 
+    private static char foldDigit(char c) {
+        if (c >= '\u0966' && c <= '\u096F') return (char) ('0' + c - '\u0966'); // Devanagari digits
+        if (c >= '\u0660' && c <= '\u0669') return (char) ('0' + c - '\u0660'); // Arabic-Indic digits
+        if (c >= '\u06F0' && c <= '\u06F9') return (char) ('0' + c - '\u06F0'); // Extended Arabic-Indic (Urdu)
+        return c;
+    }
+
+    private static boolean isDevanagariMark(char c) {
+        return c == 'ं' || c == '्' || c == 'ा' || c == 'ि'
+                || c == 'ी' || c == 'ु' || c == 'ू' || c == 'ृ' || c == 'े'
+                || c == 'ै' || c == 'ो' || c == 'ौ' || c == 'ः'
+                || c == '\u0945' || c == '\u0949' || c == '\u0946' || c == '\u094A'
+                || c == '\u0962' || c == '\u0963';
+    }
+
+    private static boolean isSilentJoinOrDiacritic(char c) {
+        return c == '़' || c == '\u200C' || c == '\u200D'
+                || (c >= '\u064B' && c <= '\u065F') || c == '\u0670';
+    }
+
     public static List<String> normalizeWords(String s) {
         List<String> out = new ArrayList<>();
         if (s == null) return out;
         StringBuilder sb = new StringBuilder();
-        for (char c : s.toLowerCase().toCharArray()) {
-            if (c >= '\u0966' && c <= '\u096F') c = (char) ('0' + c - '\u0966'); // Devanagari digits
+        for (char c : s.toLowerCase(java.util.Locale.ROOT).toCharArray()) {
+            c = foldDigit(c);
             if (FOLD.containsKey(c)) c = FOLD.get(c);
-            if (c == '़') continue; // nukta sound-fold; halant KEPT (क्या=kya)
-            if (Character.isLetterOrDigit(c) || c == 'ं' || c == '्' || c == 'ा' || c == 'ि'
-                    || c == 'ी' || c == 'ु' || c == 'ू' || c == 'ृ' || c == 'े'
-                    || c == 'ै' || c == 'ो' || c == 'ौ' || c == 'ः') {
+            if (isSilentJoinOrDiacritic(c)) continue; // keep words intact (no splitting on ZWJ/nukta/harakat)
+            if (Character.isLetterOrDigit(c) || isDevanagariMark(c)) {
                 sb.append(c);
             } else {
                 sb.append(' ');
             }
         }
-        for (String w : sb.toString().trim().split("\\s+")) {
+        String trimmed = sb.toString().trim();
+        if (trimmed.isEmpty()) return out;
+        for (String w : trimmed.split("\\s+")) {
             if (w.isEmpty()) continue;
             out.add(canonical(w));
         }
@@ -122,11 +148,15 @@ public final class TextUtil {
             if (c >= '\u0900' && c <= '\u097F') dev = true;
             if (c >= '\u0600' && c <= '\u06FF') urdu = true;
         }
-        String r = dev ? devanagariToRoman(w) : urdu ? urduToRoman(w) : w;
-        r = romanFold(r);
-        String num = numberKey(r);
+        String raw = dev ? devanagariToRoman(w) : urdu ? urduToRoman(w) : w;
+        // Check exact numbers & pre-fold aliases BEFORE romanFold so cases like
+        // fifteen, zero, three, seven, eight, saat vs saath, thi/tha/video stay reachable.
+        String num = numberKey(raw);
         if (num != null) return num;
-        switch (r) {
+        // Urdu script "میں" transliterates to "min" (ya-e-majhool); map only Urdu input
+        // so English "min" (minimum/minute) is untouched.
+        if (urdu && "min".equals(raw)) return "men";
+        switch (raw) {
             case "x": return "eks";
             case "alien": return "eliyan";
             case "species": return "spisij";
@@ -141,6 +171,7 @@ public final class TextUtil {
             case "thi": case "thee": return "thi";
             case "hosh": case "hos": return "hos";
             case "hain": case "hai": case "he": return "hai";
+            case "hun": case "hon": case "hoon": return "hun";
             case "nahin": case "nahi": case "nhi": return "nahi";
             case "kya": case "kia": return "kya";
             case "kyun": case "kyu": case "kyon": return "kyun";
@@ -151,6 +182,46 @@ public final class TextUtil {
             case "raha": case "rha": return "raha";
             case "kar": case "kr": return "kar";
             case "video": return "widio";
+            case "voice": case "wais": case "waais": case "wois": return "wais";
+            case "over": case "owar": case "ower": return "owar";
+            case "flow": case "flo": return "flo";
+            case "app": case "aip": case "aep": return "ap";
+            case "recording": case "rikording": case "rekording": return "rikording";
+            case "studio": case "studiyo": case "istudiyo": return "studio";
+            case "namaste": case "namste": return "namaste";
+            case "dosto": case "doston": case "dostoon": return "dosto";
+            default: break;
+        }
+        String r = romanFold(raw);
+        switch (r) {
+            case "x": return "eks";
+            case "eliyan": return "eliyan";
+            case "oggy": case "ogi": case "oji": return "ogi";
+            case "sabskraib": return "sabskraib";
+            case "chainal": return "chainal";
+            case "yeh": return "ye";
+            case "mein": case "main": return "men";
+            case "gayi": case "gai": case "gyi": return "gai";
+            case "hosh": case "hos": return "hos";
+            case "hain": case "hai": case "he": return "hai";
+            case "hun": case "hon": return "hun";
+            case "nahin": case "nahi": case "nhi": return "nahi";
+            case "kya": case "kia": return "kya";
+            case "kyun": case "kyu": case "kyon": return "kyun";
+            case "aur": case "or": return "aur";
+            case "bhi": case "bi": return "bhi";
+            case "gaya": case "gya": return "gaya";
+            case "raha": case "rha": return "raha";
+            case "kar": case "kr": return "kar";
+            case "wideo": case "widio": return "widio";
+            case "wais": case "wois": case "woise": return "wais";
+            case "owar": case "ower": return "owar";
+            case "flo": return "flo";
+            case "ap": case "aip": case "aep": return "ap";
+            case "rikording": case "rekording": return "rikording";
+            case "studio": case "studiyo": return "studio";
+            case "namaste": case "namste": return "namaste";
+            case "dosto": case "doston": return "dosto";
             default: return r;
         }
     }
@@ -158,11 +229,12 @@ public final class TextUtil {
     /** Numbers: digit, Hindi word and English word all -> same key
      *  (15 = पंद्रह/pandrah = fifteen). Bilal v29. */
     static String numberKey(String r) {
+        if (r == null || r.isEmpty()) return null;
         if (r.matches("[0-9]+")) {
-            try { return "#" + Integer.parseInt(r); } catch (Exception e) { return "#" + r; }
+            try { return "#" + Long.parseLong(r); } catch (Exception e) { return "#" + r; }
         }
         switch (r) {
-            case "shunya": case "zero": return "#0";
+            case "shunya": case "shoony": case "shoonya": case "shuny": case "zero": return "#0";
             case "ek": case "one": return "#1";
             case "do": case "two": return "#2";
             case "teen": case "tin": case "three": return "#3";
@@ -186,17 +258,21 @@ public final class TextUtil {
             case "ikkis": return "#21"; case "bais": return "#22";
             case "teis": return "#23"; case "chaubis": return "#24";
             case "pachis": case "pachchis": return "#25";
-            case "chhabis": return "#26"; case "sattais": return "#27";
+            case "chhabis": case "chhabbis": return "#26"; case "sattais": return "#27";
             case "atthais": return "#28"; case "untis": return "#29";
             case "tees": case "tis": case "thirty": return "#30";
-            case "chalis": case "forty": return "#40";
-            case "pachas": case "fifty": return "#50";
+            case "chalis": case "chaalis": case "forty": return "#40";
+            case "pachas": case "pachaas": case "fifty": return "#50";
             case "saath": case "sixty": return "#60";
             case "sattar": case "seventy": return "#70";
             case "assi": case "eighty": return "#80";
             case "nabbe": case "ninety": return "#90";
             case "sau": case "hundred": return "#100";
-            case "hazar": case "hazaar": case "thousand": return "#1000";
+            case "hazar": case "hazaar": case "hajaar": case "thousand": return "#1000";
+            case "lakh": case "laakh": return "#100000";
+            case "karod": case "crore": return "#10000000";
+            case "million": return "#1000000";
+            case "billion": return "#1000000000";
             default: return null;
         }
     }
@@ -204,6 +280,17 @@ public final class TextUtil {
         StringBuilder out = new StringBuilder();
         for (int i = 0; i < w.length(); i++) {
             char c = w.charAt(i);
+            // Common conjunct ज्ञ -> gy
+            if (c == '\u091C' && i + 2 < w.length()
+                    && w.charAt(i + 1) == '\u094D' && w.charAt(i + 2) == '\u091E') {
+                out.append("gy");
+                i += 2;
+                char next = i + 1 < w.length() ? w.charAt(i + 1) : 0;
+                if (next == '\u094D') { i++; }
+                else if (matra(next) != null) { out.append(matra(next)); i++; }
+                else if (i + 1 < w.length()) out.append('a');
+                continue;
+            }
             String cons = consonant(c);
             if (cons != null) {
                 out.append(cons);
@@ -219,6 +306,7 @@ public final class TextUtil {
             if (m != null) { out.append(m); continue; }
             if (c == '\u0902' || c == '\u0901') { out.append('n'); continue; }
             if (c == '\u0903') { out.append('h'); continue; }
+            if (c == '\u0950') { out.append("om"); continue; }
             if (c < 128) out.append(c);
         }
         return out.toString();
@@ -238,7 +326,7 @@ public final class TextUtil {
             case '\u092A': return "p"; case '\u092B': return "f";
             case '\u092C': return "b"; case '\u092D': return "bh";
             case '\u092E': return "m"; case '\u092F': return "y";
-            case '\u0930': return "r"; case '\u0932': return "l";
+            case '\u0930': return "r"; case '\u0932': case '\u0933': return "l";
             case '\u0935': return "w"; case '\u0936': return "sh";
             case '\u0937': return "sh"; case '\u0938': return "s";
             case '\u0939': return "h"; case '\u0958': return "k";
@@ -250,11 +338,12 @@ public final class TextUtil {
     }
     private static String vowel(char c) {
         switch (c) {
-            case '\u0905': return "a"; case '\u0906': return "aa";
+            case '\u0905': case '\u0972': return "a"; case '\u0906': return "aa";
             case '\u0907': return "i"; case '\u0908': return "ee";
             case '\u0909': return "u"; case '\u090A': return "oo";
-            case '\u090F': return "e"; case '\u0910': return "ai";
-            case '\u0913': return "o"; case '\u0914': return "au";
+            case '\u090B': return "ri";
+            case '\u090D': case '\u090E': case '\u090F': return "e"; case '\u0910': return "ai";
+            case '\u0911': case '\u0912': case '\u0913': return "o"; case '\u0914': return "au";
             default: return null;
         }
     }
@@ -262,18 +351,30 @@ public final class TextUtil {
         switch (c) {
             case '\u093E': return "aa"; case '\u093F': return "i";
             case '\u0940': return "ee"; case '\u0941': return "u";
-            case '\u0942': return "oo"; case '\u0947': return "e";
-            case '\u0948': return "ai"; case '\u094B': return "o";
-            case '\u094C': return "au"; case '\u0943': return "ri";
+            case '\u0942': return "oo";
+            case '\u0945': case '\u0946': case '\u0947': return "e";
+            case '\u0948': return "ai";
+            case '\u0949': case '\u094A': case '\u094B': return "o";
+            case '\u094C': return "au"; case '\u0943': case '\u0962': case '\u0963': return "ri";
             default: return null;
         }
     }
-    /** Fuzzy word equality: exact, or 1 edit apart for longer words. */
+    /** Fuzzy word equality: exact, or 1 edit apart for longer words.
+     *  Numbers (#...) require exact equality so #2024 never matches #2025. */
     static boolean wordsMatch(String a, String b) {
         if (a.equals(b)) return true;
+        if (a.startsWith("#") || b.startsWith("#")) return false;
+        if (a.isEmpty() || b.isEmpty()) return false;
         String sa = skeleton(a), sb = skeleton(b);
-        if (sa.length() >= 2 && sa.equals(sb)
+        if (sa.length() >= 3 && sa.equals(sb)
                 && a.charAt(0) == b.charAt(0)) return true;
+        // Urdu drops short vowels, producing vowel-less 2-consonant tokens like "gr" (گھر)
+        // vs "gar" (घर). Require one side to have zero vowels so English pairs like bat/but
+        // or man/men never false-match.
+        if (sa.length() == 2 && sa.equals(sb)
+                && a.charAt(0) == b.charAt(0)
+                && Math.max(a.length(), b.length()) <= 4
+                && (a.equals(sa) || b.equals(sb))) return true;
         if (Math.min(a.length(), b.length()) < 5) return false;
         if (Math.abs(a.length() - b.length()) > 1) return false;
         int i = 0, j = 0, edits = 0;
@@ -288,32 +389,41 @@ public final class TextUtil {
         }
         return edits + (a.length() - i) + (b.length() - j) <= 1;
     }
-    /** Urdu-script Hindi (Whisper output) -> roman sound key. Urdu
-     *  spelling drops most short vowels, so skeleton matching below
-     *  compares consonant frames too (ghar == ghr). */
+    /** Urdu-script Hindi (Whisper output) -> roman sound key. */
     static String urduToRoman(String w) {
         StringBuilder out = new StringBuilder();
         for (int i = 0; i < w.length(); i++) {
             char c = w.charAt(i);
-            // word-initial vowel pairs: او = o (اوگی = ogi), ای = e
-            if (i == 0 && c == '\u0627' && i + 1 < w.length()
+            if (i == 0 && (c == '\u0627' || c == '\u0623') && i + 1 < w.length()
                     && w.charAt(i + 1) == '\u0648') { out.append("o"); i++; continue; }
-            if (i == 0 && c == '\u0627' && i + 1 < w.length()
+            if (i == 0 && (c == '\u0627' || c == '\u0625') && i + 1 < w.length()
                     && (w.charAt(i + 1) == '\u06CC' || w.charAt(i + 1) == '\u064A')) {
                 out.append("e"); i++; continue;
             }
             switch (c) {
-                case '\u0627': case '\u0622': out.append(i == 0 ? "a" : "aa"); break;
+                case '\u0627': case '\u0622': case '\u0623': case '\u0625': case '\u0671':
+                    out.append(i == 0 ? "a" : "aa"); break;
                 case '\u0628': out.append("b"); break;
                 case '\u067E': out.append("p"); break;
-                case '\u062A': case '\u0679': case '\u0637': out.append("t"); break;
+                case '\u062A': case '\u0679': case '\u0637': case '\u0629': out.append("t"); break;
                 case '\u062B': case '\u0633': case '\u0635': out.append("s"); break;
                 case '\u062C': out.append("j"); break;
                 case '\u0686': out.append("ch"); break;
-                case '\u062D': case '\u06C1': case '\u06BE': out.append("h"); break;
+                case '\u06BE': out.append("h"); break; // do-chashmi he = aspirate marker (bh, ph, kh, gh, chh)
+                case '\u062D': case '\u06C1': case '\u06C3': case '\u06C0': {
+                    // Real consonant h (e.g. بہت = bahut, پہلے = pehle, جارہاں = jarahan):
+                    // insert dropped short 'a' after a consonant so romanFold doesn't turn bh->b or ph->f.
+                    if (i > 0 && i < w.length() - 1 && out.length() > 0
+                            && "aeiouh".indexOf(out.charAt(out.length() - 1)) < 0) {
+                        out.append("ah");
+                    } else {
+                        out.append("h");
+                    }
+                    break;
+                }
                 case '\u062E': out.append("kh"); break;
                 case '\u062F': case '\u0688': out.append("d"); break;
-                case '\u0630': case '\u0632': case '\u0636': case '\u0638': out.append("j"); break;
+                case '\u0630': case '\u0632': case '\u0636': case '\u0638': case '\u0698': out.append("j"); break;
                 case '\u0631': case '\u0691': out.append("r"); break;
                 case '\u0634': out.append("sh"); break;
                 case '\u0639': out.append("a"); break;
@@ -325,8 +435,8 @@ public final class TextUtil {
                 case '\u0645': out.append("m"); break;
                 case '\u0646': case '\u06BA': out.append("n"); break;
                 case '\u0648': out.append(i == 0 ? "w" : "o"); break;
-                case '\u06CC': case '\u064A': out.append(i == 0 ? "y" : "i"); break;
-                case '\u06D2': out.append("e"); break;
+                case '\u06CC': case '\u064A': case '\u0649': out.append(i == 0 ? "y" : "i"); break;
+                case '\u06D2': case '\u06D3': out.append("e"); break;
                 case '\u0626': out.append("i"); break;
                 case '\u0624': out.append("o"); break;
                 case '\u0621': case '\u0640': break;
@@ -343,10 +453,15 @@ public final class TextUtil {
         // only touch pure-roman words
         for (char c : w.toCharArray()) if (c > 127) return w;
         w = w.replace("ph", "f").replace("v", "w").replace("z", "j")
+             .replace("qu", "kw").replace("ck", "k")
              .replace("aa", "a").replace("ee", "i").replace("oo", "u")
              .replace("kh", "k").replace("gh", "g").replace("chh", "ch")
              .replace("th", "t").replace("dh", "d").replace("bh", "b")
              .replace("sh", "s");
+        w = w.replaceAll("c(?=[eiy])", "s")
+             .replaceAll("c(?!h)", "k")
+             .replaceAll("ow$", "o")
+             .replaceAll("([a-z])\\1+", "$1");
         return w;
     }
 
@@ -358,17 +473,17 @@ public final class TextUtil {
             "aur","mera","meri","mere","tera","teri","uska","uski","iska","iski",
             "ye","yeh","wo","woh","kar","karke","karo","gaya","gayi","gaye",
             "raha","rahi","rahe","tha","thi","bhi","se","ka","ki","ke",
-            "ko","ne","par","pe","mein","ab","phir","lekin","agar",
+            "ko","ne","pe","mein","ab","phir","lekin","agar",
             "matlab","doston","dosto","dekho","suno","batao","hoga","hogi",
             "hua","hui","ho","hota","hoti","chahiye","wala","wali","wale",
             "bahut","bohot","zyada","sab","kuch","koi","ek","teen",
-            "aaj","kal","jab","tab","isliye","kyunki","warna","sirf","bina",
+            "aaj","kal","jab","isliye","kyunki","warna","sirf","bina",
             "saath","baad","pehle","andar","bahar","upar","neeche","ghar",
             "ladka","ladki","bhai","didi","mummy","papa","dadi","nani",
             "khel","khaana","khana","paani","pani","raat","subah","shaam",
             "accha","acha","theek","thik","galat","sahi","bada","badi",
             "chota","choti","naya","nayi","purana","pehla","dusra","teesra",
-            "aaya","aayi","gaya","mila","mili","bola","boli","dekha","dekhi",
+            "aaya","aayi","mila","mili","bola","boli","dekha","dekhi",
             "suna","suni","kiya","diya","liya","rakha","bana","bani","chal",
             "ruk","jao","aao","bolo","samjho","socho","jaano","maano"));
     private static final java.util.Set<String> ENGLISH_WORDS =
@@ -401,27 +516,34 @@ public final class TextUtil {
             "die","died","send","sent","build","built","stay","stayed",
             "fall","fell","cut","reach","reached","kill","killed","remain",
             "remained","suggest","raise","pass","passed","sell","sold",
-            "require","report","decide","decided","pull","pulled"));
+            "require","report","decide","decided","pull","pulled",
+            "is","are","was","were","be","been","am","it","its","in","on","at",
+            "to","of","as","by","we","us","our","my","me","he","she","his","her",
+            "not","no","yes","go","one","two","three","four","five","if","so","or","an","a"));
     /** Whisper language for the expected line: "hi" for Hindi (any
-     *  Devanagari/Urdu script) and Hinglish (Roman Hindi words),
-     *  "en" only for a clearly English Roman line. Default is "hi",
-     *  never "auto"/"en": Bilal's lines are Hindi/Hinglish, and
-     *  auto-detect on short Hindi lines produced garbage. */
+     *  Devanagari/Urdu letters) and Hinglish (Roman Hindi majority),
+     *  "en" for a clearly English Roman line. Default is "hi". */
     public static String whisperLanguage(String expectedLine) {
         if (expectedLine == null || expectedLine.trim().isEmpty()) return "hi";
+        int devLetters = 0, urduLetters = 0, latinLetters = 0;
         for (char c : expectedLine.toCharArray()) {
-            if (c >= '\u0900' && c <= '\u097F') return "hi"; // Devanagari
-            if (c >= '\u0600' && c <= '\u06FF') return "hi"; // Urdu script Hindi
+            if (!Character.isLetter(c)) continue;
+            if (c >= '\u0900' && c <= '\u097F') devLetters++;
+            else if (c >= '\u0600' && c <= '\u06FF') urduLetters++;
+            else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) latinLetters++;
         }
+        if (devLetters > 0 && devLetters >= latinLetters / 3) return "hi";
+        if (urduLetters > 0 && urduLetters >= latinLetters / 3) return "hi";
         int hindi = 0, english = 0;
-        for (String raw : expectedLine.toLowerCase().split("[^a-z]+")) {
+        for (String raw : expectedLine.toLowerCase(java.util.Locale.ROOT).split("[^a-z]+")) {
             if (raw.isEmpty()) continue;
             if (HINGLISH_WORDS.contains(raw)) hindi++;
             else if (ENGLISH_WORDS.contains(raw)) english++;
         }
+        if (english > hindi && english >= 1) return "en";
         if (hindi > 0) return "hi";
         if (english >= 1) return "en";
-        return "hi"; // no signal: Hindi default, never auto/en
+        return "hi"; // no signal: Hindi default, never auto
     }
 
     // ---------------- matching ----------------
@@ -441,8 +563,10 @@ public final class TextUtil {
     }
     static double wordSimilarity(String a,String b){
         if(wordsMatch(a,b)) return 1.0;
+        if(a.startsWith("#")||b.startsWith("#")) return 0;
         int la=a.length(),lb=b.length();
         if(la==0||lb==0) return 0;
+        if(Math.max(la,lb)<=2) return 0; // avoid ka==ki / do==go false 0.5 overlap
         int[][] d=new int[la+1][lb+1];
         for(int i=0;i<=la;i++)d[i][0]=i;
         for(int j=0;j<=lb;j++)d[0][j]=j;
@@ -450,7 +574,7 @@ public final class TextUtil {
             d[i][j]=Math.min(Math.min(d[i-1][j]+1,d[i][j-1]+1),
                     d[i-1][j-1]+(a.charAt(i-1)==b.charAt(j-1)?0:1));
         double sim=1.0-(double)d[la][lb]/Math.max(la,lb);
-        return sim<0.5?0:sim;
+        return sim<0.55?0:sim;
     }
 
     /** Bilal v29: fuzzy majority match, >50% + end reached = correct. Both sides
@@ -466,36 +590,41 @@ public final class TextUtil {
         double[][] dp=new double[n+1][g+1];
         for(int i=n-1;i>=0;i--)for(int j=g-1;j>=0;j--){
             double take=wordSimilarity(want.get(i),got.get(j))+dp[i+1][j+1];
+            // Handle merged adjacent tokens common in Whisper Urdu output (e.g. "جارہاں" for "जा रहा").
+            if(i+1<n && !want.get(i).startsWith("#") && !want.get(i+1).startsWith("#")
+                    && !got.get(j).startsWith("#") && got.get(j).length()>=4){
+                double ms=wordSimilarity(want.get(i)+want.get(i+1),got.get(j));
+                if(ms>=0.75) take=Math.max(take,2.0*ms+dp[i+2][j+1]);
+            }
             dp[i][j]=Math.max(take,Math.max(dp[i+1][j],dp[i][j+1]));
         }
         double score=dp[0][0];
         m.matched=(int)Math.round(score);
-        int denom=Math.max(n,Math.min(g,n+2));
+        int denom=Math.max(n,g);
         m.similarity=score/denom;
         m.percent=(int)Math.round(m.similarity*100);
         int tailFrom = Math.max(0, got.size() - 4);
-        for (int i = Math.max(0, want.size() - 2); i < want.size(); i++)
-            for (int j = tailFrom; j < got.size(); j++)
+        int wantTailFrom = Math.max(0, want.size() - 2);
+        for (int i = wantTailFrom; i < want.size(); i++) {
+            for (int j = tailFrom; j < got.size(); j++) {
                 if (wordsMatch(want.get(i), got.get(j))
-                        || wordSimilarity(want.get(i), got.get(j)) >= 0.5)
+                        || (want.get(i).length() >= 4
+                            && wordSimilarity(want.get(i), got.get(j)) >= 0.72)) {
                     m.endReached = true;
-        // Bilal v29 majority rule: most words matched + line end
-        // reached = correct. Half line (no end) and wholly wrong
-        // sentence fail. Supersedes the v24 80% rule.
-        m.pass = m.similarity > 0.50 && m.endReached;
-        return m;
-    }
-
-    private static int lcs(List<String> a, List<String> b) {
-        int[][] dp = new int[a.size() + 1][b.size() + 1];
-        for (int i = a.size() - 1; i >= 0; i--) {
-            for (int j = b.size() - 1; j >= 0; j--) {
-                dp[i][j] = wordsMatch(a.get(i), b.get(j))
-                        ? dp[i + 1][j + 1] + 1
-                        : Math.max(dp[i + 1][j], dp[i][j + 1]);
+                }
+                if (i + 1 < want.size() && !want.get(i).startsWith("#")
+                        && !want.get(i + 1).startsWith("#")
+                        && !got.get(j).startsWith("#") && got.get(j).length() >= 4
+                        && wordSimilarity(want.get(i) + want.get(i + 1), got.get(j)) >= 0.75) {
+                    m.endReached = true;
+                }
             }
         }
-        return dp[0][0];
+        // Bilal v29 majority rule: most words matched + line end reached = correct.
+        // Also pass when >=72% of the line matched so a single dropped tail particle
+        // ("है"/"हूँ") never falsely rejects a clean take. Half-lines (<=50%) still fail.
+        m.pass = m.similarity > 0.50 && (m.endReached || m.similarity >= 0.72);
+        return m;
     }
 
     // ---------------- v3: dictionary-aware match + feedback ----------------
@@ -503,30 +632,70 @@ public final class TextUtil {
         public List<String> matchedWords=new ArrayList<>();
         public List<String> missedWords=new ArrayList<>();
     }
-    /** dict: word -> heardAs list. Heard word counts as the dictionary word. */
+    /** dict: word -> heardAs list. Supports multi-word phrases via longest-match n-gram replacement. */
     public static Match matchDict(String line,String heard,Map<String,List<String>> dict){
         if(dict==null||dict.isEmpty()) return match(line,heard);
         List<String> got=normalizeWords(heard);
-        // map heard-as forms back to the taught word
-        Map<String,String> back=new HashMap<>();
+        List<String[]> patterns=new ArrayList<>();
+        List<String> targets=new ArrayList<>();
         for(Map.Entry<String,List<String>> e:dict.entrySet()){
+            if(e.getKey()==null||e.getValue()==null) continue;
             List<String> w=normalizeWords(e.getKey());
             if(w.isEmpty()) continue;
+            String target=join(w,0,w.size());
             for(String h:e.getValue()){
-                for(String hw:normalizeWords(h)) back.put(hw,w.get(0));
+                if(h==null) continue;
+                List<String> hw=normalizeWords(h);
+                if(hw.isEmpty()) continue;
+                patterns.add(hw.toArray(new String[0]));
+                targets.add(target);
             }
         }
+        // Sort longest pattern first so multi-word phrases match before single words.
+        Integer[] order=new Integer[patterns.size()];
+        for(int i=0;i<order.length;i++) order[i]=i;
+        java.util.Arrays.sort(order,(a,b)->Integer.compare(patterns.get(b).length,patterns.get(a).length));
+
         StringBuilder sb=new StringBuilder();
-        for(String g:got) sb.append(back.containsKey(g)?back.get(g):g).append(' ');
+        for(int i=0;i<got.size();){
+            String matchedTarget=null; int matchedLen=0;
+            for(int oi:order){
+                String[] pat=patterns.get(oi);
+                if(i+pat.length>got.size()) continue;
+                boolean ok=true;
+                for(int k=0;k<pat.length;k++){
+                    if(!got.get(i+k).equals(pat[k])){ ok=false; break; }
+                }
+                if(ok){ matchedTarget=targets.get(oi); matchedLen=pat.length; break; }
+            }
+            if(matchedTarget!=null){
+                if(sb.length()>0) sb.append(' ');
+                sb.append(matchedTarget);
+                i+=matchedLen;
+            }else{
+                if(sb.length()>0) sb.append(' ');
+                sb.append(got.get(i));
+                i++;
+            }
+        }
         return match(line,sb.toString());
     }
     public static Feedback feedback(String line,String heard){
         Feedback f=new Feedback();
+        if(line==null||line.trim().isEmpty()) return f;
         List<String> wantRaw=new ArrayList<>();
-        for(String w:line.trim().split("\\s+")) if(!w.isEmpty()) wantRaw.add(w);
-        List<String> want=normalizeWords(line);
+        List<int[]> rawRange=new ArrayList<>();
+        List<String> want=new ArrayList<>();
+        for(String raw:line.trim().split("\\s+")){
+            if(raw.isEmpty()) continue;
+            List<String> parts=normalizeWords(raw);
+            if(parts.isEmpty()) continue;
+            int st=want.size();
+            want.addAll(parts);
+            wantRaw.add(raw);
+            rawRange.add(new int[]{st, want.size()});
+        }
         List<String> got=normalizeWords(heard);
-        // LCS alignment to mark matched positions
         int n=want.size(),m=got.size();
         int[][] dp=new int[n+1][m+1];
         for(int i=n-1;i>=0;i--)for(int j=m-1;j>=0;j--)
@@ -537,44 +706,70 @@ public final class TextUtil {
             if(wordsMatch(want.get(i),got.get(j))){hit[i]=true;i++;j++;}
             else if(dp[i+1][j]>=dp[i][j+1]) i++; else j++;
         }
-        for(int k=0;k<n;k++){
-            String raw=k<wantRaw.size()?wantRaw.get(k):want.get(k);
-            if(hit[k]) f.matchedWords.add(raw); else f.missedWords.add(raw);
+        for(int r=0;r<wantRaw.size();r++){
+            int st=rawRange.get(r)[0], en=rawRange.get(r)[1];
+            int hits=0;
+            for(int k=st;k<en;k++) if(hit[k]) hits++;
+            if(hits*2>=en-st && hits>0) f.matchedWords.add(wantRaw.get(r));
+            else f.missedWords.add(wantRaw.get(r));
         }
         return f;
     }
     /** gap kind after line idx: 0 sentence, 1 clause, 2 mid */
     public static int gapKind(String line){
+        if(line==null) return 2;
         String t=line.trim(); if(t.isEmpty()) return 2;
-        char c=t.charAt(t.length()-1);
-        if(c=='.'||c=='।'||c=='!'||c=='?') return 0;
-        if(c==','||c==';'||c==':') return 1;
+        int end=t.length()-1;
+        while(end>0 && "\"')]}”’".indexOf(t.charAt(end))>=0) end--;
+        char c=t.charAt(end);
+        if(c=='.'||c=='।'||c=='॥'||c=='!'||c=='?'||c=='۔'||c=='؟') return 0;
+        if(c==','||c==';'||c==':'||c=='،'||c=='؛') return 1;
         return 2;
     }
+
+    // Intentional reduplication (द्विरुक्ति) that must NOT be stripped or flagged as typos.
+    private static final java.util.Set<String> REDUPLICATION_OK =
+            new java.util.HashSet<>(java.util.Arrays.asList(
+            "धीरे","बार","अलग","छोटे","छोटा","छोटी","बड़े","बड़ा","बड़ी","कभी",
+            "साथ","हाँ","हा","नहीं","जल्दी","रोज़","रोज","घर","हर","कुछ","कहीं",
+            "थोड़ा","थोड़ी","थोड़े","बहुत","अच्छा","अच्छे","नए","नया","नई","पुराने",
+            "कदम","पल","दिन","साल","बात","तरह","बार-बार","साफ़","साफ","ठीक","गोल",
+            "that","had","very","so","ha","no","yes","blah","bye"));
+
+    private static boolean isAllowedRepeat(String word) {
+        String clean = word.replaceAll("[।॥.,!?;:\"'۔؟،؛]+", "").toLowerCase(java.util.Locale.ROOT);
+        return REDUPLICATION_OK.contains(clean);
+    }
+
     // ---------------- mistake scan ----------------
     public static List<String> mistakeScan(String script){
         List<String> out=new ArrayList<>();
         if(script==null) return out;
-        if(script.matches("(?s).*\\d.*")) out.add("अंक (नंबर) हैं — बोलने में शब्द लिखो, जैसे 15 की जगह पंद्रह।");
-        if(script.contains("[")||script.contains("]")||script.contains("("))
+        if(script.matches("(?s).*[0-9\\u0966-\\u096F\\u0660-\\u0669\\u06F0-\\u06F9].*"))
+            out.add("अंक (नंबर) हैं — बोलने में शब्द लिखो, जैसे 15 की जगह पंद्रह।");
+        if(script.contains("[")||script.contains("]")||script.contains("(")||script.contains(")"))
             out.add("ब्रैकेट वाले नोट हैं — ये बोले नहीं जाएँगे, हटा दो।");
-        if(script.contains("http")||script.contains("www.")||script.contains(".com"))
+        if(script.matches("(?si).*(https?://|www\\.|\\b\\S+\\.(com|in|org|net)\\b|youtu\\.be).*"))
             out.add("लिंक है — लिंक बोलना नहीं है, हटा दो।");
         if(script.matches("(?s).*\\d{1,2}:\\d{2}.*")) out.add("टाइमस्टैम्प जैसा नंबर है — जाँच लो।");
         String[] words=script.trim().split("\\s+");
         for(int i=1;i<words.length;i++){
-            String a=words[i-1].toLowerCase(),b=words[i].toLowerCase();
-            if(!a.isEmpty()&&a.equals(b)){ out.add("एक ही शब्द दो बार आया है: "+words[i]); break; }
+            String a=words[i-1].replaceAll("[।॥.,!?;:\"'۔؟،؛]+","").toLowerCase(java.util.Locale.ROOT);
+            String b=words[i].replaceAll("[।॥.,!?;:\"'۔؟،؛]+","").toLowerCase(java.util.Locale.ROOT);
+            if(!a.isEmpty()&&a.equals(b)&&!isAllowedRepeat(a)){
+                out.add("एक ही शब्द दो बार आया है: "+words[i]); break;
+            }
         }
-        for(String sent:script.split("[।.!?]")){
+        for(String sent:script.split("[।॥.!?۔؟]")){
             if(wordCount(sent)>35) { out.add("एक वाक्य बहुत लंबा है, बीच में साँस की जगह नहीं है। कॉमा लगाओ।"); break; }
         }
-        if(script.matches("(?s).*(?i)(speaker|narrator|voice ?over)\\s*:.*"))
+        if(script.matches("(?s).*(?i)(speaker|narrator|voice ?over|host|anchor|वक्ता|एंकर|सूत्रधार|होस्ट)\\s*:.*"))
             out.add("स्पीकर का नाम लिखा है — वो बोलना नहीं है।");
         return out;
     }
     private static final String[] HINDI_NUM={"शून्य","एक","दो","तीन","चार","पाँच","छह","सात","आठ","नौ","दस","ग्यारह","बारह","तेरह","चौदह","पंद्रह","सोलह","सत्रह","अठारह","उन्नीस","बीस","इक्कीस","बाईस","तेईस","चौबीस","पच्चीस","छब्बीस","सत्ताईस","अट्ठाईस","उनतीस","तीस","इकतीस","बत्तीस","तैंतीस","चौंतीस","पैंतीस","छत्तीस","सैंतीस","अड़तीस","उनतालीस","चालीस","इकतालीस","बयालीस","तैंतालीस","चवालीस","पैंतालीस","छियालीस","सैंतालीस","अड़तालीस","उनचास","पचास","इक्यावन","बावन","तिरपन","चौवन","पचपन","छप्पन","सत्तावन","अट्ठावन","उनसठ","साठ","इकसठ","बासठ","तिरसठ","चौंसठ","पैंसठ","छियासठ","सड़सठ","अड़सठ","उनहत्तर","सत्तर","इकहत्तर","बहत्तर","तिहत्तर","चौहत्तर","पचहत्तर","छिहत्तर","सतहत्तर","अठहत्तर","उनासी","अस्सी","इक्यासी","बयासी","तिरासी","चौरासी","पचासी","छियासी","सत्तासी","अट्ठासी","नवासी","नब्बे","इक्यानवे","बानवे","तिरानवे","चौरानवे","पचानवे","छियानवे","सत्तानवे","अट्ठानवे","निन्यानवे"};
     public static String hindiNumber(long n){
+        if(n==Long.MIN_VALUE) return "माइनस बहुत बड़ी संख्या";
         if(n<0) return "माइनस "+hindiNumber(-n);
         if(n<100) return HINDI_NUM[(int)n];
         if(n<1000) return HINDI_NUM[(int)(n/100)]+" सौ"+(n%100>0?" "+HINDI_NUM[(int)(n%100)]:"");
@@ -582,54 +777,87 @@ public final class TextUtil {
         if(n<10000000) return hindiNumber(n/100000)+" लाख"+(n%100000>0?" "+hindiNumber(n%100000):"");
         return hindiNumber(n/10000000)+" करोड़"+(n%10000000>0?" "+hindiNumber(n%10000000):"");
     }
-    /** Replace digit numbers with Hindi number-words (Devanagari). */
+    /** Replace standalone integer numbers with Hindi number-words (Devanagari).
+     *  Preserves trailing commas, decimals (3.5), times (10:30), URLs, and 8+ digit phone numbers. */
     public static String fixNumbers(String script){
-        java.util.regex.Matcher m=java.util.regex.Pattern.compile("\\d[\\d,]*").matcher(script);
+        if(script==null) return "";
+        StringBuilder norm=new StringBuilder(script.length());
+        for(char c:script.toCharArray()) norm.append(foldDigit(c));
+        String src=norm.toString();
+        java.util.regex.Matcher m=java.util.regex.Pattern
+                .compile("(?<![\\w./:])(\\d+(?:,\\d{2,3})*)(?![\\d.:/])")
+                .matcher(src);
         StringBuffer sb=new StringBuffer();
         while(m.find()){
-            String num=m.group().replace(",","");
-            String rep;
-            try{ rep=hindiNumber(Long.parseLong(num)); }catch(Exception e){ rep=m.group(); }
+            String tok=m.group(1);
+            String num=tok.replace(",","");
+            String rep=tok;
+            if(num.length()<=7){
+                try{ rep=hindiNumber(Long.parseLong(num)); }catch(Exception e){ rep=tok; }
+            }
             m.appendReplacement(sb,java.util.regex.Matcher.quoteReplacement(rep));
         }
         m.appendTail(sb);
         return sb.toString();
     }
     public static String safeCleanup(String script){
+        if(script==null) return "";
         String s=script;
         s=s.replaceAll("\\[[^\\]]*\\]"," ");
         s=s.replaceAll("\\([^)]*\\)"," ");
-        s=s.replaceAll("https?://\\S+"," ");
-        s=s.replaceAll("\\s+"," ").trim();
-        // remove doubled words
-        String[] w=s.split(" ");
-        StringBuilder sb=new StringBuilder(); String prev="";
-        for(String word:w){
-            if(word.equalsIgnoreCase(prev)) continue;
-            if(sb.length()>0) sb.append(' ');
-            sb.append(word); prev=word;
+        s=s.replaceAll("(?i)(https?://|www\\.)\\S+(?<![।॥.,!?;:])"," ");
+        // Preserve line breaks while normalizing spaces inside each line.
+        String[] lines=s.split("\\r?\\n");
+        StringBuilder out=new StringBuilder();
+        for(String ln:lines){
+            String t=ln.replaceAll("[ \\t]+"," ").trim();
+            if(t.isEmpty()) continue;
+            String[] w=t.split(" ");
+            StringBuilder sb=new StringBuilder(); String prev="";
+            for(String word:w){
+                if(word.equalsIgnoreCase(prev) && !isAllowedRepeat(word)) continue;
+                if(sb.length()>0) sb.append(' ');
+                sb.append(word); prev=word;
+            }
+            if(out.length()>0) out.append('\n');
+            out.append(sb);
         }
-        return sb.toString();
+        return out.toString();
     }
     // ---------------- director helpers ----------------
+    private static int baseCharCount(String w){
+        int n=0;
+        for(char c:w.toCharArray()){
+            if(isSilentJoinOrDiacritic(c) || isDevanagariMark(c)) continue;
+            n++;
+        }
+        return n;
+    }
     public static List<String> hardWords(String script){
         List<String> out=new ArrayList<>();
+        if(script==null||script.trim().isEmpty()) return out;
         for(String w:script.trim().split("\\s+")){
-            String clean=w.replaceAll("[।.,!?;:\"']","");
-            if(clean.length()>=9 && !out.contains(clean)) out.add(clean);
+            String clean=w.replaceAll("[।॥.,!?;:\"'۔؟،؛()\\[\\]]","");
+            boolean hasIndic=false;
+            for(char c:clean.toCharArray()) if(c>='\u0900'&&c<='\u097F'){ hasIndic=true; break; }
+            int minLen=hasIndic?5:9;
+            if(baseCharCount(clean)>=minLen && !out.contains(clean)) out.add(clean);
             if(out.size()>=8) break;
         }
         return out;
     }
     public static int estSeconds(String script){
-        // ~190 words per minute narration pace
-        return Math.max(1,(int)Math.round(wordCount(script)*60.0/190.0));
+        int wc=wordCount(script);
+        if(wc==0) return 0;
+        // ~150 words per minute natural Hindi/multilingual narration pace
+        return Math.max(1,(int)Math.round(wc*60.0/150.0));
     }
     public static String deliveryTag(int idx,int total,String line){
+        String safe=line==null?"":line;
         if(idx==0) return "हुक — तेज़ और साफ़, पहले तीन सेकंड में पकड़ो";
         if(idx==total-1) return "आख़िरी लाइन — धीरे, वज़न के साथ, लूप के लिए";
-        if(line.contains("?")) return "सवाल — आवाज़ थोड़ी उठाओ";
-        if(line.contains("!")) return "ज़ोर — एनर्जी बढ़ाओ";
+        if(safe.contains("?")||safe.contains("؟")) return "सवाल — आवाज़ थोड़ी उठाओ";
+        if(safe.contains("!")) return "ज़ोर — एनर्जी बढ़ाओ";
         if(idx==total-2) return "पेऑफ़ — जवाब यहाँ दो, फिर सी टी ए";
         return "सामान्य — एक फ्लो में, बिना रुके";
     }

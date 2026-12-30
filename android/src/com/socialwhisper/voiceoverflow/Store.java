@@ -67,9 +67,10 @@ public final class Store {
 
     // ---------- hashing ----------
     public static String hashSecret(String secret, String saltB64){
+        PBEKeySpec spec = null;
         try{
             byte[] salt = Base64.decode(saltB64, Base64.DEFAULT);
-            PBEKeySpec spec = new PBEKeySpec(secret.toCharArray(), salt, 60000, 256);
+            spec = new PBEKeySpec(secret.toCharArray(), salt, 60000, 256);
             byte[] h = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
                     .generateSecret(spec).getEncoded();
             return Base64.encodeToString(h, Base64.NO_WRAP);
@@ -79,6 +80,8 @@ public final class Store {
                 md.update(Base64.decode(saltB64, Base64.DEFAULT));
                 return Base64.encodeToString(md.digest(secret.getBytes("UTF-8")), Base64.NO_WRAP);
             }catch(Exception e2){ return ""; }
+        }finally{
+            if(spec!=null) spec.clearPassword();
         }
     }
     public static String newSalt(){
@@ -86,7 +89,11 @@ public final class Store {
         return Base64.encodeToString(s, Base64.NO_WRAP);
     }
     public static boolean verifySecret(String secret, String salt, String expected){
-        return expected != null && expected.equals(hashSecret(secret, salt));
+        if(expected == null || expected.isEmpty() || salt == null || salt.isEmpty()) return false;
+        String got = hashSecret(secret, salt);
+        return MessageDigest.isEqual(
+                got.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                expected.getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
     // ---------- json helpers ----------
@@ -102,6 +109,7 @@ public final class Store {
     // ---------- accounts / session ----------
     public JSONArray users(){ return arr("users"); }
     public JSONObject findUser(String email){
+        if(email==null) return null;
         JSONArray u = users();
         for(int i=0;i<u.length();i++){
             JSONObject o = u.optJSONObject(i);
@@ -123,14 +131,20 @@ public final class Store {
     }
     /** returns null on success, error message (Hindi) otherwise */
     public String signUpEmail(String name, String email, String password){
-        email = email.trim().toLowerCase();
-        if(!email.contains("@") || !email.contains(".")) return "सही ईमेल लिखो।";
+        if(email==null) return "सही ईमेल लिखो।";
+        if(password==null) password="";
+        email = email.trim().toLowerCase(java.util.Locale.ROOT);
+        if(!email.contains("@") || !email.contains(".") || email.length()<5) return "सही ईमेल लिखो।";
+        // Never allow unverified local email signup to claim the founder's owner email.
+        if(OWNER_EMAIL.equalsIgnoreCase(email))
+            return "ये अकाउंट सिर्फ़ Google साइन-इन से खुलेगा।";
         if(password.length() < 6) return "पासवर्ड कम से कम छह अक्षर का रखो।";
         if(findUser(email)!=null) return "इस ईमेल का अकाउंट पहले से है। साइन इन करो।";
-        if(!signupsOn() && !email.equals(OWNER_EMAIL)) return "अभी नए अकाउंट बंद हैं।";
+        if(!signupsOn()) return "अभी नए अकाउंट बंद हैं।";
         try{
             JSONObject u=new JSONObject();
-            u.put("name", name.trim().isEmpty()? email.split("@")[0] : name.trim());
+            String safeName = name==null?"":name.trim();
+            u.put("name", safeName.isEmpty()? email.split("@")[0] : safeName);
             u.put("email", email); u.put("provider","email");
             String salt=newSalt(); u.put("salt",salt);
             u.put("hash", hashSecret(password, salt));
@@ -142,7 +156,9 @@ public final class Store {
         }catch(Exception e){ return "अकाउंट नहीं बना। फिर से कोशिश करो।"; }
     }
     public String signInEmail(String email, String password){
-        email=email.trim().toLowerCase();
+        if(email==null) return "सही ईमेल लिखो।";
+        if(password==null) password="";
+        email=email.trim().toLowerCase(java.util.Locale.ROOT);
         JSONObject u=findUser(email);
         if(u==null) return "इस ईमेल का अकाउंट नहीं मिला। पहले अकाउंट बनाओ।";
         if(u.optBoolean("disabled")) return "ये अकाउंट बंद किया गया है। सपोर्ट से बात करो।";
@@ -152,10 +168,17 @@ public final class Store {
             return "पासवर्ड गलत है। फिर से लिखो।";
         setSession(email); return null;
     }
-    public void signInGoogle(String name, String email, String picture){
-        email=email.trim().toLowerCase();
+    /** Returns null on success, Hindi error message if disabled or invalid. */
+    public String signInGoogle(String name, String email, String picture){
+        if(email==null || email.trim().isEmpty()) return "सही ईमेल नहीं मिला।";
+        email=email.trim().toLowerCase(java.util.Locale.ROOT);
         JSONObject u=findUser(email);
+        if(u!=null && u.optBoolean("disabled")){
+            return "ये अकाउंट बंद किया गया है। सपोर्ट से बात करो।";
+        }
         if(u==null){
+            if(!signupsOn() && !OWNER_EMAIL.equalsIgnoreCase(email))
+                return "अभी नए अकाउंट बंद हैं।";
             u=new JSONObject();
             try{
                 u.put("name", name==null||name.isEmpty()? email.split("@")[0]:name);
@@ -164,10 +187,20 @@ public final class Store {
                 u.put("created", System.currentTimeMillis()); u.put("disabled",false);
             }catch(Exception ignored){}
             saveUser(u); audit("signup_google", email);
+        }else{
+            try{
+                if(name!=null && !name.isEmpty()) u.put("name", name);
+                if(picture!=null && !picture.isEmpty()) u.put("picture", picture);
+                saveUser(u);
+            }catch(Exception ignored){}
         }
         setSession(email);
+        return null;
     }
-    public void setSession(String email){ p.edit().putString("session_email", email).apply(); }
+    public void setSession(String email){
+        String norm = email==null?"":email.trim().toLowerCase(java.util.Locale.ROOT);
+        p.edit().putString("session_email", norm).apply();
+    }
     public String sessionEmail(){ return p.getString("session_email",""); }
     public void signOut(){ p.edit().remove("session_email").apply(); }
     public JSONObject currentUser(){
@@ -209,7 +242,7 @@ public final class Store {
     public boolean verifyPin(String pin){
         if(pinLockRemainingMs()>0) return false;
         boolean ok = verifySecret(pin, p.getString("pin_salt",""), p.getString("pin_hash",""));
-        if(ok){ p.edit().putInt("pin_fails",0).apply(); }
+        if(ok){ p.edit().putInt("pin_fails",0).remove("pin_lock_until").apply(); }
         else{
             int fails=p.getInt("pin_fails",0)+1;
             long lockMs = fails>=5 ? Math.min(6L*3600*1000, 5L*60*1000*(1L<<Math.min(6,fails-5))) : 0;
@@ -229,7 +262,7 @@ public final class Store {
         return out;
     }
     public void addManager(String email){
-        email=email.trim().toLowerCase(); if(email.isEmpty()) return;
+        email=email.trim().toLowerCase(java.util.Locale.ROOT); if(email.isEmpty()) return;
         JSONArray m=arr("managers");
         for(int i=0;i<m.length();i++) if(email.equalsIgnoreCase(m.optString(i))) return;
         m.put(email); putArr("managers",m); audit("manager_add",email);
@@ -242,7 +275,7 @@ public final class Store {
 
     // premium: email -> expiry millis (Long.MAX_VALUE = lifetime)
     public void activatePremium(String email, int months, boolean lifetime){
-        email=email.trim().toLowerCase();
+        email=email.trim().toLowerCase(java.util.Locale.ROOT);
         JSONObject prem=obj("premium");
         long now=System.currentTimeMillis();
         long cur=prem.optLong(email,0);
@@ -252,12 +285,20 @@ public final class Store {
         putObj("premium",prem);
         audit("premium", email+" "+(lifetime?"lifetime":months+"mo"));
     }
+    public void revokePremium(String email){
+        if(email==null) return;
+        email=email.trim().toLowerCase(java.util.Locale.ROOT);
+        JSONObject prem=obj("premium");
+        prem.remove(email);
+        putObj("premium",prem);
+        audit("premium_revoke", email);
+    }
     public boolean isPremium(String email){
         if(email==null||email.isEmpty()) return false;
-        return obj("premium").optLong(email.toLowerCase(),0) > System.currentTimeMillis();
+        return obj("premium").optLong(email.toLowerCase(java.util.Locale.ROOT),0) > System.currentTimeMillis();
     }
     public String premiumLabel(String email){
-        long exp=obj("premium").optLong(email==null?"":email.toLowerCase(),0);
+        long exp=obj("premium").optLong(email==null?"":email.toLowerCase(java.util.Locale.ROOT),0);
         if(exp<=System.currentTimeMillis()) return "Free";
         if(exp==Long.MAX_VALUE) return "Premium Lifetime";
         long days=(exp-System.currentTimeMillis())/(24L*3600*1000);
@@ -269,60 +310,88 @@ public final class Store {
         JSONObject u=findUser(email); if(u==null) return;
         try{ u.put("disabled",disabled); }catch(Exception ignored){}
         saveUser(u); audit(disabled?"user_disable":"user_enable", email);
+        if(disabled && email.equalsIgnoreCase(sessionEmail())) signOut();
     }
 
-    // ---------- support ----------
+    // ---------- support (isolated per-user threads) ----------
+    public List<String> supportUserEmails(){
+        List<String> out=new ArrayList<>();
+        if(!isOwner() && !isManager()) return out;
+        for(String k: p.getAll().keySet()){
+            if(k.startsWith("acct:") && k.endsWith(":support")){
+                out.add(k.substring(5, k.length()-":support".length()));
+            }
+        }
+        java.util.Collections.sort(out);
+        return out;
+    }
+    public JSONArray supportThread(String userEmail){
+        if(userEmail==null||userEmail.trim().isEmpty()) return arr(ukey("support"));
+        if(!isOwner() && !isManager() && !userEmail.equalsIgnoreCase(sessionEmail()))
+            return arr(ukey("support"));
+        return arr(accountKeyFor(userEmail, "support"));
+    }
+    /** Always returns ONLY the signed-in account's own support thread. */
+    public JSONArray mySupportMessages(){
+        return arr(ukey("support"));
+    }
     public JSONArray supportMessages(){
         if(isOwner() || isManager()){
             JSONArray out=new JSONArray();
-            java.util.List<String> keys=new ArrayList<>();
+            List<String> keys=new ArrayList<>();
             for(String k: p.getAll().keySet())
                 if(k.startsWith("acct:") && k.endsWith(":support")) keys.add(k);
             java.util.Collections.sort(keys);
             for(String k: keys){
                 JSONArray a=arr(k);
-                for(int i=0;i<a.length();i++) out.put(a.optJSONObject(i));
+                String owner=k.substring(5, k.length()-":support".length());
+                for(int i=0;i<a.length();i++){
+                    JSONObject m=a.optJSONObject(i);
+                    if(m!=null){
+                        try{
+                            JSONObject copy=new JSONObject(m.toString());
+                            if(!copy.has("thread")) copy.put("thread", owner);
+                            out.put(copy);
+                        }catch(Exception ignored){}
+                    }
+                }
             }
             return out;
         }
         return arr(ukey("support"));
     }
-    public void addSupport(String from, String text, boolean fromTeam){
-        // Team reply from owner/manager goes to the latest user who wrote in,
-        // so it lands in that user's own account, not the owner's.
-        String targetKey = ukey("support");
-        if(fromTeam && (isOwner() || isManager())){
-            String latestUser=null; long latestAt=-1;
-            for(String k: p.getAll().keySet()){
-                if(!k.startsWith("acct:") || !k.endsWith(":support")) continue;
-                JSONArray a=arr(k);
-                for(int i=0;i<a.length();i++){
-                    JSONObject m=a.optJSONObject(i);
-                    if(m!=null && !m.optBoolean("team") && m.optLong("at",0)>latestAt){
-                        latestAt=m.optLong("at",0);
-                        latestUser=k.substring(5, k.length()-":support".length());
-                    }
-                }
-            }
-            if(latestUser!=null && !latestUser.equalsIgnoreCase(sessionEmail()))
-                targetKey=accountKeyFor(latestUser,"support");
-        }
-        JSONArray s=arr(targetKey);
+    public void addSupportTo(String targetEmail, String from, String text, boolean fromTeam){
+        String key = (targetEmail==null || targetEmail.trim().isEmpty())
+                ? ukey("support") : accountKeyFor(targetEmail, "support");
+        if(!isOwner() && !isManager()) key = ukey("support");
+        JSONArray s=arr(key);
         try{
             JSONObject m=new JSONObject();
             m.put("from",from); m.put("text",text); m.put("team",fromTeam);
             m.put("at",System.currentTimeMillis());
             s.put(m);
         }catch(Exception ignored){}
-        putArr(targetKey,s);
+        putArr(key,s);
+    }
+    public void addSupport(String from, String text, boolean fromTeam){
+        // Scoped to current session's own thread by default (prevents misrouted replies).
+        addSupportTo(sessionEmail(), from, text, fromTeam);
     }
 
     // ---------- dictionary ----------
     public JSONArray dictionary(){ return arr(ukey("dictionary")); }
     public void addDictionary(String word, String heardAs){
+        if (word == null || heardAs == null) return;
+        String w = word.trim(), h = heardAs.trim();
+        if (w.isEmpty() || h.isEmpty()) return;
         JSONArray d=arr(ukey("dictionary"));
+        for (int i = 0; i < d.length(); i++) {
+            JSONObject ex = d.optJSONObject(i);
+            if (ex != null && w.equalsIgnoreCase(ex.optString("word", "").trim())
+                    && h.equalsIgnoreCase(ex.optString("heard", "").trim())) return;
+        }
         try{
-            JSONObject o=new JSONObject(); o.put("word",word.trim()); o.put("heard",heardAs.trim());
+            JSONObject o=new JSONObject(); o.put("word",w); o.put("heard",h);
             d.put(o);
         }catch(Exception ignored){}
         putArr(ukey("dictionary"),d);
@@ -383,13 +452,16 @@ public final class Store {
     public void recordLineResult(boolean firstTryPass){
         int lines=p.getInt(ukey("prog_lines"),0)+1;
         int first=p.getInt(ukey("prog_first"),0)+(firstTryPass?1:0);
-        String today=new java.text.SimpleDateFormat("yyyyMMdd",java.util.Locale.US)
-                .format(new java.util.Date());
+        java.text.SimpleDateFormat sdf=new java.text.SimpleDateFormat("yyyyMMdd",java.util.Locale.US);
+        java.util.Calendar cal=java.util.Calendar.getInstance();
+        String today=sdf.format(cal.getTime());
+        cal.add(java.util.Calendar.DAY_OF_YEAR, -1);
+        String yesterday=sdf.format(cal.getTime());
         String last=p.getString(ukey("prog_last_day"),"");
         int streak=p.getInt(ukey("prog_streak"),0);
         if(!today.equals(last)){
-            // streak continues if yesterday was active (simple: any previous day keeps +1)
-            streak = last.isEmpty()? 1 : streak+1;
+            // Only continue streak if yesterday was active; reset to 1 if a day was missed.
+            streak = yesterday.equals(last) ? (streak + 1) : 1;
         }
         p.edit().putInt(ukey("prog_lines"),lines).putInt(ukey("prog_first"),first)
                 .putInt(ukey("prog_streak"),streak).putString(ukey("prog_last_day"),today).apply();

@@ -7,13 +7,20 @@ import java.util.Map;
 public final class Lang {
     public static final String[] CODES = {"en","hi","ur","bn","ta","te","mr","gu","pa","es","pt","fr","ar","id"};
     public static final String[] NAMES = {"English","हिन्दी","اردو","বাংলা","தமிழ்","తెలుగు","मराठी","ગુજરાતી","ਪੰਜਾਬੀ","Español","Português","Français","العربية","Bahasa Indonesia"};
-    public static int current = 1; // Hindi default for Bilal
+    public static volatile int current = 1; // Hindi default for Bilal
     private static final Map<String,String[]> S = new HashMap<>();
     private Lang(){}
-    public static boolean isRtl(){ return CODES[current].equals("ur")||CODES[current].equals("ar"); }
+    private static int safeCurrent(){
+        int c = current;
+        return (c >= 0 && c < CODES.length) ? c : 1;
+    }
+    public static boolean isRtl(){ String code = CODES[safeCurrent()]; return code.equals("ur")||code.equals("ar"); }
+    public static boolean isMarathi(){ return safeCurrent() == 6; }
     public static String t(String key){
         String[] a=S.get(key); if(a==null) return key;
-        String v=a[current]; return (v==null||v.isEmpty())?a[0]:v;
+        int c=safeCurrent();
+        if(c>=a.length) c=0;
+        String v=a[c]; return (v==null||v.isEmpty())?a[0]:v;
     }
     private static void p(String k,String...v){ S.put(k,v); }
     static{
@@ -43,7 +50,7 @@ p("continue_google","Continue with Google","Google से आगे बढ़ो
 p("email","Email","ईमेल","ای میل","ইমেল","மின்னஞ்சல்","ఇమెయిల్","ईमेल","ઇમેઇલ","ਈਮੇਲ","Correo","E-mail","E-mail","البريد","Email");
 p("password","Password","पासवर्ड","پاس ورڈ","পাসওয়ার্ড","கடவுச்சொல்","పాస్‌వర్డ్","पासवर्ड","પાસવર્ડ","ਪਾਸਵਰਡ","Contraseña","Senha","Mot de passe","كلمة المرور","Kata sandi");
 p("name","Name","नाम","نام","নাম","பெயர்","పేరు","नाव","નામ","ਨਾਂ","Nombre","Nome","Nom","الاسم","Nama");
-p("sign_out","Sign out","साइन आउट","سائن آؤٹ","সাইন আউট","வெளியேறு","సైన్ అవుట్","साइन आउट","સાઇન આઉટ","ਸਾਈਨ ਆਉਟ","Cerrar sesión","Sair","Se déconnecter","تسجيل الخروج","Keluar");
+p("sign_out","Sign out","साइन आउट","سائن آؤٹ","সাইন আউট","வெளியேறு","సైన్ అవుట్","साइन आउट","સાઇન આઉટ","ਸਾਈਨ ਆઉਟ","Cerrar sesión","Sair","Se déconnecter","تسجيل الخروج","Keluar");
 p("account","Account","अकाउंट","اکاؤنٹ","অ্যাকাউন্ট","கணக்கு","ఖాతా","खाते","એકાઉન્ટ","ਅਕਾਊਂਟ","Cuenta","Conta","Compte","الحساب","Akun");
 p("about","About","ऐप के बारे में","ایپ کے بارے میں","সম্পর্কে","பற்றி","గురించి","बद्दल","વિશે","ਬਾਰੇ","Acerca de","Sobre","À propos","حول","Tentang");
 p("language","Language","भाषा","زبان","ভাষা","மொழி","భాష","भाषा","ભાષા","ਭਾਸ਼ਾ","Idioma","Idioma","Langue","اللغة","Bahasa");
@@ -113,10 +120,10 @@ p("line_word","Line","लाइन","لائن","লাইন","வரி","ల�
     }
 
     // ---------- v4 full-language switch ----------
-    public static java.util.Set<String> keys(){ return S.keySet(); }
-    public static String[] row(String k){ return S.get(k); }
-    public static boolean isEnglish(){ return current==0; }
-    public static boolean isHindi(){ return current==1; }
+    public static java.util.Set<String> keys(){ return java.util.Collections.unmodifiableSet(S.keySet()); }
+    public static String[] row(String k){ String[] r = S.get(k); return r == null ? null : r.clone(); }
+    public static boolean isEnglish(){ return safeCurrent()==0; }
+    public static boolean isHindi(){ return safeCurrent()==1; }
     private static final String[][] EN_HI = {
         {"Continue with Google","Google से आगे बढ़ो"},{"Smart Rescue backup ear","स्मार्ट रेस्क्यू बैकअप कान"},
         {"100% Own Agent","सौ प्रतिशत अपना एजेंट"},{"Auto Best Settings","ऑटो बेस्ट सेटिंग"},
@@ -149,16 +156,41 @@ p("line_word","Line","लाइन","لائن","লাইন","வரி","ల�
         {"Mic ready","माइक तैयार है"},{"Google setup finishing — email sign-up works","गूगल सेटअप पूरा हो रहा है, ईमेल से अकाउंट बनाओ"},
         {"Share voice-over","वॉइस-ओवर शेयर करो"},{"days left","दिन बाकी"}
     };
+    private static final java.util.regex.Pattern[] EN_HI_PATTERNS;
+    private static final String[] EN_HI_REPL;
+    static {
+        java.util.List<String[]> sorted = new java.util.ArrayList<>(java.util.Arrays.asList(EN_HI));
+        java.util.Collections.sort(sorted, (a, b) -> Integer.compare(b[0].length(), a[0].length()));
+        EN_HI_PATTERNS = new java.util.regex.Pattern[sorted.size()];
+        EN_HI_REPL = new String[sorted.size()];
+        for (int i = 0; i < sorted.size(); i++) {
+            String src = sorted.get(i)[0];
+            // Word-boundary anchor when edge chars are ASCII word characters so
+            // "sec"/"ON"/"No"/"raw"/"Line"/"Manager" never corrupt inside other words.
+            String pre = Character.isLetterOrDigit(src.charAt(0)) ? "\\b" : "";
+            String post = Character.isLetterOrDigit(src.charAt(src.length() - 1)) ? "\\b" : "";
+            EN_HI_PATTERNS[i] = java.util.regex.Pattern.compile(pre + java.util.regex.Pattern.quote(src) + post);
+            EN_HI_REPL[i] = java.util.regex.Matcher.quoteReplacement(sorted.get(i)[1]);
+        }
+    }
+
     /** Transform a composed UI/guidance string into the selected language.
      *  English: every Hindi phrase -> English, remaining Devanagari stripped.
-     *  Hindi: known English UI phrases -> Hindi (brand names kept).
-     *  Other languages: core labels already localized via t(); long guidance
-     *  falls back to English text with Hindi spoken guidance note in UI. */
+     *  Hindi: known English UI phrases -> Hindi (word-bounded, longest-first).
+     *  Marathi: NEVER strip Devanagari (Marathi uses Devanagari script!). */
     public static String ui(String s){
         if(s==null) return "";
         String out=s;
-        if(current==1){
-            for(String[] pair: EN_HI) out=out.replace(pair[0],pair[1]);
+        int c = safeCurrent();
+        if(c==1){
+            for(int i=0;i<EN_HI_PATTERNS.length;i++)
+                out=EN_HI_PATTERNS[i].matcher(out).replaceAll(EN_HI_REPL[i]);
+            out=dedupeSlash(out,true);
+            out=dedupeLines(out);
+            return out.trim();
+        }
+        // Keep Marathi Devanagari intact! Only run legacy HI->EN cleanup on non-Marathi.
+        if(c==6){
             out=dedupeSlash(out,true);
             out=dedupeLines(out);
             return out.trim();
@@ -171,7 +203,8 @@ p("line_word","Line","लाइन","لائن","লাইন","வரி","ల�
         out=dedupeSlash(out,false);
         out=dedupeLines(out);
         out=out.replaceAll("[ \\t]{2,}"," ").replaceAll(" +\\n","\n").replaceAll("\\n +","\n");
-        out=out.replaceAll("^[/\\-–—:,. ]+","").trim();
+        // Preserve leading minus before digits (e.g. "-14 LUFS").
+        out=out.replaceAll("^([/–—:,. ]+|-(?!\\d))+","").trim();
         return out;
     }
     private static String dedupeSlash(String s, boolean hindi){
@@ -189,14 +222,14 @@ p("line_word","Line","लाइन","لائن","লাইন","வரி","ల�
                     for(String k:keep) if(k.equalsIgnoreCase(t)) dup=true;
                     if(!dup) keep.add(t);
                 }
-                // "English / Hindi" style: keep only selected-language side when both present
-                if(keep.size()>1){
+                // Drop opposite-language side ONLY for bilingual pairs (one Devanagari, one non-Devanagari).
+                if(keep.size()==2){
                     boolean firstDev=keep.get(0).matches(".*[\\u0900-\\u097F].*");
                     boolean secondDev=keep.get(1).matches(".*[\\u0900-\\u097F].*");
                     if(hindi && !firstDev && secondDev) keep=java.util.Arrays.asList(keep.get(1));
-                    else if(hindi && firstDev && secondDev) keep=java.util.Arrays.asList(keep.get(0));
                     else if(!hindi && firstDev && !secondDev) keep=java.util.Arrays.asList(keep.get(1));
-                    else if(!hindi && !firstDev && !secondDev) keep=java.util.Arrays.asList(keep.get(0));
+                    else if(hindi && firstDev && !secondDev) keep=java.util.Arrays.asList(keep.get(0));
+                    else if(!hindi && !firstDev && secondDev) keep=java.util.Arrays.asList(keep.get(0));
                 }
                 line=String.join(" / ",keep);
             }

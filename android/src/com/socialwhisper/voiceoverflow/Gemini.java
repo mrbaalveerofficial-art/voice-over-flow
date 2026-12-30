@@ -246,13 +246,16 @@ public final class Gemini {
         if (apiKey == null || apiKey.trim().isEmpty()) {
             throw new GeminiException(CODE_LOCAL, "Gemini API key is missing.");
         }
+        checkCancelled();
         String cleanModel = model.trim();
         if (cleanModel.startsWith("models/")) {
             cleanModel = cleanModel.substring("models/".length());
         }
+        if (!cleanModel.matches("[A-Za-z0-9._-]+")) {
+            throw new GeminiException(CODE_LOCAL, "Invalid Gemini model name.");
+        }
         int readTimeout = timeoutMs > 0 ? timeoutMs : 60000;
 
-        cancelled = false;
         HttpURLConnection conn = null;
         try {
             URL url = new URL(ENDPOINT_BASE + cleanModel + ":generateContent");
@@ -317,6 +320,9 @@ public final class Gemini {
             int read;
             while ((read = reader.read(buffer)) != -1) {
                 checkCancelled();
+                if (sb.length() + read > 24 * 1024 * 1024) {
+                    throw new GeminiException(CODE_LOCAL, "Gemini response exceeded size limit.");
+                }
                 sb.append(buffer, 0, read);
             }
         }
@@ -816,7 +822,10 @@ public final class Gemini {
         if (stored == null || stored.isEmpty()) {
             return "";
         }
-        String payload = stored.startsWith("v1:") ? stored.substring(3) : stored;
+        if (!stored.startsWith("v1:")) {
+            return "";
+        }
+        String payload = stored.substring(3);
         try {
             byte[] masked = decodeBase64(payload);
             byte[] data = xorWithSeed(masked, deviceSeed);

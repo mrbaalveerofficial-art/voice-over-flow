@@ -59,11 +59,20 @@ public final class AudioDecode {
                     ? format.getInteger(MediaFormat.KEY_SAMPLE_RATE) : 44100;
             int channels = format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)
                     ? format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) : 1;
-            AudioUtil.Resampler resampler =
-                    new AudioUtil.Resampler(sampleRate, channels);
             // v27 audit: some decoders output float PCM; feeding those
             // bytes to the 16-bit resampler would be garbage audio.
-            final int[] pcmEncoding = {android.media.AudioFormat.ENCODING_PCM_16BIT};
+            int pcmEncoding = android.media.AudioFormat.ENCODING_PCM_16BIT;
+            try {
+                MediaFormat initOf = codec.getOutputFormat();
+                if (initOf.containsKey(MediaFormat.KEY_SAMPLE_RATE))
+                    sampleRate = initOf.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                if (initOf.containsKey(MediaFormat.KEY_CHANNEL_COUNT))
+                    channels = initOf.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                if (initOf.containsKey(MediaFormat.KEY_PCM_ENCODING))
+                    pcmEncoding = initOf.getInteger(MediaFormat.KEY_PCM_ENCODING);
+            } catch (Exception ignored) {}
+            AudioUtil.Resampler resampler =
+                    new AudioUtil.Resampler(sampleRate, channels);
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             boolean inputDone = false, outputDone = false;
             long deadline = System.currentTimeMillis() + 120000;
@@ -89,13 +98,17 @@ public final class AudioDecode {
                     int outIdx = codec.dequeueOutputBuffer(info, 10000);
                     if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         MediaFormat of = codec.getOutputFormat();
-                        if (of.containsKey(MediaFormat.KEY_SAMPLE_RATE))
-                            sampleRate = of.getInteger(MediaFormat.KEY_SAMPLE_RATE);
-                        if (of.containsKey(MediaFormat.KEY_CHANNEL_COUNT))
-                            channels = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                        int newRate = of.containsKey(MediaFormat.KEY_SAMPLE_RATE)
+                                ? of.getInteger(MediaFormat.KEY_SAMPLE_RATE) : sampleRate;
+                        int newCh = of.containsKey(MediaFormat.KEY_CHANNEL_COUNT)
+                                ? of.getInteger(MediaFormat.KEY_CHANNEL_COUNT) : channels;
                         if (of.containsKey(MediaFormat.KEY_PCM_ENCODING))
-                            pcmEncoding[0] = of.getInteger(MediaFormat.KEY_PCM_ENCODING);
-                        resampler = new AudioUtil.Resampler(sampleRate, channels);
+                            pcmEncoding = of.getInteger(MediaFormat.KEY_PCM_ENCODING);
+                        if (newRate != sampleRate || newCh != channels) {
+                            sampleRate = newRate;
+                            channels = newCh;
+                            resampler = new AudioUtil.Resampler(sampleRate, channels);
+                        }
                     } else if (outIdx >= 0) {
                         ByteBuffer outBuf = codec.getOutputBuffer(outIdx);
                         if (outBuf != null && info.size > 0) {
@@ -103,10 +116,10 @@ public final class AudioDecode {
                             outBuf.position(info.offset);
                             outBuf.limit(info.offset + info.size);
                             outBuf.get(chunk);
-                            if (pcmEncoding[0]
+                            if (pcmEncoding
                                     == android.media.AudioFormat.ENCODING_PCM_FLOAT) {
                                 chunk = floatPcmTo16(chunk);
-                            } else if (pcmEncoding[0]
+                            } else if (pcmEncoding
                                     == android.media.AudioFormat.ENCODING_PCM_8BIT) {
                                 byte[] c16 = new byte[chunk.length * 2];
                                 for (int i = 0; i < chunk.length; i++) {
@@ -115,20 +128,58 @@ public final class AudioDecode {
                                     c16[i * 2 + 1] = (byte) (v >> 8);
                                 }
                                 chunk = c16;
+                            } else if (pcmEncoding == 21 /* ENCODING_PCM_24BIT_PACKED */) {
+                                int samples = chunk.length / 3;
+                                byte[] c16 = new byte[samples * 2];
+                                for (int i = 0; i < samples; i++) {
+                                    int off = i * 3;
+                                    // Top 16 bits of little-endian 24-bit sample
+                                    c16[i * 2] = chunk[off + 1];
+                                    c16[i * 2 + 1] = chunk[off + 2];
+                                }
+                                chunk = c16;
+                            } else if (pcmEncoding == 22 /* ENCODING_PCM_32BIT */) {
+                                int samples = chunk.length / 4;
+                                byte[] c16 = new byte[samples * 2];
+                                for (int i = 0; i < samples; i++) {
+                                    int off = i * 4;
+                                    // Top 16 bits of little-endian 32-bit sample
+                                    c16[i * 2] = chunk[off + 2];
+                                    c16[i * 2 + 1] = chunk[off + 3];
+                                }
+                                chunk = c16;
+                            } else if (pcmEncoding
+                                    != android.media.AudioFormat.ENCODING_PCM_16BIT) {
+                                codec.releaseOutputBuffer(outIdx, false);
+                                return false;
                             }
                             byte[] pcm = resampler.process(chunk, chunk.length);
-                            fos.write(pcm);
-                            written += pcm.length;
+                            if (pcm.length > 0) {
+                                fos.write(pcm);
+                                written += pcm.length;
+                            }
                         }
                         codec.releaseOutputBuffer(outIdx, false);
                         if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0)
                             outputDone = true;
                     }
                 }
+                if (outputDone) {
+                    byte[] tail = resampler.flush();
+                    if (tail.length > 0) {
+                        fos.write(tail);
+                        written += tail.length;
+                    }
+                }
             }
-            return written > 0;
+            if (!outputDone || written <= 0) {
+                try { if (outPcm != null) outPcm.delete(); } catch (Exception ignored) {}
+                return false;
+            }
+            return true;
         } catch (Exception e) {
-            return written > 0;
+            try { if (outPcm != null) outPcm.delete(); } catch (Exception ignored) {}
+            return false;
         } finally {
             if (codec != null) {
                 try { codec.stop(); } catch (Exception ignored) {}

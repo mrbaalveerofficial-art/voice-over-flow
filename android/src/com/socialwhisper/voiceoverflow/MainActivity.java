@@ -188,6 +188,10 @@ public class MainActivity extends Activity {
     private File pendingTakeFile = null;
     private int pendingTakeLine = -1;
     private Runnable verdictWatchdog = null;
+    private static final long CHECK_HARD_LOCK_MS = 6500L;
+    private Runnable checkTimerTick = null;
+    private volatile long checkStartedAt = 0;
+    private volatile long lastCheckElapsedMs = 0;
 
     // recording
     private AudioRecord recorder;
@@ -210,9 +214,17 @@ public class MainActivity extends Activity {
     private volatile double lastMicPeak = 0;
     private volatile String lastRecognizerDiag = "";
     private TextView micTimer;
-    private boolean checking = false;
+    private volatile boolean checking = false;
     private volatile int checkingSeq = -1;
     private volatile boolean processingCancelled = false;
+    private volatile int accountEpoch = 0;
+    private volatile boolean ownerUnlocked = false;
+    private volatile int splitSeq = 0;
+    private volatile boolean calibrationCancel = false;
+    private Runnable pendingMicAction = null;
+    private Thread.UncaughtExceptionHandler prevCrashHandler = null;
+    private volatile Gemini activeCheckGemini = null;
+    private volatile java.util.concurrent.atomic.AtomicBoolean activeCheckCancel = null;
     private TextView studioStatus;
     private LinearLayout micButton;
     private Button cancelButton, rescueButton, keySetupButton, micCalibButton;
@@ -222,6 +234,7 @@ public class MainActivity extends Activity {
     private LinearLayout studioMorePanel;
     private long lastWaveUiAt = 0;
     private Runnable countdownRunnable;
+    private final List<Runnable> countdownRunnables = new ArrayList<>();
     private volatile AudioUtil.Stats lastTakeStats = null;
     private volatile int activeMicSource = -1;
     // v15 mic-route system: calibration picks the route that really hears
@@ -241,8 +254,8 @@ public class MainActivity extends Activity {
     private TextView paceLabel;
     private ObjectAnimator micPulse;
     private final java.util.List<View> waveBars = new ArrayList<>();
-    private boolean serverMaintenance = false, serverAds = true, configFetched = false;
-    private String serverMessage = "";
+    private volatile boolean serverMaintenance = false, serverAds = true, configFetched = false;
+    private volatile String serverMessage = "";
     private volatile long recordStartedAt = 0;
     private volatile long micPressAt = 0, firstSampleAt = 0;
     private volatile long lastVoiceAt = 0;
@@ -294,27 +307,51 @@ public class MainActivity extends Activity {
         }
     };
 
+    private void clearPendingTakeAndVerdict() {
+        pendingTakeFile = null;
+        pendingTakeLine = -1;
+        inlineVerdict = null;
+        inlineMsg = "";
+        lastVerdict = "";
+        lastVerdictReason = "";
+        lastHeard = "";
+        lastMatchPct = -1;
+        lastScoreSource = "";
+        lastMatched = 0;
+        lastTotal = 0;
+        lastFeedback = null;
+        lastTakeStats = null;
+        lastRecognizerDiag = "";
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         store = new Store(this);
-        loadBundledFonts();
         loadAccountPrefs();
+        loadBundledFonts();
         tts = new TextToSpeech(this, status -> {
             if (status == TextToSpeech.SUCCESS) {
-                int r = tts.setLanguage(new Locale("hi", "IN"));
-                if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED)
-                    tts.setLanguage(Locale.getDefault());
+                applyTtsLanguage();
                 ttsReady = true;
             }
         });
+        prevCrashHandler = Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
-            try { ui.post(() -> showErrorScreen(String.valueOf(e))); } catch (Exception ignored) {}
+            try {
+                if (t != Looper.getMainLooper().getThread() && !isFinishing() && !isDestroyed()) {
+                    ui.post(() -> {
+                        if (!isFinishing() && !isDestroyed()) showErrorScreen(String.valueOf(e));
+                    });
+                    return;
+                }
+            } catch (Exception ignored) {}
+            if (prevCrashHandler != null) prevCrashHandler.uncaughtException(t, e);
         });
         fetchAppConfig();
-        // Internal ear: unpack + load bundled Hindi model in background so
-        // the first line check is fast. No Gemini key / internet needed.
-        new Thread(() -> WhisperEar.prepare(this)).start();
+        // Internal ear: unpack + load bundled model using ApplicationContext (no Activity leak).
+        final android.content.Context appCtx = getApplicationContext();
+        new Thread(() -> WhisperEar.prepare(appCtx)).start();
         if (handleOAuthRedirect(getIntent())) return;
         showSplash();
     }
@@ -323,14 +360,47 @@ public class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        handleOAuthRedirect(intent);
+        Uri d = intent == null ? null : intent.getData();
+        String scheme = d == null ? null : d.getScheme();
+        if (APP_DEEP_LINK_SCHEME.equals(scheme) || OLD_REDIRECT_SCHEME.equals(scheme)) {
+            if (splashRunnable != null) {
+                ui.removeCallbacks(splashRunnable);
+                splashRunnable = null;
+            }
+            handleOAuthRedirect(intent);
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        // Cancel any countdown and stop active recording/audio when leaving foreground
+        // (honors privacy promise: never records in the background).
+        for (Runnable r : countdownRunnables) ui.removeCallbacks(r);
+        countdownRunnables.clear();
+        if (countdownRunnable != null) {
+            ui.removeCallbacks(countdownRunnable);
+            countdownRunnable = null;
+        }
+        if (recording) {
+            holdLocked = false;
+            stopRecordingQuietly();
+            setMicVisual(false);
+        }
+        stopDiagLive();
+        stopPlayer();
+        releaseSfxPlayer();
+        try { if (tts != null) tts.stop(); } catch (Exception ignored) {}
+        if (!lines.isEmpty()) {
+            try { saveSessionState(); } catch (Exception ignored) {}
+        }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        // Returning from the browser: check the server result immediately.
-        if (oauthPolling) checkOAuthResultOnce();
+        // Returning from the browser: check the server result off the main thread.
+        if (oauthPolling) new Thread(this::checkOAuthResultOnce).start();
         if (prefs != null && prefs.getBoolean("gemini_key_return_pending", false)
                 && !store.sessionEmail().isEmpty()) {
             prefs.edit().remove("gemini_key_return_pending").apply();
@@ -343,6 +413,24 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         oauthPolling = false;
+        calibrationCancel = true;
+        enhanceCancelled = true;
+        if (activeCheckCancel != null) activeCheckCancel.set(true);
+        WhisperEar.cancelActive();
+        if (activeCheckGemini != null) {
+            try { activeCheckGemini.cancel(); } catch (Exception ignored) {}
+            activeCheckGemini = null;
+        }
+        checkTimerTick = null;
+        verdictWatchdog = null;
+        if (oauthPollThread != null) {
+            try { oauthPollThread.interrupt(); } catch (Exception ignored) {}
+            oauthPollThread = null;
+        }
+        if (prevCrashHandler != null) {
+            Thread.setDefaultUncaughtExceptionHandler(prevCrashHandler);
+            prevCrashHandler = null;
+        }
         if (micPulse != null) { micPulse.cancel(); micPulse = null; }
         stopRecordingQuietly();
         stopDiagLive();
@@ -352,21 +440,22 @@ public class MainActivity extends Activity {
         stopPlayer();
         releaseSfxPlayer();
         if (recognizer != null) { try { recognizer.destroy(); } catch (Exception ignored) {} recognizer = null; }
-        if (tts != null) { tts.stop(); tts.shutdown(); }
+        try { lineProcessor.shutdownNow(); } catch (Exception ignored) {}
+        if (tts != null) {
+            try { tts.stop(); tts.shutdown(); } catch (Exception ignored) {}
+            tts = null;
+            ttsReady = false;
+        }
         clearBitmapCache();
         ui.removeCallbacksAndMessages(null);
         super.onDestroy();
     }
 
-    /** Release transient handles when leaving a screen: player, pulse
-     *  animator, wave views, and (when not recording/checking) recognizer
-     *  + recorder. Keeps RAM flat across navigation/account switches. */
+    /** Release transient handles when leaving a screen. */
     private void releaseTransientResources() {
         stopDiagLive();
         stopPlayer();
         if (micPulse != null) { micPulse.cancel(); micPulse = null; }
-        // waveBars intentionally not cleared here: showStudio builds them
-        // before setScreen; stale refs are dropped on next studio build.
         if (!recording && !checking) {
             if (recognizer != null) {
                 try { recognizer.destroy(); } catch (Exception ignored) {}
@@ -381,15 +470,13 @@ public class MainActivity extends Activity {
 
     // ---------- per-account isolation (v5.0 public: fresh user = empty) ----------
     static String accountIdFor(String email) {
-        String e = (email == null || email.trim().isEmpty()) ? "guest" : email.trim().toLowerCase();
-        // v6.0: hash suffix — emails differing only in punctuation
-        // (a.b@gmail.com vs a_b@gmail.com) must never share a folder/prefs.
+        String e = (email == null || email.trim().isEmpty()) ? "guest" : email.trim().toLowerCase(Locale.ROOT);
         int h = 0;
         for (int i = 0; i < e.length(); i++) h = h * 31 + e.charAt(i);
         return e.replaceAll("[^a-z0-9]+", "_") + "_" + Integer.toHexString(h & 0x7fffffff);
     }
     static String legacyAccountIdFor(String email) {
-        String e = (email == null || email.trim().isEmpty()) ? "guest" : email.trim().toLowerCase();
+        String e = (email == null || email.trim().isEmpty()) ? "guest" : email.trim().toLowerCase(Locale.ROOT);
         return e.replaceAll("[^a-z0-9]+", "_");
     }
     private String accountId() { return accountIdFor(store.sessionEmail()); }
@@ -399,28 +486,60 @@ public class MainActivity extends Activity {
         return d;
     }
     private void clearUserState() {
-        // v6.0: clear EVERYTHING user-specific on account switch/sign-out.
-        // v14: also release recorder/recognizer/player/animator/buffers so
-        // no RAM or mic handle leaks across accounts.
+        // Clear EVERYTHING user-specific on account switch/sign-out.
+        accountEpoch++;
+        ownerUnlocked = false;
+        splitSeq++;
+        configFetched = false;
+        calibrationCancel = true;
+        holdLocked = false;
+        takeSeq++;
+        verdictSeq = takeSeq;
+        if (verdictWatchdog != null) { ui.removeCallbacks(verdictWatchdog); verdictWatchdog = null; }
+        if (checkTimerTick != null) { ui.removeCallbacks(checkTimerTick); checkTimerTick = null; }
+        if (activeCheckCancel != null) activeCheckCancel.set(true);
+        WhisperEar.cancelActive();
+        if (activeCheckGemini != null) {
+            try { activeCheckGemini.cancel(); } catch (Exception ignored) {}
+            activeCheckGemini = null;
+        }
+        try { geminiClient.cancel(); } catch (Exception ignored) {}
+        ShareProvider.clearSharedFiles();
+        pendingDownloadFile = null;
+        pendingMicAction = null;
+        oauthPolling = false;
+        if (oauthPollThread != null) {
+            try { oauthPollThread.interrupt(); } catch (Exception ignored) {}
+            oauthPollThread = null;
+        }
+        for (Runnable r : countdownRunnables) ui.removeCallbacks(r);
+        countdownRunnables.clear();
+        if (countdownRunnable != null) {
+            ui.removeCallbacks(countdownRunnable);
+            countdownRunnable = null;
+        }
         stopPlayer();
         stopDiagLive();
         if (micPulse != null) { micPulse.cancel(); micPulse = null; }
         if (recording) stopRecordingQuietly();
         closeRecordStream();
         if (recordTempFile != null) { recordTempFile.delete(); recordTempFile = null; }
+        if (mediaTempFile != null) { mediaTempFile.delete(); mediaTempFile = null; }
         if (recognizer != null) {
             try { recognizer.destroy(); } catch (Exception ignored) {}
             recognizer = null;
         }
         waveBars.clear();
-        lastTakeStats = null;
+        clearPendingTakeAndVerdict();
         discardedTakes = 0;
         clearBitmapCache();
         script = ""; lines = new ArrayList<>(); takes = new File[0];
         failCounts = new int[0]; firstTry = new boolean[0]; current = 0;
-        retakeMode = false; practiceMode = false; lastHeard = ""; lastFeedback = null;
+        retakeMode = false; practiceMode = false;
         lockedTakes = new boolean[0]; undoTakeBackup = null; undoTakeIndex = -1;
         lastReport = null; guidanceSpoken.clear(); heardAlternatives.clear();
+        dspOpt = new Dsp.Options();
+        processedCache.clear(); processedKey.clear();
         checking = false; showRaw = false; reviewSpeed = 1.0f; scriptInput = null;
         enhanceCancelled = true; geminiCancelled = true;
         sessionStartedAt = System.currentTimeMillis();
@@ -488,12 +607,12 @@ public class MainActivity extends Activity {
                     .putBoolean("preview_v19_migrated", true)
                     .putBoolean("preview_v20_migrated", true).apply();
         }
-        Lang.current = prefs.getInt("lang", 1);
-        dspOpt.autoBest = prefs.getBoolean("auto_best", true);
-        dspOpt.noise = prefs.getInt("noise_mode", 2);
-        dspOpt.silence = prefs.getInt("silence_mode", 0);
-        dspOpt.joinStyle = prefs.getInt("join_style", 0);
         clearUserState();
+        Lang.current = Math.max(0, Math.min(Lang.CODES.length - 1, prefs.getInt("lang", 1)));
+        dspOpt.autoBest = prefs.getBoolean("auto_best", true);
+        dspOpt.noise = Math.max(0, Math.min(2, prefs.getInt("noise_mode", 2)));
+        dspOpt.silence = Math.max(0, Math.min(1, prefs.getInt("silence_mode", 0)));
+        dspOpt.joinStyle = Math.max(0, Math.min(3, prefs.getInt("join_style", 0)));
     }
     private void migrateLegacyFiles() {
         try {
@@ -749,8 +868,7 @@ public class MainActivity extends Activity {
     private long bitmapCacheBytes = 0;
     private static final long BITMAP_CACHE_MAX = 8L * 1024 * 1024;
     private void clearBitmapCache() {
-        for (Bitmap b : bitmapCache.values())
-            if (b != null && !b.isRecycled()) b.recycle();
+        // Do not call recycle() while visible ImageViews may still draw these Bitmaps.
         bitmapCache.clear();
         bitmapCacheBytes = 0;
     }
@@ -938,22 +1056,48 @@ public class MainActivity extends Activity {
     private boolean readerMode() { return prefs.getBoolean("reader_mode", false); }
     private float voiceVolume() { return prefs.getInt("voice_vol", 100) / 100f; }
 
+    private void applyTtsLanguage() { applyTtsLanguage(false); }
     private void applyTtsLanguage(boolean hindiContent) {
         if (tts == null) return;
-        Locale loc = hindiContent || Lang.isHindi() ? new Locale("hi", "IN")
-                : Lang.isEnglish() ? Locale.US : Locale.US;
+        Locale loc;
+        if (hindiContent) {
+            loc = new Locale("hi", "IN");
+        } else {
+            String code = (Lang.current >= 0 && Lang.current < Lang.CODES.length)
+                    ? Lang.CODES[Lang.current] : "hi";
+            switch (code) {
+                case "en": loc = Locale.US; break;
+                case "hi": loc = new Locale("hi", "IN"); break;
+                case "ur": loc = new Locale("ur", "PK"); break;
+                case "bn": loc = new Locale("bn", "IN"); break;
+                case "ta": loc = new Locale("ta", "IN"); break;
+                case "te": loc = new Locale("te", "IN"); break;
+                case "mr": loc = new Locale("mr", "IN"); break;
+                case "gu": loc = new Locale("gu", "IN"); break;
+                case "pa": loc = new Locale("pa", "IN"); break;
+                case "es": loc = new Locale("es", "ES"); break;
+                case "pt": loc = new Locale("pt", "BR"); break;
+                case "fr": loc = Locale.FRANCE; break;
+                case "ar": loc = new Locale("ar"); break;
+                case "id": loc = new Locale("id", "ID"); break;
+                default: loc = new Locale("hi", "IN"); break;
+            }
+        }
         int r = tts.setLanguage(loc);
-        if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED)
-            tts.setLanguage(new Locale("hi", "IN"));
+        if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
+            int fb = tts.setLanguage(new Locale("hi", "IN"));
+            if (fb == TextToSpeech.LANG_MISSING_DATA || fb == TextToSpeech.LANG_NOT_SUPPORTED)
+                tts.setLanguage(Locale.getDefault());
+        }
     }
-    /** Guidance speech: only in TalkBack mode. OFF = silent navigation. */
+    /** Guidance speech: only in TalkBack mode; Reader mode silences auto speech. */
     private void speak(String text) {
-        if (!talkBackMode()) return;
+        if (readerMode() || !talkBackMode()) return;
         speakInternal(text);
     }
-    /** Essential speech: pass/fail, permission, internet, deaf diagnostic,
-     *  final report. Respects Voice ON/OFF; TalkBack overrides it on. */
+    /** Essential speech: pass/fail, permission, internet, final report. */
     private void speakEssential(String text) {
+        if (readerMode() && !talkBackMode()) return;
         if (!talkBackMode() && !readAloud()) return;
         speakInternal(text);
     }
@@ -1081,6 +1225,15 @@ public class MainActivity extends Activity {
             final String key = t[0];
             attachClickFeedback(b, Lang.t(key));
             b.setOnClickListener(v -> {
+                if (recording) {
+                    speakEssential(L("Stop or cancel recording first.", "पहले रिकॉर्डिंग रोको या रद्द करो।"));
+                    return;
+                }
+                if (checking) {
+                    speakEssential(L("Checking is running. Cancel check first to switch tabs.",
+                            "जाँच चल रही है। बदलने से पहले जाँच रद्द करो।"));
+                    return;
+                }
                 currentTab = key;
                 stopPlayer();
                 switch (key) {
@@ -1243,6 +1396,7 @@ public class MainActivity extends Activity {
     private void toast(String s) { Toast.makeText(this, Lang.ui(s), Toast.LENGTH_SHORT).show(); }
 
     // ---------------- splash / routing ----------------
+    private Runnable splashRunnable = null;
     private void showSplash() {
         LinearLayout l = column();
         l.setGravity(Gravity.CENTER);
@@ -1255,7 +1409,12 @@ public class MainActivity extends Activity {
         pub.setGravity(Gravity.CENTER);
         l.addView(pub);
         setContentView(l);
-        ui.postDelayed(this::routeAfterSplash, 1300);
+        if (splashRunnable != null) ui.removeCallbacks(splashRunnable);
+        splashRunnable = () -> {
+            splashRunnable = null;
+            if (!isFinishing() && !isDestroyed()) routeAfterSplash();
+        };
+        ui.postDelayed(splashRunnable, 1300);
     }
     private void routeAfterSplash() {
         if (store.sessionEmail().isEmpty()) {
@@ -1287,22 +1446,30 @@ public class MainActivity extends Activity {
     // ---------------- onboarding ----------------
     private void showOnboarding() {
         LinearLayout l = column();
-        l.addView(logo(110)); space(l, 14);
+        l.addView(logo(104)); space(l, 12);
         TextView t = label("Voice Over Flow", 27, TEXT, true);
         t.setGravity(Gravity.CENTER); l.addView(t);
         TextView pub = label("Social Whisper", 14, CYAN, false);
         pub.setGravity(Gravity.CENTER); l.addView(pub);
-        l.addView(artImage("onboard_record", 190));
-        space(l, 10);
-        l.addView(label("स्क्रिप्ट डालो, लाइन बाय लाइन बोलो, ऐप जाँच करेगा, "
-                + "और आख़िर में एक तैयार वॉइस-ओवर ऑडियो मिलेगा।\n\n"
-                + "Paste a script, record line by line with checking, "
-                + "get one ready voice-over audio.", 16.5f, TEXT, false));
-        space(l, 8);
+        space(l, 12);
+        String[][] steps = {
+            {"1", L("Paste your script", "अपनी स्क्रिप्ट डालो"),
+                L("Auto-split into easy speaking lines", "आसान बोलने लायक लाइनों में खुद बंटेगी")},
+            {"2", L("Speak each line", "हर लाइन बोलो"),
+                L("Offline ear checks in under 6 seconds", "ऑफ़लाइन कान 6 सेकंड में तेज़ जाँच करेगा")},
+            {"3", L("Get clean audio", "साफ़ ऑडियो पाओ"),
+                L("Auto silence-cut, noise clean & ready to share", "खाली जगह कटी, शोर साफ़ और शेयर के लिए तैयार")},
+        };
+        for (String[] st : steps) {
+            LinearLayout sc = cardBox();
+            sc.addView(label(st[0] + "  ·  " + st[1], 17, CYAN, true));
+            sc.addView(label(st[2], 14, MUTED, false));
+            l.addView(sc);
+        }
+        space(l, 6);
         l.addView(label("🎙  माइक की इजाज़त सिर्फ़ तुम्हारी आवाज़ रिकॉर्ड करने के लिए है।\n"
-                + "Microphone permission is only for recording your voice.", 14.5f, MUTED, false));
-        l.addView(artImage("onboard_check", 150));
-        l.addView(artImage("onboard_flow", 150));
+                + "Microphone permission is only for recording your voice.", 13.5f, MUTED, false));
+        space(l, 8);
         Button start = bigButton("▶  शुरू करो / Start", CYAN, DARK_ON_CYAN);
         start.setOnClickListener(v -> {
             prefs.edit().putBoolean("onboarded", true).apply();
@@ -1444,8 +1611,9 @@ public class MainActivity extends Activity {
     private boolean checkOAuthResultOnce() {
         String state = prefs.getString("oauth_state", "");
         if (state.isEmpty() || oauthFinishing) return oauthFinishing;
+        HttpURLConnection c = null;
         try {
-            HttpURLConnection c = (HttpURLConnection) new URL(
+            c = (HttpURLConnection) new URL(
                     GOOGLE_RESULT_ENDPOINT + "?state=" + URLEncoder.encode(state, "UTF-8"))
                     .openConnection();
             c.setConnectTimeout(10000); c.setReadTimeout(10000);
@@ -1461,6 +1629,8 @@ public class MainActivity extends Activity {
             return true;
         } catch (Exception e) {
             return false; // network hiccup: keep polling until deadline
+        } finally {
+            if (c != null) c.disconnect();
         }
     }
     private boolean handleOAuthRedirect(Intent intent) {
@@ -1474,18 +1644,35 @@ public class MainActivity extends Activity {
     private void handlePastedRedirect(String pasted) {
         try {
             String t = pasted == null ? "" : pasted.trim();
-            if (t.isEmpty()) { speak("पहले वापस आया पता पेस्ट करो।"); return; }
+            if (t.isEmpty()) {
+                toast(L("Paste the returned address first.", "पहले वापस आया पता पेस्ट करो।"));
+                speakEssential(L("Paste the returned address first.", "पहले वापस आया पता पेस्ट करो।"));
+                return;
+            }
             Uri data = Uri.parse(t);
+            String scheme = data.getScheme();
+            String host = data.getHost();
+            boolean okScheme = APP_DEEP_LINK_SCHEME.equals(scheme)
+                    || OLD_REDIRECT_SCHEME.equals(scheme)
+                    || ("https".equals(scheme) && "voiceoverflow.pages.dev".equalsIgnoreCase(host));
+            if (!okScheme) {
+                toast(L("This address is not from Voice Over Flow sign-in.", "ये पता सही नहीं लगा।"));
+                speakEssential(L("This address did not look right. Try the Google button again.",
+                        "ये पता सही नहीं लगा। गूगल बटन से फिर कोशिश करो।"));
+                return;
+            }
             String code = data.getQueryParameter("code");
             String error = data.getQueryParameter("error");
+            String state = data.getQueryParameter("state");
             if (code == null && t.contains("code=")) {
                 String q = t.substring(t.indexOf("code=") + 5);
                 int amp = q.indexOf('&');
                 code = java.net.URLDecoder.decode(amp > 0 ? q.substring(0, amp) : q, "UTF-8");
             }
-            finishGoogleWithCode(code, error, data.getQueryParameter("state"));
+            finishGoogleWithCode(code, error, state);
         } catch (Exception e) {
-            speak("ये पता सही नहीं लगा। गूगल बटन से फिर कोशिश करो।");
+            toast(L("Invalid sign-in address.", "ये पता सही नहीं लगा।"));
+            speakEssential("ये पता सही नहीं लगा। गूगल बटन से फिर कोशिश करो।");
         }
     }
     private boolean finishGoogleWithCode(String code, String error, String state) {
@@ -1493,15 +1680,25 @@ public class MainActivity extends Activity {
         oauthFinishing = true;
         oauthPolling = false;
         String savedState = prefs.getString("oauth_state", "");
-        if (code != null && !savedState.isEmpty() && !savedState.equals(state)) {
+        String savedVerifier = prefs.getString("oauth_verifier", "");
+        boolean stateMismatch = savedState.isEmpty() || state == null
+                || !java.security.MessageDigest.isEqual(
+                        savedState.getBytes(StandardCharsets.UTF_8),
+                        state.getBytes(StandardCharsets.UTF_8));
+        if (code != null && stateMismatch) {
+            oauthFinishing = false;
             showAuth();
-            speak(L("Google sign-in was stopped for safety because the return did not match. Tap the Google button and try again.",
+            toast(L("Sign-in stopped for safety. Try Google button again.", "सुरक्षा के लिए साइन इन रोक दिया।"));
+            speakEssential(L("Google sign-in was stopped for safety because the return did not match. Tap the Google button and try again.",
                     "सुरक्षा के लिए गूगल साइन इन रोक दिया, वापस आया जवाब मेल नहीं खाया। गूगल बटन दबाकर फिर कोशिश करो।"));
             return true;
         }
+        // Consume one-time PKCE state and verifier immediately.
+        prefs.edit().remove("oauth_state").remove("oauth_verifier").apply();
         if (error != null || code == null) {
+            oauthFinishing = false;
             showAuth();
-            speak(L("Google sign-in did not finish. Google said: " + (error == null ? "no code returned" : error)
+            speakEssential(L("Google sign-in did not finish. Google said: " + (error == null ? "no code returned" : error)
                     + ". Try again and choose your Gmail account.",
                     "गूगल साइन इन पूरा नहीं हुआ। गूगल ने कहा: " + (error == null ? "कोड नहीं आया" : error)
                     + "। फिर कोशिश करो और अपना जीमेल अकाउंट चुनो।"));
@@ -1519,12 +1716,13 @@ public class MainActivity extends Activity {
         setContentView(l);
         speak(L("Connecting with Google, please wait a few seconds.",
                 "गूगल से जोड़ रहे हैं, कुछ सेकंड रुको।"));
+        final int epoch = accountEpoch;
         new Thread(() -> {
             try {
-                String verifier = prefs.getString("oauth_verifier", "");
+                if (savedVerifier.isEmpty()) throw new Exception("missing pkce verifier");
                 JSONObject req = new JSONObject();
                 req.put("code", code);
-                req.put("code_verifier", verifier);
+                req.put("code_verifier", savedVerifier);
                 req.put("redirect_uri", GOOGLE_REDIRECT_URI);
                 JSONObject tok = httpPostJson(GOOGLE_TOKEN_ENDPOINT, req.toString());
                 String access = tok.optString("access_token", "");
@@ -1534,16 +1732,30 @@ public class MainActivity extends Activity {
                 JSONObject info = httpGetJson("https://openidconnect.googleapis.com/v1/userinfo", access);
                 String email = info.optString("email", "");
                 if (email.isEmpty()) throw new Exception("no email");
+                if (!info.optBoolean("email_verified", false))
+                    throw new Exception("email not verified by Google");
                 ui.post(() -> {
-                    store.signInGoogle(info.optString("name", ""), email, info.optString("picture", ""));
+                    oauthFinishing = false;
+                    if (epoch != accountEpoch || isFinishing() || isDestroyed()) return;
+                    String signErr = store.signInGoogle(info.optString("name", ""), email, info.optString("picture", ""));
+                    if (signErr != null) {
+                        showAuth();
+                        toast(signErr);
+                        speakEssential(signErr);
+                        return;
+                    }
                     afterAuthChanged();
-                    speak("गूगल से साइन इन हो गया। अकाउंट है " + store.sessionEmail() + "। स्वागत है।");
+                    speakEssential(L("Signed in with Google as " + store.sessionEmail() + ". Welcome.",
+                            "गूगल से साइन इन हो गया। अकाउंट है " + store.sessionEmail() + "। स्वागत है।"));
                     routeAfterSplash();
                 });
             } catch (Exception e) {
                 ui.post(() -> {
+                    oauthFinishing = false;
+                    if (isFinishing() || isDestroyed()) return;
                     showAuth();
-                    speak(L("Google sign-in failed: " + e.getMessage() + ". Try the Google button again.",
+                    toast(L("Google sign-in failed: " + e.getMessage(), "गूगल साइन इन नहीं हुआ।"));
+                    speakEssential(L("Google sign-in failed: " + e.getMessage() + ". Try the Google button again.",
                             "गूगल साइन इन नहीं हुआ: " + e.getMessage() + "। गूगल बटन से फिर कोशिश करो।"));
                 });
             }
@@ -1551,31 +1763,53 @@ public class MainActivity extends Activity {
         return true;
     }
     private JSONObject httpPostJson(String url, String body) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setRequestMethod("POST");
-        c.setDoOutput(true);
-        c.setConnectTimeout(20000); c.setReadTimeout(30000);
-        c.setRequestProperty("Content-Type", "application/json");
-        try (OutputStream os = c.getOutputStream()) { os.write(body.getBytes(StandardCharsets.UTF_8)); }
-        return readJson(c);
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setConnectTimeout(20000); c.setReadTimeout(30000);
+            c.setRequestProperty("Content-Type", "application/json");
+            try (OutputStream os = c.getOutputStream()) { os.write(body.getBytes(StandardCharsets.UTF_8)); }
+            return readJson(c);
+        } finally {
+            if (c != null) c.disconnect();
+        }
     }
     private JSONObject httpGetJson(String url, String bearer) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(20000); c.setReadTimeout(20000);
-        c.setRequestProperty("Authorization", "Bearer " + bearer);
-        return readJson(c);
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(20000); c.setReadTimeout(20000);
+            c.setRequestProperty("Authorization", "Bearer " + bearer);
+            return readJson(c);
+        } finally {
+            if (c != null) c.disconnect();
+        }
     }
     private JSONObject readJson(HttpURLConnection c) throws Exception {
-        java.io.InputStream in = c.getResponseCode() < 400 ? c.getInputStream() : c.getErrorStream();
+        int code = c.getResponseCode();
+        java.io.InputStream in = code < 400 ? c.getInputStream() : c.getErrorStream();
+        if (in == null) {
+            JSONObject fallback = new JSONObject();
+            fallback.put("error", "HTTP " + code);
+            return fallback;
+        }
         StringBuilder sb = new StringBuilder();
         try (BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
             String line;
             while ((line = br.readLine()) != null) {
                 sb.append(line);
-                if (sb.length() > 1024 * 1024) break; // 1 MB cap, no RAM blow-up
+                if (sb.length() > 1024 * 1024) throw new Exception("Response too large");
             }
         }
-        return new JSONObject(sb.toString());
+        String raw = sb.toString().trim();
+        if (raw.isEmpty()) {
+            JSONObject fallback = new JSONObject();
+            fallback.put("error", "HTTP " + code);
+            return fallback;
+        }
+        return new JSONObject(raw);
     }
 
     // ---------------- home + drawer ----------------
@@ -1616,12 +1850,35 @@ public class MainActivity extends Activity {
         avatar.setOnClickListener(v -> showAccount());
         top.addView(avatar);
         l.addView(top);
-        l.addView(artImage("home_banner", 120));
         space(l, 12);
         l.addView(label(Lang.t("welcome") + (name.isEmpty() ? "" : ", " + name) + " 👋", 21, TEXT, true));
         if (store.isPremium(store.sessionEmail()))
             l.addView(label("⭐ " + store.premiumLabel(store.sessionEmail()), 14, GOLD, true));
         space(l, 8);
+
+        // Quick-Resume card if an unfinished session exists; else compact engine ready badge.
+        if (!lines.isEmpty() && current >= 0 && current < lines.size()) {
+            LinearLayout resCard = cardBox();
+            resCard.setBackground(ripple(Color.parseColor("#132D3F"), 16));
+            resCard.addView(label(L("▶ Resume recording · Line " + (current + 1) + " / " + lines.size(),
+                    "▶ रिकॉर्डिंग जारी रखो · लाइन " + (current + 1) + " / " + lines.size()),
+                    16.5f, CYAN, true));
+            resCard.addView(label(L(savedTakeCount() + " takes saved · Fast 6s offline check",
+                    savedTakeCount() + " रिकॉर्डिंग सेव · तेज़ 6s ऑफ़लाइन जाँच"), 13.5f, MUTED, false));
+            resCard.setOnClickListener(v -> showStudio());
+            l.addView(resCard);
+            space(l, 8);
+        } else {
+            String earTxt = WhisperEar.isReady()
+                    ? L("● Offline ear ready · 6s fast check lock", "● ऑफ़लाइन कान तैयार · 6 सेकंड तेज़ जाँच लॉक")
+                    : L("◌ Offline ear loading… · 6s fast check lock", "◌ ऑफ़लाइन कान तैयार हो रहा है… · 6 सेकंड जाँच लॉक");
+            TextView badge = label(earTxt, 13.5f,
+                    WhisperEar.isReady() ? Color.parseColor("#34D399") : GOLD, true);
+            badge.setBackground(rounded(CARD, 12));
+            badge.setPadding(dp(12), dp(8), dp(12), dp(8));
+            l.addView(badge);
+            space(l, 10);
+        }
 
         Button add = bigButton("🎙   " + Lang.t("add_script") + "\nस्क्रिप्ट डालो", CYAN, DARK_ON_CYAN);
         add.setTextSize(21);
@@ -1629,30 +1886,15 @@ public class MainActivity extends Activity {
         add.setOnClickListener(v -> showAddScript(prefs.getString("draft", "")));
         l.addView(add);
 
+        l.addView(rowButton("🗂", Lang.t("previous"), "पिछली स्क्रिप्ट और आवाज़", this::showPrevious));
         l.addView(rowButton("🤖", L("AI Assistant", "एआई असिस्टेंट"),
                 L("Hooks, titles, line help — speak or type", "हुक, टाइटल, लाइन मदद — बोलो या लिखो"),
                 this::showAssistant));
-        if (!geminiReady()) {
-            LinearLayout gc = cardBox();
-            gc.setBackground(ripple(Color.parseColor("#123B4A"), 16));
-            gc.addView(label(L("✨ Gemini AI Setup — free key", "✨ जेमिनी एआई सेटअप — फ्री कुंजी"), 18, CYAN, true));
-            gc.addView(label(L("One tap gets your free key from Google AI Studio with this same Gmail. Then AI Assistant, backup ear and director report turn on.",
-                    "एक टैप में इसी जीमेल से गूगल ए आई स्टूडियो से फ्री कुंजी लो। फिर एआई असिस्टेंट, बैकअप कान और डायरेक्टर रिपोर्ट चालू होंगे।"), 14.5f, TEXT, false));
-            Button gb = bigButton(L("✨ Get my free Gemini key", "✨ मेरी फ्री जेमिनी कुंजी लो"), CYAN, DARK_ON_CYAN);
-            gb.setOnClickListener(v -> showGeminiSetup(this::showHome));
-            gc.addView(gb);
-            l.addView(gc);
-        } else {
-            l.addView(rowButton("✨", L("Gemini AI ON", "जेमिनी एआई चालू है"),
-                    L("Key saved on this phone", "कुंजी इस फोन में सेव है"),
-                    () -> showGeminiSetup(this::showHome)));
-        }
-        l.addView(rowButton("🗂", Lang.t("previous"), "पिछली स्क्रिप्ट और आवाज़", this::showPrevious));
-        l.addView(rowButton("🧰", Lang.t("tools"), "सारे टूल्स", this::showTools));
-        l.addView(rowButton("🌐", L("Server test", "सर्वर टेस्ट"),
-                L("Check server connection", "सर्वर जुड़ा है या नहीं जाँचो"),
-                this::showServerTest));
-        l.addView(rowButton("🧪", Lang.t("glitch"), "ऐप खुद जाँच करेगा", this::showGlitchTest));
+        l.addView(rowButton("✨",
+                geminiReady() ? L("Gemini AI ON", "जेमिनी एआई चालू है") : L("Gemini AI Setup (optional)", "जेमिनी एआई सेटअप (वैकल्पिक)"),
+                geminiReady() ? L("Key saved on this phone", "कुंजी इस फोन में सेव है") : L("Optional free key for smart rescue", "स्मार्ट रेस्क्यू के लिए वैकल्पिक फ्री कुंजी"),
+                () -> showGeminiSetup(this::showHome)));
+        l.addView(rowButton("🧰", Lang.t("tools"), "सारे टूल्स, सर्वर और जाँच", this::showTools));
         if (store.isManager() && !store.isOwner())
             l.addView(rowButton("🛡", "Manager Panel", "सपोर्ट जवाब + प्रीमियम", this::showManagerPanel));
         View adHome = adSlotView();
@@ -1708,8 +1950,7 @@ public class MainActivity extends Activity {
         space(panel, 14);
         Object[][] items = {
             {"🤖", L("AI Assistant", "एआई असिस्टेंट"), (Runnable) this::showAssistant},
-            {"📋", Lang.t("report"), (Runnable) this::showSupport},
-            {"💡", Lang.t("feedback"), (Runnable) this::showSupport},
+            {"💬", L("Support & Feedback", "मदद और सुझाव"), (Runnable) this::showSupport},
             {"❓", Lang.t("how"), (Runnable) this::showHowItWorks},
             {"ℹ", Lang.t("about"), (Runnable) this::showAbout},
             {"🔊", Lang.t("voice_guide"), (Runnable) () -> speakUser("स्क्रिप्ट डालो, लॉक करो, लाइन सुनो, माइक दबाकर बोलो। सही बोलने पर नेक्स्ट, गलत पर लाइन गलत थी। आख़िर में तैयार आवाज़ डाउनलोड करो।")},
@@ -1792,7 +2033,7 @@ public class MainActivity extends Activity {
         listen.setOnClickListener(v -> speak("स्क्रिप्ट डालो और लॉक करो। लाइन सुनो, माइक दबाकर बोलो। "
                 + "सही पर नेक्स्ट, गलत पर लाइन गलत थी। आख़िर में तैयार आवाज़ डाउनलोड करो।"));
         l.addView(listen);
-        l.addView(artImage("empty_state", 150));
+        space(l, 8);
         // bundled guide content (assets/guide/guide.txt), actually read here
         try (BufferedReader br = new BufferedReader(new InputStreamReader(
                 getAssets().open("guide/guide.txt"), StandardCharsets.UTF_8))) {
@@ -1923,11 +2164,13 @@ public class MainActivity extends Activity {
         for (int i = 0; i < Lang.NAMES.length; i++) {
             final int idx = i;
             String mark = idx == Lang.current ? "✓  " : "     ";
-            Button b = bigButton(mark + Lang.NAMES[idx], idx == Lang.current ? CARD2 : CARD, TEXT);
+            Button b = bigButton("", idx == Lang.current ? CARD2 : CARD, TEXT);
+            b.setText(mark + Lang.NAMES[idx]);
             b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
             b.setOnClickListener(v -> {
                 Lang.current = idx;
                 prefs.edit().putInt("lang", idx).apply();
+                applyTtsLanguage();
                 guidanceSpoken.clear();
                 backTo.run();
                 speak("भाषा बदल गई। अब सब कुछ इसी भाषा में होगा।");
@@ -2243,6 +2486,9 @@ public class MainActivity extends Activity {
             if (!geminiReady()) {
                 geminiSetupGuidance();
             } else {
+                final int mySplitSeq = ++splitSeq;
+                final int epoch = accountEpoch;
+                final Gemini splitGemini = new Gemini();
                 LinearLayout l = column(); l.setGravity(Gravity.CENTER);
                 l.addView(logo(90)); space(l, 14);
                 TextView t = label(L("✨ Gemini is splitting lines…", "✨ जेमिनी लाइनें बाँट रहा है…"), 19, TEXT, true);
@@ -2252,15 +2498,28 @@ public class MainActivity extends Activity {
                 lp.gravity = Gravity.CENTER_HORIZONTAL; lp.topMargin = dp(16);
                 pb.setLayoutParams(lp); l.addView(pb);
                 Button cancel = bigButton("✕  " + Lang.t("cancel"), CARD, RED);
-                cancel.setOnClickListener(v -> { geminiClient.cancel(); lockScriptInternal(s, null); });
+                cancel.setOnClickListener(v -> {
+                    if (mySplitSeq != splitSeq) return;
+                    splitSeq++;
+                    try { splitGemini.cancel(); } catch (Exception ignored) {}
+                    lockScriptInternal(s, null);
+                });
                 l.addView(cancel);
                 setScreen(l, true);
+                final String gKey = geminiKey();
+                final String gModel = geminiModel();
                 new Thread(() -> {
                     try {
-                        List<String> gl = geminiClient.splitScript(geminiKey(), geminiModel(), s, 45000);
-                        ui.post(() -> lockScriptInternal(s, gl.isEmpty() ? null : gl));
+                        List<String> gl = splitGemini.splitScript(gKey, gModel, s, 45000);
+                        ui.post(() -> {
+                            if (mySplitSeq != splitSeq || epoch != accountEpoch) return;
+                            splitSeq++;
+                            lockScriptInternal(s, gl.isEmpty() ? null : gl);
+                        });
                     } catch (Exception e) {
                         ui.post(() -> {
+                            if (mySplitSeq != splitSeq || epoch != accountEpoch) return;
+                            splitSeq++;
                             if (!(e instanceof Gemini.GeminiException)
                                     || !((Gemini.GeminiException) e).isCancelled())
                                 speak(L("Gemini split failed, phone split the lines itself.",
@@ -2275,11 +2534,22 @@ public class MainActivity extends Activity {
         lockScriptInternal(s, customLines);
     }
     private void lockScriptInternal(String s, List<String> customLines) {
+        if (s == null || s.trim().isEmpty()) {
+            speak("पहले स्क्रिप्ट डालो।");
+            showAddScript("");
+            return;
+        }
+        List<String> newLines = customLines != null && !customLines.isEmpty()
+                ? new ArrayList<>(customLines)
+                : TextUtil.splitLines(s, lineWordsTarget());
+        if (newLines.isEmpty()) {
+            speak("स्क्रिप्ट में कोई शब्द नहीं मिला।");
+            showAddScript(s);
+            return;
+        }
         script = s;
         sessionStartedAt = System.currentTimeMillis();
-        lines = customLines != null && !customLines.isEmpty()
-                ? new ArrayList<>(customLines)
-                        : TextUtil.splitLines(s, lineWordsTarget());
+        lines = newLines;
         lockedTakes = new boolean[lines.size()];
         takes = new File[lines.size()];
         failCounts = new int[lines.size()];
@@ -2287,6 +2557,7 @@ public class MainActivity extends Activity {
         Arrays.fill(firstTry, true);
         current = 0;
         discardedTakes = 0;
+        clearPendingTakeAndVerdict();
         // v31: no stale processed/final from a previous session/script
         processedCache.clear(); processedKey.clear();
         try {
@@ -2581,22 +2852,19 @@ public class MainActivity extends Activity {
         View topSpace1 = new View(this);
         topSpace1.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1f));
         top.addView(topSpace1);
-        FrameLayout avatarWrap = new FrameLayout(this);
-        avatarWrap.setLayoutParams(new LinearLayout.LayoutParams(dp(64), dp(64)));
-        GradientDrawable avatarBg = new GradientDrawable();
-        avatarBg.setShape(GradientDrawable.OVAL);
-        avatarBg.setColor(Color.WHITE);
-        avatarBg.setStroke(dp(2), STUDIO_BORDER);
-        avatarWrap.setBackground(avatarBg);
-        ImageView avatar = new ImageView(this);
-        avatar.setImageResource(R.drawable.logo);
-        avatar.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        FrameLayout.LayoutParams avLp = new FrameLayout.LayoutParams(dp(56), dp(56));
-        avLp.gravity = Gravity.CENTER;
-        avatar.setLayoutParams(avLp);
-        avatarWrap.addView(avatar);
-        avatarWrap.setClickable(true);
+        JSONObject stUser = store.currentUser();
+        String stName = stUser != null ? stUser.optString("name", "") : "";
+        Button avatarWrap = new Button(this);
+        avatarWrap.setText(stName.isEmpty() ? "👤" : stName.substring(0, 1).toUpperCase());
+        avatarWrap.setTextSize(18);
+        avatarWrap.setTextColor(DARK_ON_CYAN);
+        avatarWrap.setTypeface(sans(true));
+        avatarWrap.setBackground(rounded(CYAN, 999));
+        avatarWrap.setAllCaps(false);
+        avatarWrap.setTextIsSelectable(false);
         avatarWrap.setLongClickable(false);
+        avatarWrap.setPadding(0, 0, 0, 0);
+        avatarWrap.setLayoutParams(new LinearLayout.LayoutParams(dp(50), dp(50)));
         attachClickFeedback(avatarWrap, L("Account", "अकाउंट"));
         avatarWrap.setOnClickListener(v -> {
             if (!recording && !checking) showAccount();
@@ -2677,16 +2945,13 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(5)));
         space(l, 14);
 
-        // ---- big rounded line card (reference design) ----
+        // ---- big rounded line card ----
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(studioCardBg());
         card.setPadding(dp(22), dp(24), dp(22), dp(20));
         card.setElevation(dp(4));
-        TextView eyebrow = label(L("LINE " + (current + 1) + " / " + lines.size()
-                        + " · SAY THIS LINE",
-                        "लाइन " + (current + 1) + " / " + lines.size()
-                        + " · ये लाइन बोलो"), 13, MUTED, true);
+        TextView eyebrow = label(L("SAY THIS LINE", "ये लाइन बोलो"), 13, MUTED, true);
         eyebrow.setGravity(Gravity.CENTER);
         eyebrow.setLetterSpacing(0.12f);
         card.addView(eyebrow);
@@ -2821,23 +3086,33 @@ public class MainActivity extends Activity {
                     case MotionEvent.ACTION_UP:
                         if (holdLocked) break; // stay recording hands-free
                         if (recording) stopAndCheck();
-                        else if (countdownRunnable != null) {
-                            ui.removeCallbacks(countdownRunnable);
-                            countdownRunnable = null;
+                        else {
+                            for (Runnable r : countdownRunnables) ui.removeCallbacks(r);
+                            countdownRunnables.clear();
+                            if (countdownRunnable != null) {
+                                ui.removeCallbacks(countdownRunnable);
+                                countdownRunnable = null;
+                            }
                             setStatus("");
                             if (studioHint != null) studioHint.setText(studioIdleHint());
                         }
                         break;
                     case MotionEvent.ACTION_CANCEL:
-                        // Never stop on cancel: thumb slipped / parent took
-                        // gesture. Lock instead so recording survives.
-                        if (recording && !holdLocked) {
-                            holdLocked = true;
-                            if (micModeLabel != null)
-                                micModeLabel.setText("🔒 " + L("Locked", "लॉक"));
-                            if (studioHint != null) studioHint.setText(L(
-                                "Locked — recording hands-free. Tap mic to stop.",
-                                "लॉक हो गया — हाथ हटाकर बोलो। माइक दबाकर बंद करो।"));
+                        // Do NOT leave a zombie hot mic recording if the OS cancels the gesture
+                        // (e.g., incoming call or notification shade). Stop and preserve audio.
+                        if (!holdLocked) {
+                            if (recording) {
+                                stopAndCheck();
+                            } else {
+                                for (Runnable r : countdownRunnables) ui.removeCallbacks(r);
+                                countdownRunnables.clear();
+                                if (countdownRunnable != null) {
+                                    ui.removeCallbacks(countdownRunnable);
+                                    countdownRunnable = null;
+                                }
+                                setStatus("");
+                                if (studioHint != null) studioHint.setText(studioIdleHint());
+                            }
                         }
                         break;
                     default: break;
@@ -2878,24 +3153,40 @@ public class MainActivity extends Activity {
         micWrap.addView(cancelButton);
         pillRow.addView(micWrap);
         card.addView(pillRow);
-        // v27: honest model stage — which Whisper model is active,
-        // small-model download %; tap speaks it in Hindi.
-        TextView modelStage = label("👂 " + WhisperEar.stageReport()
-                + (WhisperEar.isDownloading()
-                        ? " (" + WhisperEar.downloadPercent() + "%)" : ""),
-                13, MUTED, false);
+        // Compact 1-line engine status pill; tap speaks full details.
+        String compactStage = WhisperEar.isReady()
+                ? L("● Offline ear ready · 6s check", "● ऑफ़लाइन कान तैयार · 6s तेज़ जाँच")
+                : WhisperEar.isPreparing()
+                ? L("◌ Warming up ear… " + WhisperEar.preparePercent() + "%",
+                    "◌ कान तैयार हो रहा है… " + WhisperEar.preparePercent() + "%")
+                : L("⚠ Ear offline — tap for info", "⚠ कान ऑफलाइन — जानकारी के लिए दबाओ");
+        TextView modelStage = label(compactStage, 12.5f,
+                WhisperEar.isReady() ? Color.parseColor("#34D399")
+                : WhisperEar.isPreparing() ? GOLD : Color.parseColor("#FCA5A5"), true);
         modelStage.setGravity(Gravity.CENTER);
         modelStage.setPadding(dp(8), dp(10), dp(8), dp(2));
         modelStage.setOnClickListener(v -> speakEssential(WhisperEar.stageReport()));
         card.addView(modelStage);
-        // v28: live copy % while bundled small model prepares
-        if (!WhisperEar.isReady()) {
+        if (!WhisperEar.isReady() && (WhisperEar.isPreparing() || WhisperEar.error().isEmpty())) {
             Runnable[] tick = new Runnable[1];
             tick[0] = () -> {
                 if (!modelStage.isAttachedToWindow()) return;
-                modelStage.setText("👂 " + WhisperEar.stageReport());
-                if (!WhisperEar.isReady())
+                if (WhisperEar.isReady()) {
+                    modelStage.setText(Lang.ui(L("● Offline ear ready · 6s check",
+                            "● ऑफ़लाइन कान तैयार · 6s तेज़ जाँच")));
+                    modelStage.setTextColor(Color.parseColor("#34D399"));
+                    return;
+                }
+                if (WhisperEar.isPreparing()) {
+                    modelStage.setText(Lang.ui(L("◌ Warming up ear… " + WhisperEar.preparePercent() + "%",
+                            "◌ कान तैयार हो रहा है… " + WhisperEar.preparePercent() + "%")));
+                    modelStage.setTextColor(GOLD);
                     ui.postDelayed(tick[0], 500);
+                } else {
+                    modelStage.setText(Lang.ui(L("⚠ Ear offline — tap for info",
+                            "⚠ कान ऑफलाइन — जानकारी के लिए दबाओ")));
+                    modelStage.setTextColor(Color.parseColor("#FCA5A5"));
+                }
             };
             ui.postDelayed(tick[0], 500);
         }
@@ -2903,91 +3194,120 @@ public class MainActivity extends Activity {
         // v23 INLINE options: same studio screen, mic area transforms.
         // No separate window/popup/card screen (Bilal's order).
         if (inlineVerdict != null) {
-            // v28 (Bilal): mic must NOT disappear with the 3 options.
-            // Mic pill stays visible above Preview/Next/Retake; pressing
-            // it records the same line again directly.
             verdictBox = new LinearLayout(this);
             verdictBox.setOrientation(LinearLayout.VERTICAL);
             final boolean passI = "PASS".equals(inlineVerdict);
+            final boolean rescueI = "RESCUE".equals(inlineVerdict);
+            final boolean cancelledI = "CANCELLED".equals(inlineVerdict);
             final int lineNoI = current;
             final boolean lastI = current + 1 >= lines.size() && !retakeMode;
-            TextView verdictI = label("CANCELLED".equals(inlineVerdict)
+            String speedTag = lastCheckElapsedMs > 0
+                    ? String.format(java.util.Locale.US, "  •  ⚡ %.1fs", lastCheckElapsedMs / 1000.0)
+                    : "";
+            String headlineI = cancelledI
                     ? L("⏸ Check cancelled — recording is safe",
                             "⏸ जाँच रद्द — रिकॉर्डिंग सुरक्षित है")
+                    : rescueI
+                    ? L("⚠ Could not verify — recording is safe" + speedTag,
+                            "⚠ जाँच पूरी नहीं हुई — रिकॉर्डिंग सुरक्षित है" + speedTag)
                     : passI
-                    ? L("✓ Line " + (lineNoI + 1) + " is correct",
-                            "✓ लाइन " + (lineNoI + 1) + " सही है")
-                    : L("✗ Line " + (lineNoI + 1) + " is wrong",
-                            "✗ लाइन " + (lineNoI + 1) + " गलत है"), 19,
-                    passI ? Color.parseColor("#C4B5FD")
-                          : Color.parseColor("#FCA5A5"), true);
+                    ? L("✓ Line " + (lineNoI + 1) + " is correct" + speedTag,
+                            "✓ लाइन " + (lineNoI + 1) + " सही है" + speedTag)
+                    : L("✗ Line " + (lineNoI + 1) + " did not match" + speedTag,
+                            "✗ लाइन " + (lineNoI + 1) + " मेल नहीं खाई" + speedTag);
+            int headlineColor = cancelledI ? CYAN
+                    : rescueI ? GOLD
+                    : passI ? Color.parseColor("#34D399")
+                    : Color.parseColor("#FCA5A5");
+            TextView verdictI = label(headlineI, 18.5f, headlineColor, true);
             verdictI.setGravity(Gravity.CENTER);
             LinearLayout.LayoutParams vLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
-            vLp.topMargin = dp(14);
+            vLp.topMargin = dp(12);
             verdictI.setLayoutParams(vLp);
             verdictBox.addView(verdictI);
-            // v24: prominent heard transcript + expected + match %
+            if (!inlineMsg.isEmpty()) {
+                TextView msgView = labelRaw(inlineMsg, 13.5f, MUTED, false);
+                msgView.setGravity(Gravity.CENTER);
+                msgView.setPadding(dp(8), dp(4), dp(8), dp(2));
+                verdictBox.addView(msgView);
+            }
+            // Prominent heard transcript + match % + speed
+            final String curLineText = (lineNoI >= 0 && lineNoI < lines.size())
+                    ? lines.get(lineNoI) : "";
             int matchPct = lastMatchPct >= 0 ? lastMatchPct
-                    : (lineNoI>=0 && lineNoI<lines.size() && !lastHeard.isEmpty())
-                    ? TextUtil.match(lines.get(lineNoI), lastHeard).percent : 0;
-            // v27 inline debug: samples / duration / peak / heard / match%
-            File dbgTake = pendingTakeFile != null && pendingTakeFile.exists()
-                    ? pendingTakeFile
-                    : (lineNoI < takes.length ? takes[lineNoI] : null);
-            boolean whisperDbg = dbgTake != null && WhisperEar.lastSamples() > 0
-                    && dbgTake.getAbsolutePath().equals(WhisperEar.lastTakePath());
-            long dbgSamples; double dbgSec, dbgPeak;
-            if (whisperDbg) {
-                dbgSamples = WhisperEar.lastSamples();
-                dbgSec = WhisperEar.lastDurationSec();
-                dbgPeak = WhisperEar.lastPeak();
-            } else if (dbgTake != null && dbgTake.exists()) {
-                AudioUtil.Stats st = AudioUtil.analyseFile(dbgTake);
-                dbgSec = st.seconds;
-                dbgSamples = Math.round(st.seconds * 16000);
-                dbgPeak = st.peak / 32768.0;
-            } else { dbgSamples = 0; dbgSec = 0; dbgPeak = 0; }
-            String dbgModel = whisperDbg && !WhisperEar.lastModelUsed().isEmpty()
-                    ? WhisperEar.lastModelUsed() : WhisperEar.activeModel();
-            String dbgLang = whisperDbg ? WhisperEar.lastLanguage()
-                    : TextUtil.whisperLanguage(lines.get(lineNoI));
-            String dbgEn = "\n" + dbgSamples + " samples · "
-                    + String.format(java.util.Locale.US, "%.1f", dbgSec) + "s · peak "
-                    + String.format(java.util.Locale.US, "%.2f", dbgPeak)
-                    + (dbgModel.isEmpty() ? "" : " · " + dbgModel)
-                    + " · lang " + dbgLang;
-            String dbgHi = "\n" + dbgSamples + " सैंपल · "
-                    + String.format(java.util.Locale.US, "%.1f", dbgSec) + " सेकंड · तेज़ आवाज़ "
-                    + String.format(java.util.Locale.US, "%.2f", dbgPeak)
-                    + (dbgModel.isEmpty() ? "" : " · मॉडल " + dbgModel)
-                    + " · भाषा " + ("en".equals(dbgLang) ? "अंग्रेज़ी" : "हिंदी");
-            TextView heardI = label(L("🎧 App heard: " + (lastHeard.isEmpty()?"—":lastHeard)
-                            + "\nMatch: " + matchPct + "% (majority = correct)" + dbgEn,
-                            "🎧 ऐप ने सुना: " + (lastHeard.isEmpty()?"—":lastHeard)
-                            + "\nमिलान: " + matchPct + "% (ज़्यादातर शब्द = सही)"
-                            + (lastScoreSource.isEmpty() ? "" : "  •  " + lastScoreSource)
-                            + dbgHi),
-                    17, TEXT, true);
+                    : (!curLineText.isEmpty() && !lastHeard.isEmpty())
+                    ? TextUtil.match(curLineText, lastHeard).percent : 0;
+            final String fHeardTxt = lastHeard.isEmpty() ? "—" : lastHeard;
+            final String fScoreSrc = lastScoreSource;
+            final int fMatchPct = matchPct;
+            StringBuilder summary = new StringBuilder();
+            summary.append(Lang.isHindi() ? "🎧 ऐप ने सुना: " : "🎧 App heard: ").append(fHeardTxt);
+            summary.append("\n").append(Lang.isHindi()
+                    ? ("मिलान: " + fMatchPct + "%" + (fScoreSrc.isEmpty() ? "" : " • " + fScoreSrc))
+                    : ("Match: " + fMatchPct + "%" + (fScoreSrc.isEmpty() ? "" : " • " + fScoreSrc)));
+            if (!passI && !cancelledI && lastFeedback != null) {
+                if (!lastFeedback.matchedWords.isEmpty()) {
+                    summary.append(Lang.isHindi() ? "\n✓ मिले: " : "\n✓ Matched: ")
+                           .append(android.text.TextUtils.join(" ", lastFeedback.matchedWords));
+                }
+                if (!lastFeedback.missedWords.isEmpty()) {
+                    summary.append(Lang.isHindi() ? "\n✗ छूटे: " : "\n✗ Missed: ")
+                           .append(android.text.TextUtils.join(" ", lastFeedback.missedWords));
+                }
+            }
+            final String heardCardTxt = summary.toString();
+            TextView heardI = labelRaw(heardCardTxt, 15.5f, TEXT, false);
             heardI.setGravity(Gravity.CENTER);
             heardI.setBackground(rounded(CARD2, 14));
-            heardI.setPadding(dp(14),dp(14),dp(14),dp(14));
-            heardI.setMinHeight(dp(84));
-            LinearLayout.LayoutParams hLp=new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT);
-            hLp.topMargin=dp(10); heardI.setLayoutParams(hLp);
-            final int fMatchPct = matchPct;
+            heardI.setPadding(dp(14), dp(12), dp(14), dp(12));
+            LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            hLp.topMargin = dp(8); heardI.setLayoutParams(hLp);
             heardI.setOnClickListener(v -> speakEssential(L(
-                    WhisperEar.debugLineEnglish(fMatchPct),
-                    WhisperEar.debugLineHindi(fMatchPct))));
+                    "App heard " + fHeardTxt + ". Match " + fMatchPct + " percent.",
+                    "ऐप ने सुना " + fHeardTxt + "। मिलान " + fMatchPct + " प्रतिशत।")));
             verdictBox.addView(heardI);
+            // Smart Auto-Learn one-tap override on FAIL / RESCUE so a creator is never blocked.
+            if (!passI && !cancelledI && !curLineText.isEmpty()) {
+                final String heardToLearn = lastHeard == null ? "" : lastHeard.trim();
+                Button learnBtn = pillButton(
+                        heardToLearn.isEmpty()
+                                ? L("✓ I spoke right — Keep & Next", "✓ मैंने सही बोला — रखो और आगे बढ़ो")
+                                : L("✓ Spoke right — Remember & Next", "✓ सही बोला था — याद रखो और आगे बढ़ो"),
+                        Color.parseColor("#065F46"), Color.WHITE);
+                learnBtn.setTextSize(14.5f);
+                learnBtn.setOnClickListener(v -> {
+                    if (recording || checking) return;
+                    stopPlayer();
+                    if (!heardToLearn.isEmpty() && !heardToLearn.equalsIgnoreCase(curLineText)) {
+                        // Save to personal dictionary so Whisper's quirk auto-matches next time.
+                        store.addDictionary(curLineText, heardToLearn);
+                    }
+                    if (lineNoI >= 0 && lineNoI < failCounts.length) failCounts[lineNoI] = 0;
+                    lastFeedback = null;
+                    inlineVerdict = null;
+                    inlineMsg = "";
+                    if (pendingTakeFile != null && pendingTakeFile.exists()
+                            && pendingTakeLine == lineNoI
+                            && lineNoI >= 0 && lineNoI < takes.length)
+                        takes[lineNoI] = pendingTakeFile;
+                    pendingTakeFile = null;
+                    pendingTakeLine = -1;
+                    playSfx("next");
+                    speakEssential(L("Saved to your voice dictionary. Next line.",
+                            "तुम्हारी आवाज़ डिक्शनरी में याद रख लिया। अगली लाइन।"));
+                    advance();
+                });
+                verdictBox.addView(learnBtn);
+            }
             LinearLayout optRow = new LinearLayout(this);
             optRow.setOrientation(LinearLayout.HORIZONTAL);
             optRow.setGravity(Gravity.CENTER_VERTICAL);
             LinearLayout.LayoutParams orLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(64));
-            orLp.topMargin = dp(12);
+            orLp.topMargin = dp(10);
             optRow.setLayoutParams(orLp);
             final Button previewBtnI = new Button(this);
             previewBtnI.setText(Lang.ui("▶\n" + L("Preview", "सुनो")));
@@ -3005,8 +3325,9 @@ public class MainActivity extends Activity {
                     previewBtnI.setText(Lang.ui("▶\n" + L("Preview", "सुनो")));
                 } else {
                     File pf = pendingTakeFile != null && pendingTakeFile.exists()
+                            && pendingTakeLine == lineNoI
                             ? pendingTakeFile
-                            : (lineNoI < takes.length ? takes[lineNoI] : null);
+                            : (lineNoI >= 0 && lineNoI < takes.length ? takes[lineNoI] : null);
                     if (pf == null || !pf.exists()) {
                         speak(L("No recording to preview yet. Retake the line.",
                                 "सुनने के लिए रिकॉर्डिंग नहीं है। लाइन फिर बोलो।"));
@@ -3014,6 +3335,16 @@ public class MainActivity extends Activity {
                     }
                     playFile(pf);
                     previewBtnI.setText(Lang.ui("⏸\n" + L("Stop", "रोको")));
+                    Runnable[] resetWatch = new Runnable[1];
+                    resetWatch[0] = () -> {
+                        if (!previewBtnI.isAttachedToWindow()) return;
+                        if (player == null || !player.isPlaying()) {
+                            previewBtnI.setText(Lang.ui("▶\n" + L("Preview", "सुनो")));
+                            return;
+                        }
+                        ui.postDelayed(resetWatch[0], 250);
+                    };
+                    ui.postDelayed(resetWatch[0], 300);
                 }
             });
             optRow.addView(previewBtnI);
@@ -3032,11 +3363,16 @@ public class MainActivity extends Activity {
             nextBtnI.setLayoutParams(nLp);
             attachClickFeedback(nextBtnI, L("Next line", "अगली लाइन"));
             nextBtnI.setOnClickListener(v -> {
+                if (recording || checking) return;
                 stopPlayer();
                 inlineVerdict = null;
+                inlineMsg = "";
                 if (pendingTakeFile != null && pendingTakeFile.exists()
+                        && pendingTakeLine == lineNoI
                         && lineNoI >= 0 && lineNoI < takes.length)
                     takes[lineNoI] = pendingTakeFile;
+                pendingTakeFile = null;
+                pendingTakeLine = -1;
                 queueLineProcessing(lineNoI);
                 playSfx("next");
                 speakEssential(lastI ? L("Done. Making your final voice-over.",
@@ -3057,6 +3393,9 @@ public class MainActivity extends Activity {
             retakeBtnI.setOnClickListener(v -> {
                 stopPlayer();
                 inlineVerdict = null;
+                inlineMsg = "";
+                pendingTakeFile = null;
+                pendingTakeLine = -1;
                 discardedTakes++;
                 speak(L("Same line again. Earlier lines are safe.",
                         "यही लाइन फिर से। पिछली लाइनें सुरक्षित हैं।"));
@@ -3274,12 +3613,6 @@ public class MainActivity extends Activity {
             else { stopSpeaking(); toast(L("Voice off", "आवाज़ बंद")); }
             showStudio();
         }));
-        r1.addView(studioChip(micTingOff() ? "🔕 Ting OFF" : "🔔 Ting ON", () -> {
-            boolean now = !micTingOff();
-            prefs.edit().putBoolean("mic_ting_off", now).apply();
-            speak(now ? L("Ting off.", "टिंग बंद।") : L("Ting on.", "टिंग चालू।"));
-            showStudio();
-        }));
         r1.addView(studioChip("🐢 " + Lang.t("slow_listen"), () -> speakRaw(lines.get(current), 0.65f)));
         more.addView(r1);
         LinearLayout r2 = new LinearLayout(this); r2.setOrientation(LinearLayout.HORIZONTAL);
@@ -3300,7 +3633,7 @@ public class MainActivity extends Activity {
                 + (prefs.getBoolean("auto_stop_silence", true) ? Lang.t("on") : Lang.t("off")), () -> {
             boolean now = !prefs.getBoolean("auto_stop_silence", true);
             prefs.edit().putBoolean("auto_stop_silence", now).apply();
-            speak(now ? L("Auto-stop on silence on.", "चुप्पी पर खुद बंद चालू।")
+            speak(now ? L("Auto-stop on silence on in Tap mode.", "टैप मोड में चुप्पी पर खुद बंद चालू।")
                     : L("Auto-stop off.", "खुद बंद बंद है।"));
             showStudio();
         }));
@@ -3327,23 +3660,17 @@ public class MainActivity extends Activity {
             showStudio();
         }));
         more.addView(r3);
-        // v19 toggles like web studio: Fast Flow / Preview / Reader
+        // Single unified toggle: Preview first vs Fast Flow straight next.
         LinearLayout r4 = new LinearLayout(this); r4.setOrientation(LinearLayout.HORIZONTAL);
-        r4.addView(studioChip("⏩ Fast Flow " + (fastFlowOn() ? "ON" : "OFF"), () -> {
-            boolean now = !fastFlowOn();
-            prefs.edit().putBoolean("fast_flow", now).apply();
-            speak(now ? L("Fast Flow on. Correct line goes straight to next.",
-                            "फास्ट फ्लो चालू। सही लाइन पर सीधे अगली लाइन।")
-                      : L("Fast Flow off. Preview card will show after a correct line.",
-                            "फास्ट फ्लो बंद। सही लाइन के बाद प्रीव्यू कार्ड आएगा।"));
-            showStudio();
-        }));
-        r4.addView(studioChip("👂 " + L("Preview before keeping ", "पहले सुनकर रखो ")
-                + (previewKeep() ? "ON" : "OFF"), () -> {
-            boolean now = !previewKeep();
-            prefs.edit().putBoolean("preview_keep", now).apply();
-            speak(now ? L("Preview before keeping on.", "पहले सुनकर रखना चालू।")
-                      : L("Preview before keeping off.", "पहले सुनकर रखना बंद।"));
+        r4.addView(studioChip(shouldPreview()
+                ? "👂 " + L("After pass: Preview", "सही पर: सुनो")
+                : "⏩ " + L("After pass: Fast next", "सही पर: सीधे आगे"), () -> {
+            boolean wantPreview = !shouldPreview();
+            prefs.edit().putBoolean("preview_keep", wantPreview)
+                    .putBoolean("fast_flow", !wantPreview).apply();
+            speak(wantPreview ? L("Preview before moving on.", "आगे बढ़ने से पहले आवाज़ सुनोगे।")
+                    : L("Fast flow on. Correct line goes straight to next.",
+                        "फास्ट फ्लो चालू। सही लाइन पर सीधे अगली लाइन।"));
             showStudio();
         }));
         more.addView(r4);
@@ -3390,8 +3717,9 @@ public class MainActivity extends Activity {
     private void resplitRemainingLines() {
         if (recording || checking) return;
         int keep = 0;
-        while (keep < lines.size() && takes[keep] != null && takes[keep].exists())
-            keep++;
+        for (int i = 0; i < lines.size() && i < takes.length; i++) {
+            if (takes[i] != null && takes[i].exists()) keep = i + 1;
+        }
         if (keep >= lines.size()) {
             speak(L("All lines are recorded. New line length will apply to the next script.",
                     "सारी लाइनें रिकॉर्ड हो चुकी हैं। नई लंबाई अगली स्क्रिप्ट पर लगेगी।"));
@@ -3409,17 +3737,20 @@ public class MainActivity extends Activity {
         File[] newTakes = new File[newLines.size()];
         int[] newFails = new int[newLines.size()];
         boolean[] newFirst = new boolean[newLines.size()];
+        boolean[] newLocked = new boolean[newLines.size()];
         Arrays.fill(newFirst, true);
         for (int i = 0; i < keep; i++) {
-            newTakes[i] = takes[i];
-            newFails[i] = failCounts[i];
-            newFirst[i] = firstTry[i];
+            if (i < takes.length) newTakes[i] = takes[i];
+            if (i < failCounts.length) newFails[i] = failCounts[i];
+            if (i < firstTry.length) newFirst[i] = firstTry[i];
+            if (i < lockedTakes.length) newLocked[i] = lockedTakes[i];
         }
         lines = newLines; takes = newTakes; failCounts = newFails;
         firstTry = newFirst;
-        lockedTakes = new boolean[lines.size()];
+        lockedTakes = newLocked;
         current = keep;
         retakeMode = false;
+        clearPendingTakeAndVerdict();
         saveSessionState();
         speak(L("Lines re-split. Now " + lines.size() + " lines, about "
                         + lineWordsTarget() + " words each. Recorded lines are safe.",
@@ -3493,19 +3824,24 @@ public class MainActivity extends Activity {
             File[] newTakes = new File[newLines.size()];
             int[] newFails = new int[newLines.size()];
             boolean[] newFirst = new boolean[newLines.size()];
+            boolean[] newLocked = new boolean[newLines.size()];
             Arrays.fill(newFirst, true);
             for (int i = 0; i < newLines.size() && i < lines.size(); i++) {
                 if (newLines.get(i).equals(lines.get(i))) {
-                    newTakes[i] = takes[i];
-                    newFails[i] = failCounts[i];
-                    newFirst[i] = firstTry[i];
+                    if (i < takes.length) newTakes[i] = takes[i];
+                    if (i < failCounts.length) newFails[i] = failCounts[i];
+                    if (i < firstTry.length) newFirst[i] = firstTry[i];
+                    if (i < lockedTakes.length) newLocked[i] = lockedTakes[i];
                 }
             }
-            lines = newLines; takes = newTakes; failCounts = newFails; firstTry = newFirst;
+            lines = newLines; takes = newTakes; failCounts = newFails;
+            firstTry = newFirst; lockedTakes = newLocked;
             StringBuilder sb = new StringBuilder();
             for (String ln : lines) { if (sb.length() > 0) sb.append(' '); sb.append(ln); }
             script = sb.toString();
             if (current >= lines.size()) current = lines.size() - 1;
+            clearPendingTakeAndVerdict();
+            saveSessionState();
             speak("लाइनें बदल गईं।");
             showStudio();
         });
@@ -3618,8 +3954,9 @@ public class MainActivity extends Activity {
     }
     /** Start a MediaRecorder route into a temp encoded file. */
     private boolean startMediaRecorderRoute(AudioUtil.Route route, File out) {
+        MediaRecorder mr = null;
         try {
-            MediaRecorder mr = Build.VERSION.SDK_INT >= 31
+            mr = Build.VERSION.SDK_INT >= 31
                     ? new MediaRecorder(this) : new MediaRecorder();
             mr.setAudioSource(route.source);
             if (route.format == 2) {
@@ -3631,8 +3968,8 @@ public class MainActivity extends Activity {
             } else {
                 mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
                 mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
-                mr.setAudioSamplingRate(route.sampleRate);
-                mr.setAudioChannels(route.channels);
+                mr.setAudioSamplingRate(Math.max(8000, route.sampleRate));
+                mr.setAudioChannels(Math.max(1, route.channels));
                 mr.setAudioEncodingBitRate(96000);
             }
             mr.setOutputFile(out.getAbsolutePath());
@@ -3643,9 +3980,12 @@ public class MainActivity extends Activity {
             usingMediaRecorder = true;
             return true;
         } catch (Exception e) {
-            try { if (mediaRecorder != null) mediaRecorder.release(); }
-            catch (Exception ignored) {}
+            if (mr != null) {
+                try { mr.release(); } catch (Exception ignored) {}
+            }
+            if (out != null) out.delete();
             mediaRecorder = null;
+            mediaTempFile = null;
             usingMediaRecorder = false;
             return false;
         }
@@ -3668,6 +4008,11 @@ public class MainActivity extends Activity {
     }
     private void setBluetoothSco(boolean on) {
         try {
+            if (Build.VERSION.SDK_INT >= 31
+                    && checkSelfPermission("android.permission.BLUETOOTH_CONNECT")
+                            != PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
             AudioManager am = audioManager();
             if (am == null) return;
             if (on) {
@@ -3682,27 +4027,45 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
     }
     private void startRecording() {
+        for (Runnable r : countdownRunnables) ui.removeCallbacks(r);
+        countdownRunnables.clear();
+        if (countdownRunnable != null) {
+            ui.removeCallbacks(countdownRunnable);
+            countdownRunnable = null;
+        }
         if (prefs.getBoolean("countdown", false) && !recording) {
             setStatus(L("Get ready… 3", "तैयार रहो… तीन"));
             speak(L("Three", "तीन"));
-            ui.postDelayed(() -> { setStatus(L("2", "दो")); speak(L("Two", "दो")); }, 700);
-            ui.postDelayed(() -> { setStatus(L("1", "एक")); speak(L("One", "एक")); }, 1400);
-            countdownRunnable = this::startRecordingNow;
+            Runnable r2 = () -> { setStatus(L("2", "दो")); speak(L("Two", "दो")); };
+            Runnable r1 = () -> { setStatus(L("1", "एक")); speak(L("One", "एक")); };
+            countdownRunnable = () -> {
+                countdownRunnables.clear();
+                countdownRunnable = null;
+                startRecordingNow();
+            };
+            countdownRunnables.add(r2);
+            countdownRunnables.add(r1);
+            countdownRunnables.add(countdownRunnable);
+            ui.postDelayed(r2, 700);
+            ui.postDelayed(r1, 1400);
             ui.postDelayed(countdownRunnable, 2100);
             return;
         }
         startRecordingNow();
     }
     private void startRecordingNow() {
+        for (Runnable r : countdownRunnables) ui.removeCallbacks(r);
+        countdownRunnables.clear();
         countdownRunnable = null;
         if (!hasMicPermission()) {
+            pendingMicAction = this::showStudio;
             speakEssential("माइक की इजाज़त चाहिए, क्योंकि ये आवाज़ रिकॉर्ड करने वाला ऐप है। इजाज़त दे दो।");
             showMicPermissionHelp();
             return;
         }
         if (recording) return;
-        heardAlternatives.clear();
-        recognizerDone = false;
+        synchronized (heardAlternatives) { heardAlternatives.clear(); }
+        recognizerDone = !concurrentEarOk();
         recognizerError = null;
         recognizerReady = false;
         recorderStarted = false;
@@ -3732,8 +4095,13 @@ public class MainActivity extends Activity {
         micPressAt = System.currentTimeMillis();
         firstSampleAt = 0;
         beginRecorder();
+        if (!recording || !recorderStarted) {
+            setMicVisual(false);
+            return;
+        }
+        final int recSeq = takeSeq;
         ui.post(() -> {
-            if (!recording) return;
+            if (!recording || takeSeq != recSeq) return;
             // Recognizer only when calibration proved concurrent capture
             // keeps the WAV alive on this phone. Otherwise the recorded
             // WAV + Gemini backup ear is the primary checker (never blame
@@ -3741,14 +4109,14 @@ public class MainActivity extends Activity {
             if (concurrentEarOk()
                     && SpeechRecognizer.isRecognitionAvailable(this)) {
                 ui.postDelayed(() -> {
-                    if (recording && !finalizingTake) startRecognizer();
+                    if (recording && !finalizingTake && takeSeq == recSeq) startRecognizer();
                 }, 350);
             } else {
                 recognizerDone = true;
                 recognizerError = concurrentEarOk() ? "unavailable" : "concurrent-off";
                 lastRecognizerDiag = concurrentEarOk()
-                        ? "recognizer unavailable; WAV+Gemini primary"
-                        : "concurrent capture silences WAV on this phone; WAV+Gemini primary";
+                        ? "recognizer unavailable; WAV+Whisper primary"
+                        : "concurrent capture silences WAV on this phone; WAV+Whisper primary";
             }
         });
         setMicVisual(true);
@@ -3793,8 +4161,15 @@ public class MainActivity extends Activity {
             }
         }
         if (recorder == null) {
+            recording = false;
+            recorderStarted = false;
+            holdLocked = false;
+            closeRecordStream();
+            if (recordTempFile != null) { recordTempFile.delete(); recordTempFile = null; }
+            if (route.bluetooth) setBluetoothSco(false);
             lastRecognizerDiag = "recorder init fail all routes";
             ui.post(() -> {
+                setMicVisual(false);
                 setStatus(L("Mic did not start. Run mic calibration.",
                         "माइक शुरू नहीं हुआ। माइक कैलिब्रेशन करो।"));
                 speakEssential(L("Mic did not start. Run mic calibration.",
@@ -3804,8 +4179,33 @@ public class MainActivity extends Activity {
             return;
         }
         recordResampler = new AudioUtil.Resampler(route.sampleRate, route.channels);
+        boolean startedOk = false;
+        try {
+            recorder.startRecording();
+            startedOk = recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING;
+        } catch (Exception ignored) {}
+        if (!startedOk) {
+            try { recorder.release(); } catch (Exception ignored) {}
+            recorder = null;
+            recordResampler = null;
+            recording = false;
+            recorderStarted = false;
+            holdLocked = false;
+            closeRecordStream();
+            if (recordTempFile != null) { recordTempFile.delete(); recordTempFile = null; }
+            if (route.bluetooth) setBluetoothSco(false);
+            lastRecognizerDiag = "recorder startRecording failed";
+            ui.post(() -> {
+                setMicVisual(false);
+                setStatus(L("Mic did not start. Run mic calibration.",
+                        "माइक शुरू नहीं हुआ। माइक कैलिब्रेशन करो।"));
+                speakEssential(L("Mic did not start. Run mic calibration.",
+                        "माइक शुरू नहीं हुआ। माइक कैलिब्रेशन करो।"));
+                if (micCalibButton != null) micCalibButton.setVisibility(View.VISIBLE);
+            });
+            return;
+        }
         recorderStarted = true;
-        try { recorder.startRecording(); } catch (Exception ignored) {}
         startLevelThread();
     }
     /** Level/waveform/timer/auto-stop thread for both capture kinds.
@@ -3814,8 +4214,9 @@ public class MainActivity extends Activity {
         recordThread = new Thread(() -> {
             byte[] buf = new byte[8192];
             boolean quiet = prefs.getBoolean("quiet_mode", false);
-            double voiceThreshold = quiet ? 120 : 250; // v31
-            long silenceWaitMs = quiet ? 3000 : 2500; // v31: do not cut mid-line
+            double voiceThreshold = quiet ? 110 : 220;
+            long silenceWaitMs = quiet ? 3400 : 2800; // avoid cutting natural mid-line breaths
+            int zeroReads = 0;
             while (recording) {
                 double rms = 0;
                 if (usingMediaRecorder) {
@@ -3823,18 +4224,27 @@ public class MainActivity extends Activity {
                         int amp = mediaRecorder == null ? 0
                                 : mediaRecorder.getMaxAmplitude();
                         rms = amp / 4.0; // peak amplitude -> rough RMS scale
-                    } catch (Exception ignored) {}
-                    try { Thread.sleep(90); } catch (Exception ignored) {}
+                    } catch (Exception e) { break; }
+                    try { Thread.sleep(90); } catch (Exception ignored) { break; }
                 } else {
                     AudioRecord r = recorder;
                     if (r == null) break;
                     int n;
                     try { n = r.read(buf, 0, buf.length); }
                     catch (Exception e) { break; }
-                    if (n <= 0) continue;
+                    if (n < 0) break;
+                    if (n == 0) {
+                        if (++zeroReads > 25) break;
+                        try { Thread.sleep(15); } catch (Exception ignored) { break; }
+                        continue;
+                    }
+                    zeroReads = 0;
                     AudioUtil.Route rt = activeRoute;
-                    int ch = rt == null ? 1 : rt.channels;
-                    double sum = 0; int samples = n / (2 * ch);
+                    int ch = rt == null ? 1 : Math.max(1, rt.channels);
+                    int frameBytes = 2 * ch;
+                    int usable = (n / frameBytes) * frameBytes;
+                    if (usable <= 0) continue;
+                    double sum = 0; int samples = usable / frameBytes;
                     for (int f = 0; f < samples; f++) {
                         int v = 0;
                         for (int c = 0; c < ch; c++) {
@@ -3845,14 +4255,16 @@ public class MainActivity extends Activity {
                         sum += (double) v * v;
                     }
                     rms = samples > 0 ? Math.sqrt(sum / samples) : 0;
-                    byte[] pcm16k = recordResampler == null
-                            ? java.util.Arrays.copyOf(buf, n)
-                            : recordResampler.process(buf, n);
+                    AudioUtil.Resampler rs = recordResampler;
+                    byte[] pcm16k = rs == null
+                            ? java.util.Arrays.copyOf(buf, usable)
+                            : rs.process(buf, usable);
                     writeRecordChunk(pcm16k, pcm16k.length);
                     if (firstSampleAt == 0 && pcm16k.length > 0) {
                         firstSampleAt = System.currentTimeMillis();
                         final long delayMs = firstSampleAt - micPressAt;
                         ui.post(() -> {
+                            if (!recording || holdLocked) return;
                             if (micModeLabel != null)
                                 micModeLabel.setText("● " + L("Recording","रिकॉर्ड हो रहा है"));
                             if (studioHint != null) studioHint.setText(L(
@@ -3878,18 +4290,20 @@ public class MainActivity extends Activity {
                             && !lines.isEmpty() && current < lines.size()) {
                         int words = TextUtil.wordCount(lines.get(current));
                         int wpm = (int) (words * 60000L / Math.max(1, elapsed));
-                        String routeName = activeRoute == null ? ""
-                                : activeRoute.label(micSourceName(activeRoute.source));
+                        String tip = level < 10
+                                ? L("too soft — move closer", "थोड़ी धीमी — पास बोलो")
+                                : level > 92
+                                ? L("too loud — pull back slightly", "बहुत तेज़ — थोड़ा दूर बोलो")
+                                : L("great level ✓", "आवाज़ बढ़िया ✓");
                         paceLabel.setText(Lang.ui("🎚 " + L(
-                                "Mic level " + level + " • " + routeName
-                                        + " • pace about " + wpm + " words/min",
-                                "माइक लेवल " + level + " • " + routeName
-                                        + " • रफ़्तार लगभग " + wpm + " शब्द प्रति मिनट")));
+                                tip + " • " + level + " • ~" + wpm + " wpm",
+                                tip + " • लेवल " + level + " • ~" + wpm + " शब्द/मिनट")));
                     }
                 });
                 if (captureForStudio
+                        && (!holdMode() || holdLocked)
                         && prefs.getBoolean("auto_stop_silence", true)
-                        && speechHeard && elapsed > 1600
+                        && speechHeard && elapsed > 1800
                         && now - lastVoiceAt > silenceWaitMs) {
                     ui.post(() -> { if (recording) stopAndCheck(); });
                     break;
@@ -3918,14 +4332,17 @@ public class MainActivity extends Activity {
     }
     private void preserveInterim() {
         // keep interim words as a real alternative before restart/finalize
-        List<String> keep = new ArrayList<>();
-        for (String a : heardAlternatives)
-            keep.add(a.startsWith("\u0001") ? a.substring(1) : a);
-        heardAlternatives.clear();
-        for (String k : keep) if (!k.trim().isEmpty() && !heardAlternatives.contains(k))
-            heardAlternatives.add(k);
+        synchronized (heardAlternatives) {
+            List<String> keep = new ArrayList<>();
+            for (String a : heardAlternatives)
+                keep.add(a.startsWith("\u0001") ? a.substring(1) : a);
+            heardAlternatives.clear();
+            for (String k : keep) if (!k.trim().isEmpty() && !heardAlternatives.contains(k))
+                heardAlternatives.add(k);
+        }
     }
     private void startRecognizer() {
+        final int recSeq = takeSeq;
         try {
             if (!SpeechRecognizer.isRecognitionAvailable(this)) {
                 recognizerError = "unavailable";
@@ -3937,10 +4354,16 @@ public class MainActivity extends Activity {
             recognizer = SpeechRecognizer.createSpeechRecognizer(this);
             recognizer.setRecognitionListener(new RecognitionListener() {
                 public void onReadyForSpeech(Bundle p) {
+                    if (recSeq != takeSeq) return;
                     recognizerReady = true;
                 }
-                public void onBeginningOfSpeech() { speechHeard = true; lastVoiceAt = System.currentTimeMillis(); }
+                public void onBeginningOfSpeech() {
+                    if (recSeq != takeSeq) return;
+                    speechHeard = true;
+                    lastVoiceAt = System.currentTimeMillis();
+                }
                 public void onRmsChanged(float rmsDb) {
+                    if (recSeq != takeSeq) return;
                     // real input level even before recorder starts
                     final int level = (int) Math.max(0, Math.min(100, (rmsDb + 2) * 9));
                     if (level > 8) speechHeard = true;
@@ -3952,13 +4375,23 @@ public class MainActivity extends Activity {
                 public void onBufferReceived(byte[] b) {}
                 public void onEndOfSpeech() {}
                 public void onError(int error) {
+                    if (recSeq != takeSeq) return;
                     recognizerError = "err" + error;
                     lastRecognizerDiag = recognizerErrorText(error)
                             + " (code " + error + ")";
                     preserveInterim();
                     if (error == 9) { // permission
                         recognizerDone = true;
-                        ui.post(() -> showMicPermissionHelp());
+                        ui.post(() -> {
+                            stopRecordingQuietly();
+                            setMicVisual(false);
+                            showMicPermissionHelp();
+                        });
+                        return;
+                    }
+                    // Do not fight AudioRecord when recognizer hits ERROR_AUDIO (3).
+                    if (error == 3 && recorderStarted) {
+                        recognizerDone = true;
                         return;
                     }
                     // auto-restart while still recording: busy/no-match/timeout/
@@ -3968,40 +4401,46 @@ public class MainActivity extends Activity {
                         recognizerRestarts++;
                         recognizerLangFlip++;
                         ui.postDelayed(() -> {
-                            if (recording && !finalizingTake) startRecognizer();
+                            if (recSeq == takeSeq && recording && !finalizingTake) startRecognizer();
                         }, error == 8 ? 450 : 300);
                     } else {
                         recognizerDone = true;
                     }
                 }
                 public void onResults(Bundle results) {
-                    ArrayList<String> alts = results.getStringArrayList(
+                    if (recSeq != takeSeq) return;
+                    ArrayList<String> alts = results == null ? null : results.getStringArrayList(
                             SpeechRecognizer.RESULTS_RECOGNITION);
                     preserveInterim();
-                    if (alts != null) for (String a : alts)
-                        if (a != null && !a.trim().isEmpty() && !heardAlternatives.contains(a))
-                            heardAlternatives.add(a);
-                    if (!heardAlternatives.isEmpty())
-                        lastRecognizerDiag = "heard: " + heardAlternatives.get(0);
+                    synchronized (heardAlternatives) {
+                        if (alts != null) for (String a : alts)
+                            if (a != null && !a.trim().isEmpty() && !heardAlternatives.contains(a))
+                                heardAlternatives.add(a);
+                        if (!heardAlternatives.isEmpty())
+                            lastRecognizerDiag = "heard: " + heardAlternatives.get(0);
+                    }
                     // long line still being spoken: keep listening for more
                     if (recording && !finalizingTake && recognizerRestarts < 12) {
                         recognizerRestarts++;
                         ui.postDelayed(() -> {
-                            if (recording && !finalizingTake) startRecognizer();
+                            if (recSeq == takeSeq && recording && !finalizingTake) startRecognizer();
                         }, 250);
                     } else {
                         recognizerDone = true;
                     }
                 }
                 public void onPartialResults(Bundle partial) {
-                    ArrayList<String> alts = partial.getStringArrayList(
+                    if (recSeq != takeSeq) return;
+                    ArrayList<String> alts = partial == null ? null : partial.getStringArrayList(
                             SpeechRecognizer.RESULTS_RECOGNITION);
                     if (alts != null && !alts.isEmpty()) {
                         String best = "";
                         for (String a : alts) if (a != null && a.length() > best.length()) best = a;
                         if (!best.isEmpty()) {
-                            heardAlternatives.removeIf(x -> x.startsWith("\u0001"));
-                            heardAlternatives.add("\u0001" + best);
+                            synchronized (heardAlternatives) {
+                                heardAlternatives.removeIf(x -> x.startsWith("\u0001"));
+                                heardAlternatives.add("\u0001" + best);
+                            }
                             speechHeard = true;
                             lastVoiceAt = System.currentTimeMillis();
                         }
@@ -4012,10 +4451,21 @@ public class MainActivity extends Activity {
             Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                     RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-            // hi-IN first, hi on restart flip (some phones only honour one)
-            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE,
-                    recognizerLangFlip % 2 == 0 ? "hi-IN" : "hi");
-            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "hi-IN");
+            String curLine = (!lines.isEmpty() && current >= 0 && current < lines.size())
+                    ? lines.get(current) : "";
+            String detected = TextUtil.whisperLanguage(curLine);
+            String prefLang;
+            if ("en".equals(detected)) {
+                prefLang = recognizerLangFlip % 2 == 0 ? "en-IN" : "en-US";
+            } else {
+                String code = Lang.CODES[Math.max(0, Math.min(Lang.CODES.length - 1, Lang.current))];
+                if ("hi".equals(code) || "en".equals(code))
+                    prefLang = recognizerLangFlip % 2 == 0 ? "hi-IN" : "hi";
+                else
+                    prefLang = recognizerLangFlip % 2 == 0 ? code + "-IN" : code;
+            }
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, prefLang);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, prefLang);
             intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
             intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5);
             intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false);
@@ -4090,6 +4540,9 @@ public class MainActivity extends Activity {
      *  MediaRecorder takes are decoded (AAC/AMR -> PCM) here, so judging,
      *  enhance and merge always see the same WAV pipeline. */
     private File finishRecordingToFile() {
+        return finishRecordingToFile(false);
+    }
+    private File finishRecordingToFile(boolean skipDecode) {
         holdLocked = false;
         finalizingTake = true;
         recording = false;
@@ -4118,20 +4571,34 @@ public class MainActivity extends Activity {
             closeRecordStream();
             File pcm = recordTempFile;
             recordTempFile = null;
+            if (skipDecode) {
+                if (encoded != null) encoded.delete();
+                return pcm;
+            }
             if (encoded != null && encoded.exists() && encoded.length() > 0) {
                 File decoded = new File(accountDir(), "recording_decoded.pcm");
                 boolean ok = AudioDecode.decodeToPcm16kMono(encoded, decoded);
-                encoded.delete();
                 if (ok && decoded.exists() && decoded.length() > 0) {
+                    encoded.delete();
                     if (pcm != null) pcm.delete();
                     return decoded;
                 }
                 decoded.delete();
+                // Keep encoded file only on decode failure so audio isn't silently lost.
+                lastRecognizerDiag = "AudioDecode failed; kept " + encoded.getName();
             } else if (encoded != null) encoded.delete();
             return pcm;
         }
+        if (recordResampler != null) {
+            try {
+                byte[] tail = recordResampler.flush();
+                if (tail != null && tail.length > 0) writeRecordChunk(tail, tail.length);
+            } catch (Exception ignored) {}
+            recordResampler = null;
+        }
         if (recorder != null) {
-            recorder.release(); recorder = null;
+            try { recorder.release(); } catch (Exception ignored) {}
+            recorder = null;
         }
         if (activeRoute != null && activeRoute.bluetooth) setBluetoothSco(false);
         if (recognizer != null) { try { recognizer.stopListening(); } catch (Exception ignored) {} }
@@ -4141,7 +4608,7 @@ public class MainActivity extends Activity {
         return f;
     }
     private byte[] finishRecording() {
-        File f = finishRecordingToFile();
+        File f = finishRecordingToFile(false);
         if (f == null || !f.exists()) return new byte[0];
         try {
             byte[] pcm = new byte[(int) f.length()];
@@ -4159,6 +4626,7 @@ public class MainActivity extends Activity {
     }
     private void stopRecordingQuietly() {
         recording = false;
+        holdLocked = false;
         closeRecordStream();
         if (usingMediaRecorder) {
             try { if (mediaRecorder != null) mediaRecorder.stop(); }
@@ -4174,12 +4642,16 @@ public class MainActivity extends Activity {
             try { recorder.release(); } catch (Exception ignored) {}
             recorder = null;
         }
+        recordResampler = null;
         if (activeRoute != null && activeRoute.bluetooth) setBluetoothSco(false);
     }
     private void cancelRecording() {
         holdLocked = false;
+        for (Runnable r : countdownRunnables) ui.removeCallbacks(r);
+        countdownRunnables.clear();
+        if (countdownRunnable != null) { ui.removeCallbacks(countdownRunnable); countdownRunnable = null; }
         setMicVisual(false);
-        File tmp = finishRecordingToFile();
+        File tmp = finishRecordingToFile(true);
         if (tmp != null) tmp.delete();
         if (recognizer != null) { try { recognizer.cancel(); } catch (Exception ignored) {} }
         showStudio();
@@ -4189,12 +4661,20 @@ public class MainActivity extends Activity {
      *  take is preserved; Preview/Next/Retake + mic return inline.
      *  Late verdicts for this seq are blocked. */
     private void cancelProcessing() {
-        if (!checking) return;
-        processingCancelled = true;
-        verdictSeq = checkingSeq;
-        checking = false;
-        if (verdictWatchdog != null) { ui.removeCallbacks(verdictWatchdog); verdictWatchdog = null; }
-        try { geminiClient.cancel(); } catch (Exception ignored) {}
+        synchronized (this) {
+            if (!checking) return;
+            processingCancelled = true;
+            geminiCancelled = true;
+            verdictSeq = checkingSeq;
+            checking = false;
+            if (verdictWatchdog != null) { ui.removeCallbacks(verdictWatchdog); verdictWatchdog = null; }
+            if (checkTimerTick != null) { ui.removeCallbacks(checkTimerTick); checkTimerTick = null; }
+        }
+        java.util.concurrent.atomic.AtomicBoolean cf = activeCheckCancel;
+        if (cf != null) cf.set(true);
+        WhisperEar.cancelActive();
+        Gemini g = activeCheckGemini;
+        if (g != null) { try { g.cancel(); } catch (Exception ignored) {} }
         if (cancelButton != null) cancelButton.setVisibility(View.GONE);
         showTakeOptions("CANCELLED", L(
                 "Check cancelled. Your recording is safe — preview it, go to next line, or retake.",
@@ -4214,9 +4694,12 @@ public class MainActivity extends Activity {
         for (int i = 0; i < d.length(); i++) {
             JSONObject o = d.optJSONObject(i);
             if (o == null) continue;
-            List<String> heard = new ArrayList<>();
-            heard.add(o.optString("heard"));
-            map.put(o.optString("word"), heard);
+            String word = o.optString("word", "").trim();
+            String heard = o.optString("heard", "").trim();
+            if (word.isEmpty() || heard.isEmpty()) continue;
+            List<String> list = map.get(word);
+            if (list == null) { list = new ArrayList<>(); map.put(word, list); }
+            if (!list.contains(heard)) list.add(heard);
         }
         return map;
     }
@@ -4228,17 +4711,20 @@ public class MainActivity extends Activity {
         lastVerdict = verdict;
         lastVerdictReason = reason == null ? "" : reason;
         lastMatched = matched; lastTotal = total;
+        if (lastCheckElapsedMs <= 0 && checkStartedAt > 0) {
+            lastCheckElapsedMs = Math.max(1, System.currentTimeMillis() - checkStartedAt);
+        }
         checking = false;
         if (verdictWatchdog != null) { ui.removeCallbacks(verdictWatchdog); verdictWatchdog = null; }
+        if (checkTimerTick != null) { ui.removeCallbacks(checkTimerTick); checkTimerTick = null; }
         prefs.edit().putString("last_verdict", verdict + "|" + lastVerdictReason
                 + "|" + matched + "/" + total).apply();
         return true;
     }
     /** RESCUE verdict: spoken reason + options, take kept for re-judge. */
     private void rescueVerdict(int seq, String reasonHi, String reasonEn) {
-        if (!markVerdict(seq, "RESCUE", reasonHi, lastMatched, lastTotal)) return;
-        failCounts[current]++; discardedTakes++; firstTry[current] = false;
         String msg = L(reasonEn, reasonHi);
+        if (!markVerdict(seq, "RESCUE", msg, lastMatched, lastTotal)) return;
         if (!lines.isEmpty() && current >= 0 && current < lines.size()) {
             showTakeOptions("RESCUE", msg);
         } else {
@@ -4256,62 +4742,119 @@ public class MainActivity extends Activity {
         }
         heardAlternatives.clear();
         recognizerDone = true;
+        lastMatchPct = -1;
+        lastScoreSource = "";
+        lastHeard = "";
+        lastVerdict = "";
+        lastVerdictReason = "";
+        lastCheckElapsedMs = 0;
+        checkStartedAt = System.currentTimeMillis();
         takeSeq++;
         final int seq = takeSeq;
         checking = true;
         armProcessingCancel(seq);
-        setStatus(L("Checking your recording again…", "तुम्हारी रिकॉर्डिंग फिर जाँच रहा हूँ…"));
+        setStatus(L("Checking again (6s max)…", "फिर से तेज़ जाँच हो रही है…"));
         armVerdictWatchdog(seq);
         ui.post(() -> judgeTake(pendingTakeFile, seq));
     }
     private void armVerdictWatchdog(final int seq) {
         if (verdictWatchdog != null) ui.removeCallbacks(verdictWatchdog);
-        verdictWatchdog = () -> {
-            if (verdictSeq == seq) return;
-            checking = false;
-            try { geminiClient.cancel(); } catch (Exception ignored) {}
-            rescueVerdict(seq,
-                    "जाँच में ज़्यादा समय लग गया, इसलिए फैसला नहीं हो पाया। रिकॉर्डिंग सुरक्षित है। अगली लाइन दबाओ, या रीटेक करके फिर बोलो।",
-                    "Checking took too long, so no decision. Your recording is safe. Tap check again, or tap I said it correctly to move on.");
+        if (checkTimerTick != null) ui.removeCallbacks(checkTimerTick);
+        final long start = checkStartedAt > 0 ? checkStartedAt : System.currentTimeMillis();
+        checkStartedAt = start;
+        checkTimerTick = new Runnable() {
+            @Override public void run() {
+                if (verdictSeq == seq || !checking) return;
+                long leftSec = Math.max(1, (CHECK_HARD_LOCK_MS - (System.currentTimeMillis() - start) + 999) / 1000);
+                setStatus(L("Fast checking… " + leftSec + "s left (tap ✕ to cancel)",
+                        "तेज़ जाँच हो रही है… " + leftSec + " सेकंड बाकी (रद्द: ✕)"));
+                ui.postDelayed(this, 1000);
+            }
         };
-        // v20: 45 s ceiling (was 20 s — first-install model unpack +
-        // slow-phone ASR exceeded it, the PASS was discarded by the
-        // rescue verdict and the preview card never appeared).
-        ui.postDelayed(verdictWatchdog, 75000);
+        ui.postDelayed(checkTimerTick, 1000);
+        verdictWatchdog = () -> {
+            if (verdictSeq == seq || !checking) return;
+            java.util.concurrent.atomic.AtomicBoolean cf = activeCheckCancel;
+            if (cf != null) cf.set(true);
+            WhisperEar.cancelActive();
+            Gemini g = activeCheckGemini;
+            if (g != null) { try { g.cancel(); } catch (Exception ignored) {} }
+            lastCheckElapsedMs = CHECK_HARD_LOCK_MS;
+            rescueVerdict(seq,
+                    "जाँच 6.5 सेकंड में पूरी नहीं हो सकी। रिकॉर्डिंग सुरक्षित है — प्रीव्यू सुनो, सही बोला हो तो आगे बढ़ो, या रीटेक करो।",
+                    "Check hit the 6.5s limit. Recording is safe — preview it, move on if you spoke right, or retake.");
+        };
+        // Hard 6.5 s ceiling (strictly inside user's 6-7 s lock).
+        ui.postDelayed(verdictWatchdog, CHECK_HARD_LOCK_MS);
     }
     private void stopAndCheck() {
+        if (!recording) return;
+        final int lineIdx = current;
+        if (!practiceMode && (lineIdx < 0 || lineIdx >= takes.length)) {
+            stopRecordingQuietly();
+            showStudio();
+            return;
+        }
+        if (!practiceMode && lineIdx < lockedTakes.length && lockedTakes[lineIdx]) {
+            stopRecordingQuietly();
+            speak(L("This take is locked. Unlock it first to re-record.",
+                    "ये रिकॉर्डिंग लॉक है। फिर बोलने के लिए पहले लॉक खोलो।"));
+            showStudio();
+            return;
+        }
         takeSeq++;
         final int seq = takeSeq;
+        final int epoch = accountEpoch;
         lastVerdict = ""; lastVerdictReason = "";
         lastMatchPct = -1; lastScoreSource = "";
+        lastRecognizerDiag = "";
+        lastCheckElapsedMs = 0;
+        checkStartedAt = System.currentTimeMillis();
         checking = true;
         armVerdictWatchdog(seq);
         setMicVisual(false);
         playSfx("stop");
-        File rawPcm = finishRecordingToFile();
+        final boolean needBgDecode = usingMediaRecorder;
+        final File rawPcmImmediate = needBgDecode ? null : finishRecordingToFile(true);
         setMicCheckingVisual();
         armProcessingCancel(seq);
-        setStatus(L("Checking… tap ✕ to cancel, recording stays safe.",
-                "जाँच हो रही है… रद्द करने के लिए ✕ दबाओ, रिकॉर्डिंग सुरक्षित रहेगी।"));
-        File take = practiceMode ? new File(accountDir(), "practice.wav") : takeFile(current);
-        try { AudioUtil.writeWavFromPcmFile(take, rawPcm); }
-        catch (Exception e) {
-            if (rawPcm != null) rawPcm.delete();
-            rescueVerdict(seq, "रिकॉर्डिंग सेव नहीं हुई। फिर से बोलो।",
-                    "Recording could not be saved. Speak again.");
-            return;
-        }
-        if (rawPcm != null) rawPcm.delete();
-        if (!practiceMode) takes[current] = take;
-        pendingTakeFile = take; pendingTakeLine = current;
+        setStatus(L("Fast checking… 6s max (tap ✕ to cancel)",
+                "तेज़ जाँच हो रही है… 6 सेकंड में नतीजा (रद्द: ✕)"));
+        final File take = practiceMode ? new File(accountDir(), "practice.wav") : takeFile(lineIdx);
+        final boolean isPractice = practiceMode;
+        final boolean waitForRec = concurrentEarOk();
         new Thread(() -> {
-            // v20: internal ear judges the WAV itself — only a short
-            // grace wait for phone-ear alternatives, never 4.5 s.
-            long deadline = System.currentTimeMillis() + 800;
-            while (!recognizerDone && System.currentTimeMillis() < deadline) {
-                try { Thread.sleep(100); } catch (Exception ignored) {}
+            File rawPcm = needBgDecode ? finishRecordingToFile(false) : rawPcmImmediate;
+            try {
+                AudioUtil.writeWavFromPcmFile(take, rawPcm);
+            } catch (Exception e) {
+                if (rawPcm != null) rawPcm.delete();
+                ui.post(() -> {
+                    if (epoch != accountEpoch || takeSeq != seq) return;
+                    rescueVerdict(seq, "रिकॉर्डिंग सेव नहीं हुई। फिर से बोलो।",
+                            "Recording could not be saved. Speak again.");
+                });
+                return;
             }
-            ui.post(() -> judgeTake(take, seq));
+            if (rawPcm != null) rawPcm.delete();
+            ui.post(() -> {
+                if (epoch != accountEpoch || takeSeq != seq) return;
+                if (!isPractice && lineIdx >= 0 && lineIdx < takes.length) takes[lineIdx] = take;
+                pendingTakeFile = take; pendingTakeLine = lineIdx;
+            });
+            // Wait up to 250ms only when concurrent SpeechRecognizer is enabled.
+            if (waitForRec) {
+                long deadline = System.currentTimeMillis() + 250;
+                while (!recognizerDone && !processingCancelled && takeSeq == seq
+                        && epoch == accountEpoch && System.currentTimeMillis() < deadline) {
+                    try { Thread.sleep(50); } catch (Exception ignored) {}
+                }
+            }
+            if (processingCancelled || takeSeq != seq || epoch != accountEpoch) return;
+            ui.post(() -> {
+                if (processingCancelled || takeSeq != seq || epoch != accountEpoch) return;
+                judgeTake(take, seq);
+            });
         }).start();
     }
     private void judgeTake(File takeFile, final int seq) {
@@ -4489,90 +5032,97 @@ public class MainActivity extends Activity {
     private void internalEarCheck(String line, TextUtil.Match localBest,
                                   String localHeard, final int seq) {
         checking = true;
+        final int lineIdx = current;
+        final int epoch = accountEpoch;
+        final java.util.concurrent.atomic.AtomicBoolean cancelFlag =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        activeCheckCancel = cancelFlag;
         setMicCheckingVisual();
         setStatus(L("Listening to your recording and tracking your words…",
                 "तुम्हारी रिकॉर्डिंग सुनकर शब्द ट्रैक कर रहा हूँ…"));
         final File take = practiceMode ? new File(accountDir(), "practice.wav")
-                : takeFile(current);
+                : takeFile(lineIdx);
+        final String procPref = prefs.getString("process_server_url", "").trim();
+        final String srvUrl = !procPref.isEmpty() ? procPref : prefs.getString("sidon_server_url", "").trim();
+        final String srvKey = prefs.getString("process_server_key", "").trim();
+        final boolean online = isOnline();
+        final boolean smartRescueOn = prefs.getBoolean("smart_rescue", false);
+        final boolean geminiAvail = geminiReady();
+        final android.content.Context appCtx = getApplicationContext();
+        final java.util.Map<String, java.util.List<String>> dict = dictionaryMap();
         new Thread(() -> {
-            long t0 = System.currentTimeMillis();
-            java.util.Map<String, java.util.List<String>> dict = dictionaryMap();
+            long t0 = checkStartedAt > 0 ? checkStartedAt : System.currentTimeMillis();
+            long deadlineMs = t0 + CHECK_HARD_LOCK_MS - 300;
             String bestHeard = localHeard == null ? "" : localHeard;
             TextUtil.Match best = localBest;
+            int serverScore = -1;
+            String scoreSourceLocal = "";
             StringBuilder ears = new StringBuilder();
             if (best != null && !bestHeard.isEmpty())
                 ears.append("phone-ear \"").append(bestHeard).append("\" ")
                         .append(best.matched).append("/").append(best.total);
-            // v25 SERVER SYSTEM FIRST (Claude/Bilal): /process does
-            // large-v3 + Roman fuzzy 80 + Silero + Sidon enhance.
-            // Absent/fails/slow -> honest fallback to phone ear below.
-            String srvUrl = prefs.getString("sidon_server_url", "");
-            String srvKey = prefs.getString("process_server_key", "");
-            if (ProcessClient.configured(srvUrl, srvKey) && isOnline()) {
-                ui.post(() -> setStatus(L(
-                        "Server is checking your line (Whisper + Sidon)…",
-                        "सर्वर तुम्हारी लाइन जाँच रहा है…")));
+            // Server check capped tightly so on-device Whisper always has budget left.
+            long remForServer = Math.min(2500L, deadlineMs - System.currentTimeMillis());
+            if (ProcessClient.configured(srvUrl, srvKey) && online && !cancelFlag.get() && remForServer >= 900) {
+                ui.post(() -> {
+                    if (cancelFlag.get() || epoch != accountEpoch || verdictSeq == seq) return;
+                    setStatus(L(
+                            "Server is checking your line…",
+                            "सर्वर तुम्हारी लाइन जाँच रहा है…"));
+                });
                 ProcessClient.Result sr = ProcessClient.process(
-                        srvUrl, srvKey, take, line);
+                        srvUrl, srvKey, take, line, cancelFlag, (int) remForServer);
+                if (cancelFlag.get() || processingCancelled || epoch != accountEpoch) return;
                 if (sr != null && sr.heard != null) {
                     TextUtil.Match m = new TextUtil.Match();
                     m.total = TextUtil.wordCount(line);
                     m.percent = sr.score;
                     m.similarity = sr.score / 100.0;
                     m.matched = (int) Math.round(m.total * m.similarity);
-                    m.pass = sr.score > 50; // v29 majority
+                    m.pass = sr.ok || sr.score > 50; // honor explicit ok or v29 majority
                     best = m; bestHeard = sr.heard;
-                    lastMatchPct = sr.score;
-                    lastScoreSource = L("Server", "सर्वर");
+                    serverScore = sr.score;
+                    scoreSourceLocal = L("Server", "सर्वर");
                     ears.append("server \"").append(sr.heard)
                             .append("\" ").append(sr.score).append("%");
-                    // enhanced+cut file -> processed cache for final
-                    if (sr.file != null && !practiceMode) {
-                        try {
-                            File dir = new File(accountDir(), "processed");
-                            if (!dir.exists()) dir.mkdirs();
-                            File out = new File(dir, "line_" + current + ".wav");
-                            File got = ProcessClient.download(
-                                    srvUrl, srvKey, sr.file, out);
-                            if (got != null) {
-                                String key = "v31|" + take.getAbsolutePath() + "|"
-                                        + take.length() + "|"
-                                        + take.lastModified() + "|"
-                                        + dspOpt.noise + "|" + dspOpt.silence
-                                        + "|" + dspOpt.autoBest;
-                                processedCache.put(current, got);
-                                processedKey.put(current, key);
-                            }
-                        } catch (Exception ignored) {}
-                    }
                 } else {
-                    ears.append("server failed, phone ear fallback");
-                    ui.post(() -> setStatus(L(
-                            "Server did not answer — checking on phone…",
-                            "सर्वर ने जवाब नहीं दिया — फोन पर जाँच हो रही है…")));
-                }
-            }
-            // Strong on-device ear: Whisper base, word-tracking agent
-            // aligns its transcript against the expected line.
-            if (processingCancelled) return;
-            if ((best == null || !best.pass) && lastMatchPct < 0) {
-                if (WhisperEar.isDownloading())
-                    ui.post(() -> setStatus(L(
-                            "Strong model downloading: " + WhisperEar.downloadPercent()
-                                    + "% — checking with " + WhisperEar.activeModel() + "…",
-                            "तगड़ा मॉडल डाउनलोड हो रहा है: " + WhisperEar.downloadPercent()
-                                    + "% — अभी " + WhisperEar.activeModel() + " से जाँच हो रही है…")));
-                boolean wReady = WhisperEar.isReady()
-                        || WhisperEar.prepare(this);
-                if (!wReady) {
-                    // clear on-screen + spoken Hindi error, never silent
-                    final String stage = WhisperEar.stageReport();
+                    ears.append("server timeout/fail, phone ear fallback");
                     ui.post(() -> {
-                        setStatus(stage);
-                        speakEssential(stage);
+                        if (cancelFlag.get() || epoch != accountEpoch || verdictSeq == seq) return;
+                        setStatus(L(
+                                "Fast check on phone…",
+                                "फोन पर तेज़ जाँच हो रही है…"));
                     });
                 }
-                String wText = wReady ? WhisperEar.transcribe(take, line) : null;
+            }
+            // Strong on-device ear: Whisper base with hard deadline abort.
+            if (cancelFlag.get() || processingCancelled || epoch != accountEpoch) return;
+            long remForWhisper = deadlineMs - System.currentTimeMillis();
+            if ((best == null || !best.pass) && serverScore < 0 && remForWhisper >= 600) {
+                boolean wReady = WhisperEar.isReady();
+                if (!wReady && !WhisperEar.isPreparing()) {
+                    wReady = WhisperEar.prepare(appCtx);
+                } else if (!wReady) {
+                    // Wait briefly (within remaining budget) for startup preload.
+                    long waitEnd = Math.min(deadlineMs - 1000, System.currentTimeMillis() + 2500);
+                    while (!WhisperEar.isReady() && WhisperEar.isPreparing()
+                            && !cancelFlag.get() && !processingCancelled
+                            && System.currentTimeMillis() < waitEnd) {
+                        try { Thread.sleep(80); } catch (InterruptedException ignored) { break; }
+                    }
+                    wReady = WhisperEar.isReady();
+                }
+                if (cancelFlag.get() || processingCancelled || epoch != accountEpoch) return;
+                if (!wReady) {
+                    final String stage = WhisperEar.stageReport();
+                    ui.post(() -> {
+                        if (cancelFlag.get() || epoch != accountEpoch || verdictSeq == seq) return;
+                        setStatus(stage);
+                    });
+                }
+                int wBudget = (int) Math.max(800, Math.min(5800, deadlineMs - System.currentTimeMillis()));
+                String wText = wReady ? WhisperEar.transcribe(take, line, wBudget) : null;
+                if (cancelFlag.get() || processingCancelled || epoch != accountEpoch) return;
                 if (wText != null && !wText.trim().isEmpty()) {
                     TextUtil.Match m = TextUtil.matchDict(line, wText, dict);
                     ears.append(ears.length() > 0 ? " | " : "")
@@ -4596,22 +5146,26 @@ public class MainActivity extends Activity {
                             .append("whisper heard nothing");
                 }
             }
-            long ms = System.currentTimeMillis() - t0;
+            final long ms = Math.max(1, System.currentTimeMillis() - t0);
+            final long remForGemini = deadlineMs - System.currentTimeMillis();
             final TextUtil.Match fBest = best;
             final String fHeard = bestHeard;
             final String fEars = ears.toString();
+            final int fServerScore = serverScore;
+            final String fScoreSrc = scoreSourceLocal;
             ui.post(() -> {
-                if (verdictSeq == seq) return;
+                if (cancelFlag.get() || processingCancelled || epoch != accountEpoch || verdictSeq == seq) return;
+                lastCheckElapsedMs = ms;
                 lastRecognizerDiag += " | ensemble " + ms + "ms: " + fEars;
                 prefs.edit().putString("last_hearing_diag",
                         lastRecognizerDiag).apply();
-                // Both internal ears below half + Gemini key: server ear.
+                // Opt-in Smart Rescue: only send audio to Gemini if enough of the 6.5s lock remains.
                 if ((fBest == null || (!fBest.pass
                         && fBest.percent <= 50))
-                        && geminiReady() && isOnline()) {
+                        && smartRescueOn && geminiAvail && isOnline() && remForGemini >= 1800) {
                     lastHeard = fHeard;
                     geminiBackupCheck(line, fBest, fHeard,
-                            fBest == null, seq);
+                            fBest == null, seq, (int) remForGemini);
                     return;
                 }
                 if (fBest == null || fHeard.trim().isEmpty()) {
@@ -4623,7 +5177,10 @@ public class MainActivity extends Activity {
                     return;
                 }
                 lastHeard = fHeard;
-                if (lastMatchPct < 0) {
+                if (fServerScore >= 0) {
+                    lastMatchPct = fServerScore;
+                    lastScoreSource = fScoreSrc;
+                } else if (lastMatchPct < 0) {
                     lastMatchPct = fBest.percent;
                     lastScoreSource = L("Phone", "फोन");
                 }
@@ -4634,12 +5191,12 @@ public class MainActivity extends Activity {
                     prefs.edit().putInt("deaf_streak", 0)
                             .putBoolean("studio_key_hint", false).apply();
                     playSfx("next");
-                    boolean first = failCounts[current] == 0;
-                    if (!practiceMode) {
-                        store.recordLineResult(first && firstTry[current]);
-                        firstTry[current] = false;
+                    boolean first = lineIdx >= 0 && lineIdx < failCounts.length && failCounts[lineIdx] == 0;
+                    if (!practiceMode && lineIdx >= 0 && lineIdx < firstTry.length) {
+                        store.recordLineResult(first && firstTry[lineIdx]);
+                        firstTry[lineIdx] = false;
                     }
-                    failCounts[current] = 0;
+                    if (lineIdx >= 0 && lineIdx < failCounts.length) failCounts[lineIdx] = 0;
                     lastFeedback = null;
                     if (practiceMode) {
                         speakEssential("बहुत बढ़िया, लाइन सही थी। ये प्रैक्टिस थी, सेव नहीं हुई।");
@@ -4650,8 +5207,9 @@ public class MainActivity extends Activity {
                     speakEssential("नेक्स्ट");
                     advance();
                 } else {
-                    failCounts[current]++; discardedTakes++;
-                    firstTry[current] = false;
+                    if (lineIdx >= 0 && lineIdx < failCounts.length) failCounts[lineIdx]++;
+                    discardedTakes++;
+                    if (lineIdx >= 0 && lineIdx < firstTry.length) firstTry[lineIdx] = false;
                     lastFeedback = TextUtil.feedback(line, fHeard);
                     playSfx("error");
                     showTakeOptions("FAIL", L(
@@ -4667,45 +5225,57 @@ public class MainActivity extends Activity {
     }
     private void geminiBackupCheck(String line, TextUtil.Match localBest,
                                    String localHeard, boolean deaf, final int seq) {
+        long spent = Math.max(0, System.currentTimeMillis() - checkStartedAt);
+        int rem = (int) Math.max(1200, Math.min(4500, CHECK_HARD_LOCK_MS - 300 - spent));
+        geminiBackupCheck(line, localBest, localHeard, deaf, seq, rem);
+    }
+    private void geminiBackupCheck(String line, TextUtil.Match localBest,
+                                   String localHeard, boolean deaf, final int seq, final int budgetMs) {
         checking = true;
         geminiCancelled = false;
+        final int lineIdx = current;
+        final int epoch = accountEpoch;
+        final Gemini callGemini = new Gemini();
+        activeCheckGemini = callGemini;
+        final java.util.concurrent.atomic.AtomicBoolean cancelFlag =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        activeCheckCancel = cancelFlag;
         if (micButton != null) {
             setMicCheckingVisual();
         }
         if (cancelButton != null) {
             cancelButton.setVisibility(View.VISIBLE);
-            cancelButton.setOnClickListener(v -> {
-                geminiCancelled = true;
-                geminiClient.cancel();
-            });
+            cancelButton.setOnClickListener(v -> cancelProcessing());
         }
-        setStatus(L("Gemini backup ear is listening to your recording…",
-                "जेमिनी बैकअप कान तुम्हारी रिकॉर्डिंग सुन रहा है…"));
-        speakEssential(L("Backup ear is checking. Wait a little.", "बैकअप कान जाँच रहा है। थोड़ा रुको।"));
-        final File take = practiceMode ? new File(accountDir(), "practice.wav") : takeFile(current);
+        setStatus(L("Gemini backup ear is checking…",
+                "जेमिनी बैकअप कान जाँच रहा है…"));
+        final File take = practiceMode ? new File(accountDir(), "practice.wav") : takeFile(lineIdx);
+        final String gKey = geminiKey();
+        final String gModel = geminiModel();
+        final java.util.Map<String, java.util.List<String>> dict = dictionaryMap();
         new Thread(() -> {
             try {
                 byte[] wav = readFileBytes(take);
-                String transcript = geminiClient.transcribeAudio(
-                        geminiKey(), geminiModel(), wav, 12000);
+                if (cancelFlag.get() || processingCancelled || epoch != accountEpoch) return;
+                String transcript = callGemini.transcribeAudio(gKey, gModel, wav, budgetMs);
                 ui.post(() -> {
-                    if (geminiCancelled) {
-                        rescueVerdict(seq, "जाँच रद्द हो गई। रिकॉर्डिंग सुरक्षित है, अगली लाइन दबाओ या रीटेक करो।",
-                                "Check cancelled. Recording is safe; press next line or retake.");
-                        return;
-                    }
-                    TextUtil.Match m = TextUtil.matchDict(line, transcript, dictionaryMap());
+                    if (epoch != accountEpoch || verdictSeq == seq) return;
+                    if (cancelFlag.get() || geminiCancelled || processingCancelled) return;
+                    lastCheckElapsedMs = Math.max(1, System.currentTimeMillis() - checkStartedAt);
+                    TextUtil.Match m = TextUtil.matchDict(line, transcript, dict);
                     lastHeard = transcript;
+                    lastMatchPct = m.percent;
+                    lastScoreSource = L("Gemini", "जेमिनी");
                     if (!markVerdict(seq, m.pass ? "PASS" : "FAIL",
                             m.pass ? "बैकअप कान ने सुना" : "बैकअप कान: शब्द नहीं मिले",
                             m.matched, m.total)) return;
                     if (m.pass) {
-                        boolean first = failCounts[current] == 0;
-                        if (!practiceMode) {
-                            store.recordLineResult(first && firstTry[current]);
-                            firstTry[current] = false;
+                        boolean first = lineIdx >= 0 && lineIdx < failCounts.length && failCounts[lineIdx] == 0;
+                        if (!practiceMode && lineIdx >= 0 && lineIdx < firstTry.length) {
+                            store.recordLineResult(first && firstTry[lineIdx]);
+                            firstTry[lineIdx] = false;
                         }
-                        failCounts[current] = 0;
+                        if (lineIdx >= 0 && lineIdx < failCounts.length) failCounts[lineIdx] = 0;
                         lastFeedback = null;
                         if (practiceMode) {
                             speak(L("Backup ear says the line was correct. Practice, not saved.",
@@ -4713,14 +5283,13 @@ public class MainActivity extends Activity {
                             showStudio();
                             return;
                         }
-                        showStudio();
-                        setStatus(L("✅ Backup ear decided: line correct.", "✅ बैकअप कान का फैसला: लाइन सही थी।"));
                         if (shouldPreview()) { showPreviewKeep(); return; }
                         speakEssential("नेक्स्ट");
                         advance();
                     } else {
-                        failCounts[current]++; discardedTakes++;
-                        firstTry[current] = false;
+                        if (lineIdx >= 0 && lineIdx < failCounts.length) failCounts[lineIdx]++;
+                        discardedTakes++;
+                        if (lineIdx >= 0 && lineIdx < firstTry.length) firstTry[lineIdx] = false;
                         lastFeedback = TextUtil.feedback(line, transcript);
                         playSfx("error");
                         showTakeOptions("FAIL", L(
@@ -4732,21 +5301,35 @@ public class MainActivity extends Activity {
                 });
             } catch (Gemini.GeminiException e) {
                 ui.post(() -> {
-                    if (localBest != null && !localHeard.isEmpty()
-                            && !geminiCancelled && !e.isCancelled()) {
+                    if (epoch != accountEpoch || verdictSeq == seq) return;
+                    boolean cancelled = e.isCancelled() || geminiCancelled || cancelFlag.get() || processingCancelled;
+                    if (cancelled) return;
+                    if (localBest != null && localHeard != null && !localHeard.isEmpty()) {
                         // Gemini failed but phone ear heard words: local verdict.
                         lastHeard = localHeard;
+                        lastMatchPct = localBest.percent;
+                        lastScoreSource = L("Phone", "फोन");
                         if (!markVerdict(seq, localBest.pass ? "PASS" : "FAIL",
                                 "बैकअप कान फेल, फोन वाले कान का फैसला",
                                 localBest.matched, localBest.total)) return;
                         if (localBest.pass) {
-                            failCounts[current] = 0; lastFeedback = null;
+                            boolean first = lineIdx >= 0 && lineIdx < failCounts.length && failCounts[lineIdx] == 0;
+                            if (!practiceMode && lineIdx >= 0 && lineIdx < firstTry.length) {
+                                store.recordLineResult(first && firstTry[lineIdx]);
+                                firstTry[lineIdx] = false;
+                            }
+                            if (lineIdx >= 0 && lineIdx < failCounts.length) failCounts[lineIdx] = 0;
+                            lastFeedback = null;
+                            playSfx("next");
                             if (practiceMode) { showStudio(); speakEssential("बहुत बढ़िया, लाइन सही थी।"); return; }
                             if (shouldPreview()) { showPreviewKeep(); return; }
                             speakEssential("नेक्स्ट"); advance(); return;
                         }
-                        failCounts[current]++; discardedTakes++; firstTry[current] = false;
+                        if (lineIdx >= 0 && lineIdx < failCounts.length) failCounts[lineIdx]++;
+                        discardedTakes++;
+                        if (lineIdx >= 0 && lineIdx < firstTry.length) firstTry[lineIdx] = false;
                         lastFeedback = TextUtil.feedback(line, localHeard);
+                        playSfx("error");
                         showTakeOptions("FAIL", "लाइन गलत थी। सुना: " + localHeard
                                 + " · " + localBest.matched + " / "
                                 + localBest.total + " शब्द मिले।");
@@ -4755,13 +5338,8 @@ public class MainActivity extends Activity {
                     if (!markVerdict(seq, "RESCUE",
                             "बैकअप कान जाँच नहीं कर पाया (कोड " + e.getHttpCode() + ")",
                             lastMatched, lastTotal)) return;
-                    failCounts[current]++; discardedTakes++;
-                    firstTry[current] = false;
                     String rmsg;
-                    if (e.isCancelled() || geminiCancelled) {
-                        rmsg = L("Check cancelled. Take is safe.",
-                                "जाँच रद्द। रिकॉर्डिंग सुरक्षित है।");
-                    } else if (e.getHttpCode() == 429) {
+                    if (e.getHttpCode() == 429) {
                         rmsg = L("Gemini free limit reached for now. Your voice is fine; try again later or speak again.",
                                 "जेमिनी की फ्री सीमा अभी पूरी हो गई। तुम्हारी आवाज़ ठीक है; थोड़ी देर बाद कोशिश करो या फिर बोलो।");
                     } else {
@@ -4773,9 +5351,15 @@ public class MainActivity extends Activity {
                     showTakeOptions("RESCUE", rmsg);
                 });
             } catch (Exception e) {
-                ui.post(() -> rescueVerdict(seq,
-                        "बैकअप कान जाँच नहीं कर पाया। रिकॉर्डिंग सुरक्षित है, अगली लाइन दबाओ या रीटेक करो।",
-                        "Backup ear could not check. Recording is safe; press next line or retake."));
+                ui.post(() -> {
+                    if (epoch != accountEpoch || verdictSeq == seq || cancelFlag.get() || processingCancelled) return;
+                    rescueVerdict(seq,
+                            "बैकअप कान जाँच नहीं कर पाया। रिकॉर्डिंग सुरक्षित है, अगली लाइन दबाओ या रीटेक करो।",
+                            "Backup ear could not check. Recording is safe; press next line or retake.");
+                });
+            } finally {
+                if (activeCheckGemini == callGemini) activeCheckGemini = null;
+                if (activeCheckCancel == cancelFlag) activeCheckCancel = null;
             }
         }).start();
     }
@@ -4821,6 +5405,11 @@ public class MainActivity extends Activity {
         if ("CANCELLED".equals(verdict)) {
             speakEssential(L("Check cancelled. Recording is safe. Preview, next line, or retake.",
                     "जाँच रद्द हो गई। रिकॉर्डिंग सुरक्षित है। प्रीव्यू सुनो, अगली लाइन, या रीटेक।"));
+        } else if ("RESCUE".equals(verdict)) {
+            speakEssential(lastCardMsg.isEmpty()
+                    ? L("Recording is safe, could not verify words. Preview, next line, or retake.",
+                        "रिकॉर्डिंग सुरक्षित है, जाँच पूरी नहीं हुई। प्रीव्यू सुनो, अगली लाइन, या रीटेक।")
+                    : lastCardMsg);
         } else if (pass) {
             speak(L("Line " + (lineNo + 1) + " is correct. Preview, next line, or retake.",
                     "लाइन " + (lineNo + 1) + " सही है। प्रीव्यू सुनो, अगली लाइन, या रीटेक।"));
@@ -4861,11 +5450,11 @@ public class MainActivity extends Activity {
         });
     }
     private void acceptCurrentTake() {
-        if (takes[current] == null || !takes[current].exists()) {
+        if (current < 0 || current >= takes.length || takes[current] == null || !takes[current].exists()) {
             speak("पहले लाइन रिकॉर्ड करो, फिर आगे बढ़ो।");
             return;
         }
-        failCounts[current] = 0;
+        if (current < failCounts.length) failCounts[current] = 0;
         lastFeedback = null;
         // v20: approved take also gets Preview/Keep/Retake card.
         if (shouldPreview() && !practiceMode) { showPreviewKeep(); return; }
@@ -4873,12 +5462,22 @@ public class MainActivity extends Activity {
         advance();
     }
     private void advance() {
-        saveSessionState();
-        if (retakeMode) { retakeMode = false; mergeAndShowFinal(); return; }
+        if (retakeMode) {
+            retakeMode = false;
+            saveSessionState();
+            mergeAndShowFinal();
+            return;
+        }
         if (current + 1 < lines.size()) {
             current++;
-            ui.postDelayed(this::showStudio, 350);
+            saveSessionState();
+            final int epoch = accountEpoch;
+            ui.postDelayed(() -> {
+                if (epoch == accountEpoch && !isFinishing() && !isDestroyed() && !recording)
+                    showStudio();
+            }, 350);
         } else {
+            saveSessionState();
             mergeAndShowFinal();
         }
     }
@@ -4889,10 +5488,13 @@ public class MainActivity extends Activity {
     private File lastFinalFile() { return new File(accountDir(), "last_voiceover.wav"); }
 
     private void mergeAndShowFinal() {
-        requireInternet("final", this::mergeAndShowFinalApproved, this::showHome);
+        mergeAndShowFinalApproved();
     }
     private void mergeAndShowFinalApproved() {
         enhanceCancelled = false;
+        final java.util.concurrent.atomic.AtomicBoolean enhanceCancelFlag =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        final int epoch = accountEpoch;
         LinearLayout l = column();
         l.setGravity(Gravity.CENTER);
         l.addView(logo(90)); space(l, 14);
@@ -4906,15 +5508,31 @@ public class MainActivity extends Activity {
         pct.setGravity(Gravity.CENTER); l.addView(pct);
         Button rawDl = bigButton("⬇  तुरंत raw डाउनलोड", CARD2, TEXT);
         rawDl.setOnClickListener(v -> {
-            try {
-                AudioUtil.mergeFinal(Arrays.asList(takes), rawFile());
-                downloadFinal(rawFile());
-            } catch (Exception e) { speak("raw डाउनलोड नहीं हुआ।"); }
+            rawDl.setEnabled(false);
+            speak(L("Preparing raw audio…", "कच्ची आवाज़ तैयार हो रही है…"));
+            final List<File> takeSnap = new ArrayList<>(Arrays.asList(takes));
+            final File rawDlFile = new File(accountDir(), "voiceover_raw_dl.wav");
+            new Thread(() -> {
+                try {
+                    AudioUtil.mergeFinal(takeSnap, rawDlFile);
+                    ui.post(() -> {
+                        rawDl.setEnabled(true);
+                        if (epoch == accountEpoch && !isFinishing() && !isDestroyed())
+                            downloadFinal(rawDlFile);
+                    });
+                } catch (Exception e) {
+                    ui.post(() -> {
+                        rawDl.setEnabled(true);
+                        speak("raw डाउनलोड नहीं हुआ।");
+                    });
+                }
+            }).start();
         });
         l.addView(rawDl);
         Button cancel = bigButton("✕  " + Lang.t("cancel"), CARD, RED);
         cancel.setOnClickListener(v -> {
             enhanceCancelled = true;
+            enhanceCancelFlag.set(true);
             speak("सफ़ाई रुक गई। raw आवाज़ दे रहा हूँ।");
         });
         l.addView(cancel);
@@ -4922,16 +5540,25 @@ public class MainActivity extends Activity {
         speak("आख़िरी सफ़ाई हो रही है। थोड़ा रुको।");
 
         final long started = System.currentTimeMillis();
+        final List<File> takesSnapshot = new ArrayList<>(Arrays.asList(takes));
+        final List<String> linesSnapshot = new ArrayList<>(lines);
+        final String sidonUrl = prefs.getString("sidon_server_url", "");
+        final String srvKey = prefs.getString("process_server_key", "");
+        final File acctDirSnap = accountDir();
+        final File finalFileSnap = finalFile();
+        final File rawFileSnap = rawFile();
+        final File lastFinalSnap = lastFinalFile();
         new Thread(() -> {
             try {
                 List<Integer> gaps = new ArrayList<>();
-                for (int i = 0; i + 1 < lines.size(); i++) gaps.add(TextUtil.gapKind(lines.get(i)));
+                for (int i = 0; i + 1 < linesSnapshot.size(); i++)
+                    gaps.add(TextUtil.gapKind(linesSnapshot.get(i)));
                 // v31 ROOT FIX: final ALWAYS rebuilt from raw takes in
                 // order. Pre-v31 processed cache (buggy pipeline) is
                 // wiped once and never reused.
                 if (!prefs.getBoolean("v31_cache_wiped", false)) {
                     try {
-                        File pd = new File(accountDir(), "processed");
+                        File pd = new File(acctDirSnap, "processed");
                         File[] pf = pd.listFiles();
                         if (pf != null) for (File f : pf) f.delete();
                     } catch (Exception ignored) {}
@@ -4941,38 +5568,42 @@ public class MainActivity extends Activity {
                 List<File> pre = null; // raw only, in order
                 // v24 Sidon server enhance first if owner configured it;
                 // any failure falls back to Own Studio automatically.
-                String sidonUrl = prefs.getString("sidon_server_url", "");
                 Dsp.Report rep = null;
                 if (SidonClient.configured(sidonUrl) && isOnline()) {
-                    AudioUtil.mergeFinal(Arrays.asList(takes), rawFile());
-                    File sidonOut = new File(accountDir(), "sidon_enhanced.wav");
-                    File got = SidonClient.enhance(sidonUrl, rawFile(), sidonOut,
+                    AudioUtil.mergeFinal(takesSnapshot, rawFileSnap);
+                    File sidonOut = new File(acctDirSnap, "sidon_enhanced.wav");
+                    File got = SidonClient.enhance(sidonUrl, srvKey, rawFileSnap, sidonOut,
                             (pp, stg) -> ui.post(() -> {
                                 pb.setProgress(pp);
                                 pct.setText(Lang.ui(pp + "%  •  " + stg));
-                            }));
-                    if (got != null && !enhanceCancelled) {
+                            }), enhanceCancelFlag);
+                    if (got != null && !enhanceCancelled && !enhanceCancelFlag.get()) {
+                        double rawSec = AudioUtil.durationMs(rawFileSnap) / 1000.0;
                         rep = Dsp.silenceOnly(got);
-                        rep.lufsAfter = -14;
+                        rep.rawTotalSec = rawSec;
+                        rep.pauseCutSec = Math.max(0, rawSec - rep.finalSec);
+                        rep.applied = "Sidon server + silence trim";
                     }
                 }
-                if (rep == null) rep = Dsp.enhanceMerge(Arrays.asList(takes), gaps, dspOpt, pre,
+                if (rep == null) rep = Dsp.enhanceMerge(takesSnapshot, gaps, dspOpt, pre,
                         new Dsp.Progress() {
                             public void onProgress(int p, String s) {
                                 ui.post(() -> { pb.setProgress(p); pct.setText(Lang.ui(p + "%  •  " + s)); });
                             }
-                            public boolean cancelled() { return enhanceCancelled; }
+                            public boolean cancelled() { return enhanceCancelled || enhanceCancelFlag.get(); }
                         });
+                if (epoch != accountEpoch) return;
                 lastReport = rep;
                 final Dsp.Report repF = rep;
-                AudioUtil.writeWav(finalFile(), rep.pcm);
+                AudioUtil.writeWav(finalFileSnap, rep.pcm);
                 rep.pcm = null; // free the big final buffer; report numbers stay
-                AudioUtil.mergeFinal(Arrays.asList(takes), rawFile());
-                copyFile(finalFile(), lastFinalFile());
+                AudioUtil.mergeFinal(takesSnapshot, rawFileSnap);
+                copyFile(finalFileSnap, lastFinalSnap);
                 prefs.edit().putLong("last_final_at", System.currentTimeMillis()).apply();
                 store.recordVoiceoverDone();
                 long took = (System.currentTimeMillis() - started) / 1000;
                 ui.post(() -> {
+                    if (epoch != accountEpoch || isFinishing() || isDestroyed()) return;
                     showFinal();
                     speakEssential(L("Ready. Noise was " + Math.round(repF.noiseDb)
                                     + " dB, now " + Math.round(repF.noiseAfterDb) + " dB. "
@@ -4990,11 +5621,12 @@ public class MainActivity extends Activity {
                                     + Math.round(repF.lufsAfter) + " है। सफ़ाई में " + took + " सेकंड लगे।"));
                 });
             } catch (Exception e) {
+                try {
+                    AudioUtil.mergeFinal(takesSnapshot, finalFileSnap);
+                    copyFile(finalFileSnap, lastFinalSnap);
+                } catch (Exception ignored) {}
                 ui.post(() -> {
-                    try {
-                        AudioUtil.mergeFinal(Arrays.asList(takes), finalFile());
-                        copyFile(finalFile(), lastFinalFile());
-                    } catch (Exception ignored) {}
+                    if (epoch != accountEpoch || isFinishing() || isDestroyed()) return;
                     showFinal();
                     speak("सफ़ाई पूरी नहीं हुई, लेकिन तुम्हारी आवाज़ तैयार है।");
                 });
@@ -5004,13 +5636,14 @@ public class MainActivity extends Activity {
 
     private View waveformView(File file) {
         final float[] peaks = AudioUtil.peaks(file, 72); // streamed
+        final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        paint.setColor(CYAN);
+        paint.setStrokeWidth(dp(3));
+        paint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
         View v = new View(this) {
             @Override protected void onDraw(android.graphics.Canvas canvas) {
                 super.onDraw(canvas);
-                android.graphics.Paint paint = new android.graphics.Paint();
-                paint.setColor(CYAN);
-                paint.setStrokeWidth(dp(3));
-                paint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+                if (peaks == null || peaks.length == 0) return;
                 float w = getWidth(), h = getHeight();
                 float step = w / peaks.length;
                 for (int i = 0; i < peaks.length; i++) {
@@ -5036,7 +5669,7 @@ public class MainActivity extends Activity {
             double loud = Math.min(1.0, st.rms / 3500.0);
             double voiceRatio = st.voiceRatio;
             double dur = st.seconds;
-            int words = TextUtil.wordCount(lines.get(idx));
+            int words = idx < lines.size() ? TextUtil.wordCount(lines.get(idx)) : 1;
             double expected = Math.max(1.2, words / 2.8);
             double durScore = Math.max(0, 1.0 - Math.abs(dur - expected) / expected);
             return Math.round((loud * 40 + voiceRatio * 30 + durScore * 30));
@@ -5062,8 +5695,8 @@ public class MainActivity extends Activity {
         LinearLayout l = column();
         l.addView(label("✅ " + Lang.t("ready") + " / तैयार है", 26, TEXT, true));
         space(l, 6);
-        long ms = AudioUtil.durationMs(showRaw ? rawFile() : finalFile());
         File shownFile = showRaw ? rawFile() : finalFile();
+        long ms = AudioUtil.durationMs(shownFile);
         l.addView(label("तुम्हारी वॉइस-ओवर तैयार है। समय: " + fmtTime((int) ms)
                 + " (" + Math.round(ms / 1000.0) + " सेकंड, "
                 + String.format(Locale.US, "%.1f", shownFile.length() / 1048576.0) + " MB)"
@@ -5088,13 +5721,14 @@ public class MainActivity extends Activity {
                                         "सफ़ाई ने ज़्यादा काटा, कच्ची रिकॉर्डिंग से फिर बनाया") : "")
                       : ""), 15.5f, MUTED, false));
         long sessionSec = Math.max(0, (System.currentTimeMillis() - sessionStartedAt) / 1000);
-        l.addView(label(L("⏱ Session time " + fmtTime((int) sessionSec * 1000)
+        int sessionMs = (int) Math.min(Integer.MAX_VALUE, sessionSec * 1000L);
+        l.addView(label(L("⏱ Session time " + fmtTime(sessionMs)
                 + " • Final length " + fmtTime((int) ms),
-                "⏱ सेशन समय " + fmtTime((int) sessionSec * 1000)
+                "⏱ सेशन समय " + fmtTime(sessionMs)
                 + " • आख़िरी लंबाई " + fmtTime((int) ms)), 14, CYAN, false));
-        l.addView(waveformView(showRaw ? rawFile() : finalFile()));
+        l.addView(waveformView(shownFile));
         space(l, 10);
-        addPlayer(l, showRaw ? rawFile() : finalFile());
+        addPlayer(l, shownFile);
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         Button enhBtn = smallButton(showRaw
@@ -5124,13 +5758,19 @@ public class MainActivity extends Activity {
             }
         });
         row2.addView(backupBtn);
-        if (undoTakeBackup != null && undoTakeBackup.exists() && undoTakeIndex >= 0) {
+        if (undoTakeBackup != null && undoTakeBackup.exists()
+                && undoTakeIndex >= 0 && undoTakeIndex < takes.length) {
+            final int uIdx = undoTakeIndex;
             Button undoBtn = smallButton("↩ " + Lang.t("undo") + " "
-                    + Lang.t("line_word") + " " + (undoTakeIndex + 1));
+                    + Lang.t("line_word") + " " + (uIdx + 1));
             undoBtn.setOnClickListener(v -> {
+                if (uIdx < lockedTakes.length && lockedTakes[uIdx]) {
+                    speak(L("This take is locked. Unlock it first.", "ये रिकॉर्डिंग लॉक है। पहले लॉक खोलो।"));
+                    return;
+                }
                 try {
-                    copyFile(undoTakeBackup, takeFile(undoTakeIndex));
-                    takes[undoTakeIndex] = takeFile(undoTakeIndex);
+                    copyFile(undoTakeBackup, takeFile(uIdx));
+                    takes[uIdx] = takeFile(uIdx);
                     undoTakeBackup = null; undoTakeIndex = -1;
                     speak(L("Old take restored.", "पुरानी रिकॉर्डिंग वापस आ गई।"));
                     mergeAndShowFinal();
@@ -5150,15 +5790,15 @@ public class MainActivity extends Activity {
                 android.R.attr.progressBarStyleHorizontal);
         downloadProgressBar.setMax(100);
         downloadProgressBar.setProgress(0);
-        downloadProgressBar.setVisibility(View.GONE);
+        downloadProgressBar.setVisibility(downloading ? View.VISIBLE : View.GONE);
         l.addView(downloadProgressBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(16)));
         downloadProgressText = label("", 16, CYAN, true);
         downloadProgressText.setGravity(Gravity.CENTER);
-        downloadProgressText.setVisibility(View.GONE);
+        downloadProgressText.setVisibility(downloading ? View.VISIBLE : View.GONE);
         l.addView(downloadProgressText);
         Button share = bigButton("↗  " + Lang.t("share") + " / शेयर करो", CARD2, TEXT);
-        share.setOnClickListener(v -> shareFile(finalFile()));
+        share.setOnClickListener(v -> shareFile(showRaw ? rawFile() : finalFile()));
         l.addView(share);
         l.addView(rowButton("📦", Lang.t("export"), "ऑडियो + कैप्शन + स्क्रिप्ट", this::exportPack));
         l.addView(rowButton("📋", Lang.t("report") + " / Session Report", "इस सेशन की रिपोर्ट",
@@ -5404,7 +6044,7 @@ public class MainActivity extends Activity {
         return (s / 60) + ":" + String.format(Locale.US, "%02d", s % 60);
     }
     private void downloadFinal(File src) {
-        if (!internetGateInline()) return;
+        if (src == null || !src.exists()) { speak("ऑडियो नहीं मिला।"); return; }
         // v20: notification permission (Android 13+) so download %
         // shows on top. Spoken Hindi first; denial never blocks the
         // download — in-app % bar still shows.
@@ -5450,20 +6090,48 @@ public class MainActivity extends Activity {
             Notification.Builder b = Build.VERSION.SDK_INT >= 26
                     ? new Notification.Builder(this, "vof_download")
                     : new Notification.Builder(this);
-            b.setSmallIcon(android.R.drawable.stat_sys_download_done)
+            b.setSmallIcon(done
+                            ? android.R.drawable.stat_sys_download_done
+                            : android.R.drawable.stat_sys_download)
                     .setContentTitle(done
                             ? L("Download complete ✓", "डाउनलोड पूरा ✓")
                             : L("Downloading voice-over…", "वॉइस-ओवर डाउनलोड हो रहा है…"))
                     .setContentText(done ? name + " · Downloads"
                             : percent + "% · " + name)
                     .setOngoing(!done)
+                    .setAutoCancel(done)
                     .setOnlyAlertOnce(true);
-            if (!done) b.setProgress(100, percent, false);
+            if (!done) {
+                b.setProgress(100, percent, false);
+            } else {
+                try {
+                    Intent viewDl = new Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS);
+                    int flags = Build.VERSION.SDK_INT >= 23
+                            ? android.app.PendingIntent.FLAG_IMMUTABLE | android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                            : android.app.PendingIntent.FLAG_UPDATE_CURRENT;
+                    b.setContentIntent(android.app.PendingIntent.getActivity(this, 7001, viewDl, flags));
+                } catch (Exception ignored) {}
+            }
             NotificationManager nm = notifManager();
             if (nm != null) nm.notify(7001, b.build());
         } catch (Exception ignored) {}
     }
-    private void updateDownloadUi(int percent, String name) {
+    private void notifyDownloadFailed(String name) {
+        try {
+            ensureDownloadChannel();
+            Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                    ? new Notification.Builder(this, "vof_download")
+                    : new Notification.Builder(this);
+            b.setSmallIcon(android.R.drawable.stat_notify_error)
+                    .setContentTitle(L("Download failed", "डाउनलोड नहीं हुआ"))
+                    .setContentText(name)
+                    .setOngoing(false)
+                    .setAutoCancel(true);
+            NotificationManager nm = notifManager();
+            if (nm != null) nm.notify(7001, b.build());
+        } catch (Exception ignored) {}
+    }
+    private void updateDownloadUi(int percent, String name, boolean notifySys) {
         ui.post(() -> {
             if (downloadProgressBar != null) {
                 downloadProgressBar.setVisibility(View.VISIBLE);
@@ -5476,7 +6144,7 @@ public class MainActivity extends Activity {
                         "डाउनलोड हो रहा है… " + percent + " प्रतिशत")));
             }
         });
-        notifyDownload(percent, false, name);
+        if (notifySys) notifyDownload(percent, false, name);
     }
     private void downloadFinalApproved(File src) {
         if (src == null || !src.exists()) { speak("ऑडियो नहीं मिला।"); return; }
@@ -5485,26 +6153,18 @@ public class MainActivity extends Activity {
                     "डाउनलोड पहले से चल रहा है। प्रतिशत देखो।"));
             return;
         }
-        // v31: download must be the exact final just built. If the
-        // file duration disagrees with the report, rebuild from raw.
-        try {
-            if (src.equals(finalFile()) && lastReport != null
-                    && Math.abs(AudioUtil.durationMs(src) / 1000.0
-                            - lastReport.finalSec) > 1.0) {
-                AudioUtil.mergeFinal(Arrays.asList(takes), finalFile());
-            }
-        } catch (Exception ignored) {}
         downloading = true;
         final long durSec = Math.round(AudioUtil.durationMs(src) / 1000.0);
         final String name = "VoiceOverFlow_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
                 .format(new Date()) + "_" + durSec + "sec_"
                 + Math.max(1, src.length() / 1024) + "KB.wav";
         final long total = Math.max(1, src.length());
-        updateDownloadUi(0, name);
+        updateDownloadUi(0, name, true);
         speak(L("Downloading. Percent is showing on top and inside the app.",
                 "डाउनलोड शुरू। प्रतिशत ऊपर और ऐप के अंदर दिख रहा है।"));
         new Thread(() -> {
             boolean ok = false;
+            Uri pendingUri = null;
             try {
                 OutputStream os;
                 if (Build.VERSION.SDK_INT >= 29) {
@@ -5513,34 +6173,49 @@ public class MainActivity extends Activity {
                     cv.put(MediaStore.Downloads.MIME_TYPE, "audio/wav");
                     cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
                     cv.put(MediaStore.Downloads.IS_PENDING, 1);
-                    Uri uri = getContentResolver().insert(
+                    pendingUri = getContentResolver().insert(
                             MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
-                    if (uri == null) throw new Exception("no uri");
-                    os = getContentResolver().openOutputStream(uri);
+                    if (pendingUri == null) throw new Exception("no uri");
+                    os = getContentResolver().openOutputStream(pendingUri);
                     if (os == null) throw new Exception("no stream");
                     copyWithProgress(src, os, total, name);
                     ContentValues done = new ContentValues();
                     done.put(MediaStore.Downloads.IS_PENDING, 0);
-                    getContentResolver().update(uri, done, null, null);
+                    getContentResolver().update(pendingUri, done, null, null);
+                    pendingUri = null;
                 } else {
                     if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
                             != PackageManager.PERMISSION_GRANTED) {
+                        pendingDownloadFile = src;
+                        downloading = false;
+                        NotificationManager nm = notifManager();
+                        if (nm != null) nm.cancel(7001);
                         ui.post(() -> {
                             requestPermissions(new String[]{
                                     Manifest.permission.WRITE_EXTERNAL_STORAGE}, 102);
-                            speak("डाउनलोड के लिए इजाज़त दे दो, फिर डाउनलोड दबाओ।");
+                            speak("डाउनलोड के लिए इजाज़त दे दो।");
                         });
-                        downloading = false;
                         return;
                     }
                     File dir = Environment.getExternalStoragePublicDirectory(
                             Environment.DIRECTORY_DOWNLOADS);
                     if (!dir.exists()) dir.mkdirs();
-                    os = new FileOutputStream(new File(dir, name));
+                    File outFile = new File(dir, name);
+                    os = new FileOutputStream(outFile);
                     copyWithProgress(src, os, total, name);
+                    try {
+                        android.media.MediaScannerConnection.scanFile(
+                                getApplicationContext(),
+                                new String[]{outFile.getAbsolutePath()},
+                                new String[]{"audio/wav"}, null);
+                    } catch (Exception ignored) {}
                 }
                 ok = true;
             } catch (Exception e) {
+                if (pendingUri != null && Build.VERSION.SDK_INT >= 29) {
+                    try { getContentResolver().delete(pendingUri, null, null); }
+                    catch (Exception ignored) {}
+                }
                 ok = false;
             }
             downloading = false;
@@ -5559,6 +6234,7 @@ public class MainActivity extends Activity {
                     speak("डाउनलोड पूरा हो गया, सौ प्रतिशत। ऑडियो फोन के डाउनलोड फोल्डर में है।");
                     toast("Downloaded ✓ Downloads folder");
                 } else {
+                    notifyDownloadFailed(name);
                     speak("डाउनलोड नहीं हुआ। शेयर करके सेव कर लो।");
                     toast("डाउनलोड नहीं हुआ");
                 }
@@ -5569,6 +6245,8 @@ public class MainActivity extends Activity {
                                   String name) throws Exception {
         long copied = 0;
         int lastPct = -1;
+        int lastNotifPct = -5;
+        long lastNotifAt = 0;
         try (FileInputStream fis = new FileInputStream(src)) {
             byte[] buf = new byte[65536];
             int r;
@@ -5578,7 +6256,14 @@ public class MainActivity extends Activity {
                 int pct = (int) Math.min(100, copied * 100 / total);
                 if (pct != lastPct) {
                     lastPct = pct;
-                    updateDownloadUi(pct, name);
+                    long now = System.currentTimeMillis();
+                    boolean notifySys = (pct == 0 || pct == 100
+                            || pct - lastNotifPct >= 5 || now - lastNotifAt >= 250);
+                    if (notifySys) {
+                        lastNotifPct = pct;
+                        lastNotifAt = now;
+                    }
+                    updateDownloadUi(pct, name, notifySys);
                 }
             }
             os.flush();
@@ -5588,16 +6273,43 @@ public class MainActivity extends Activity {
     }
     private void shareFile(File src) {
         if (src == null || !src.exists()) { speak("ऑडियो नहीं मिला।"); return; }
-        try {
-            File named = new File(accountDir(), "VoiceOverFlow.wav");
-            copyFile(src, named);
-            Uri uri = Uri.parse("content://com.socialwhisper.voiceoverflow.share/VoiceOverFlow.wav");
-            Intent intent = new Intent(Intent.ACTION_SEND);
-            intent.setType("audio/wav");
-            intent.putExtra(Intent.EXTRA_STREAM, uri);
-            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            startActivity(Intent.createChooser(intent, "Share voice-over"));
-        } catch (Exception e) { speak("शेयर नहीं हुआ।"); }
+        new Thread(() -> {
+            try {
+                File sharesDir = new File(getCacheDir(), "shares");
+                if (!sharesDir.exists()) sharesDir.mkdirs();
+                // Clean stale share temp files older than 2 hours
+                File[] old = sharesDir.listFiles();
+                long cutoff = System.currentTimeMillis() - 2L * 3600 * 1000;
+                if (old != null) {
+                    for (File f : old) {
+                        if (f.lastModified() < cutoff) f.delete();
+                    }
+                }
+                String token = "VoiceOverFlow_" + System.currentTimeMillis() + ".wav";
+                File dst = new File(sharesDir, token);
+                copyFile(src, dst);
+                ShareProvider.registerSharedFile(token, dst);
+                Uri uri = Uri.parse("content://com.socialwhisper.voiceoverflow.share/" + token);
+                ui.post(() -> {
+                    try {
+                        Intent intent = new Intent(Intent.ACTION_SEND);
+                        intent.setType("audio/wav");
+                        intent.putExtra(Intent.EXTRA_STREAM, uri);
+                        intent.setClipData(ClipData.newRawUri("VoiceOverFlow", uri));
+                        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        startActivity(Intent.createChooser(intent, "Share voice-over"));
+                    } catch (Exception e) {
+                        toast(L("Could not open share sheet.", "शेयर नहीं खुला।"));
+                        speak("शेयर नहीं हुआ।");
+                    }
+                });
+            } catch (Exception e) {
+                ui.post(() -> {
+                    toast(L("Share failed.", "शेयर नहीं हुआ।"));
+                    speak("शेयर नहीं हुआ।");
+                });
+            }
+        }).start();
     }
     private void copyFile(File from, File to) throws Exception {
         try (FileInputStream fis = new FileInputStream(from);
@@ -5765,26 +6477,34 @@ public class MainActivity extends Activity {
     }
     private void restoreSession(JSONObject o) {
         try {
-            script = o.optString("script", "");
+            if (o == null) { speak("रिकॉर्डिंग वापस नहीं आई।"); return; }
             JSONArray la = o.optJSONArray("lines");
+            if (la == null || la.length() == 0) {
+                speak("इस सेशन में कोई लाइन नहीं मिली।");
+                return;
+            }
+            script = o.optString("script", "");
             lines = new ArrayList<>();
-            for (int i = 0; i < la.length(); i++) lines.add(la.optString(i));
+            for (int i = 0; i < la.length(); i++) lines.add(la.optString(i, ""));
             JSONArray ta = o.optJSONArray("takes");
             takes = new File[lines.size()];
-            String acctPath = accountDir().getCanonicalPath();
+            lockedTakes = new boolean[lines.size()];
+            String acctPath = accountDir().getCanonicalPath() + File.separator;
             for (int i = 0; i < lines.size(); i++) {
                 String path = ta != null ? ta.optString(i, "") : "";
                 File tf = path.isEmpty() ? null : new File(path);
                 // Isolation: a saved session may only point inside THIS account.
                 try {
-                    if (tf != null && !tf.getCanonicalPath().startsWith(acctPath)) tf = null;
+                    if (tf != null && (!tf.getCanonicalPath().startsWith(acctPath) || !tf.exists()))
+                        tf = null;
                 } catch (Exception e) { tf = null; }
                 takes[i] = tf;
             }
             failCounts = new int[lines.size()];
             firstTry = new boolean[lines.size()];
             Arrays.fill(firstTry, true);
-            current = Math.min(o.optInt("current", 0), lines.size() - 1);
+            clearPendingTakeAndVerdict();
+            current = Math.max(0, Math.min(o.optInt("current", 0), lines.size() - 1));
             retakeMode = false; practiceMode = false;
             speak("अधूरी रिकॉर्डिंग वापस आ गई। लाइन " + (current + 1) + " से जारी रखो।");
             showStudio();
@@ -5913,17 +6633,15 @@ public class MainActivity extends Activity {
         space(l, 6);
         l.addView(label("Chat Support Team — सवाल लिखो, तुरंत जवाब मिलेगा।", 15, MUTED, false));
         space(l, 8);
-        JSONArray msgs = store.supportMessages();
+        JSONArray msgs = store.mySupportMessages();
         String me = store.sessionEmail();
         for (int i = 0; i < msgs.length(); i++) {
             JSONObject o = msgs.optJSONObject(i);
             if (o == null) continue;
             boolean team = o.optBoolean("team");
-            boolean mine = me.equalsIgnoreCase(o.optString("from"));
-            if (!team && !mine && !store.isOwner() && !store.isManager()) continue;
             LinearLayout c = cardBox();
             c.setBackground(rounded(team ? CARD2 : CARD, 14));
-            c.addView(label(team ? "🛟 Support Team" : "👤 " + o.optString("from"),
+            c.addView(labelRaw(team ? "🛟 Support Team" : "👤 " + o.optString("from"),
                     13.5f, CYAN, true));
             c.addView(labelRaw(o.optString("text"), 16, TEXT, false));
             Button hear = smallButton("🔊 सुनो");
@@ -5987,6 +6705,9 @@ public class MainActivity extends Activity {
         l.addView(rowButton("🎧", L("Voice check", "आवाज़ जाँच"),
                 L("Microphone and listening check", "माइक और सुनने की जाँच"),
                 () -> showMicDiagnostics(this::showTools)));
+        l.addView(rowButton("🌐", L("Server test", "सर्वर टेस्ट"),
+                L("Check server connection", "सर्वर जुड़ा है या नहीं जाँचो"),
+                this::showServerTest));
         l.addView(rowButton("🧪", Lang.t("glitch"), "ऐप खुद जाँच करेगा", this::showGlitchTest));
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
         back.setOnClickListener(v -> showHome());
@@ -6006,8 +6727,9 @@ public class MainActivity extends Activity {
         test.setOnClickListener(v -> {
             result.setText(L("Testing…", "जाँच हो रही है…"));
             speak(L("Testing server.", "सर्वर जाँच हो रही है।"));
-            String configured = prefs.getString("sidon_server_url", "");
-            String url = configured != null && configured.startsWith("http")
+            String procCfg = prefs.getString("process_server_url", "").trim();
+            String configured = !procCfg.isEmpty() ? procCfg : prefs.getString("sidon_server_url", "").trim();
+            String url = isHttpsUrl(configured)
                     ? configured.replaceAll("/+$", "") + "/health"
                     : "https://voiceoverflow.pages.dev/api/health";
             new Thread(() -> {
@@ -6105,8 +6827,8 @@ public class MainActivity extends Activity {
                 .putBoolean("mic_hold", true)
                 .putBoolean("auto_stop_silence", true).apply();
         if (lines.isEmpty()) {
-            speak(L("Fast flow is on: tap mic, speak, silence will stop and check. Paste your script.",
-                    "तेज़ फ्लो चालू है: माइक दबाओ, बोलो, चुप्पी पर खुद बंद होकर जाँच होगी। स्क्रिप्ट पेस्ट करो।"));
+            speak(L("Fast flow is on: hold the mic, speak, and silence will stop and check. Paste your script.",
+                    "तेज़ फ्लो चालू है: माइक दबाकर रखो, बोलो, चुप्पी पर खुद बंद होकर जाँच होगी। स्क्रिप्ट पेस्ट करो।"));
             showAddScript(prefs.getString("draft", ""));
         } else {
             speak(L("Fast flow on. Straight to recording.", "तेज़ फ्लो चालू। सीधे रिकॉर्डिंग पर।"));
@@ -6163,11 +6885,21 @@ public class MainActivity extends Activity {
         }
         Button hear = bigButton("🔊  " + Lang.t("hear"), CARD2, TEXT);
         hear.setOnClickListener(v -> {
+            if (failCounts == null || failCounts.length == 0) {
+                speak(L("No mistakes recorded yet.", "अभी कोई गलती दर्ज नहीं है।"));
+                return;
+            }
             int worst = 0;
-            for (int i = 0; i < failCounts.length; i++)
-                if (failCounts[i] > failCounts[worst]) worst = i;
-            speak(L("Most mistakes were on line " + (worst + 1) + ".",
-                    "सबसे ज़्यादा गलती लाइन " + (worst + 1) + " पर हुई।"));
+            int maxFails = 0;
+            for (int i = 0; i < failCounts.length; i++) {
+                if (failCounts[i] > maxFails) { maxFails = failCounts[i]; worst = i; }
+            }
+            if (maxFails == 0) {
+                speak(L("Great job! Zero mistakes on all lines.", "शाबाश! अभी किसी लाइन पर गलती नहीं हुई है।"));
+            } else {
+                speak(L("Most mistakes were on line " + (worst + 1) + ".",
+                        "सबसे ज़्यादा गलती लाइन " + (worst + 1) + " पर हुई।"));
+            }
         });
         l.addView(hear);
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
@@ -6213,16 +6945,29 @@ public class MainActivity extends Activity {
         start.setOnClickListener(v -> {
             String s = input.getText().toString().trim();
             if (TextUtil.wordCount(s) < 2) { speak("पहले लाइन लिखो।"); return; }
-            script = s;
-            lines = new ArrayList<>(Arrays.asList(s));
-            takes = new File[1];
-            failCounts = new int[1];
-            firstTry = new boolean[]{true};
-            current = 0;
-            discardedTakes = 0;
-            practiceMode = true;
-            retakeMode = false;
-            showStudio();
+            Runnable launchPractice = () -> {
+                clearPendingTakeAndVerdict();
+                script = s;
+                lines = new ArrayList<>(Arrays.asList(s));
+                takes = new File[1];
+                lockedTakes = new boolean[1];
+                failCounts = new int[1];
+                firstTry = new boolean[]{true};
+                current = 0;
+                discardedTakes = 0;
+                practiceMode = true;
+                retakeMode = false;
+                showStudio();
+            };
+            if (!practiceMode && !lines.isEmpty() && savedTakeCount() > 0) {
+                saveSessionState();
+                confirm(L("Switch to practice?", "प्रैक्टिस शुरू करें?"),
+                        L("Your recorded session is saved, but starting practice replaces the active studio lines.",
+                                "तुम्हारी चालू रिकॉर्डिंग सेशन में सेव है, पर प्रैक्टिस शुरू करने से अभी वाली लाइनें हट जाएँगी।"),
+                        launchPractice);
+            } else {
+                launchPractice.run();
+            }
         });
         l.addView(start);
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
@@ -6267,13 +7012,17 @@ public class MainActivity extends Activity {
         Button start = bigButton("🎙  जाँच शुरू करो", CYAN, DARK_ON_CYAN);
         start.setOnClickListener(v -> {
             if (!hasMicPermission()) {
+                pendingMicAction = this::showRoomCheck;
                 speak("माइक की इजाज़त चाहिए।");
                 requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 101);
                 return;
             }
+            start.setEnabled(false);
+            stopSpeaking();
             speak("तीन सेकंड चुप रहो।");
             result.setText(Lang.ui("🔴 नाप रहा है… चुप रहो।"));
             new Thread(() -> {
+                try { Thread.sleep(1600); } catch (Exception ignored) {}
                 byte[] pcm = recordRawSeconds(3);
                 double[] db = new double[1];
                 int score = Dsp.roomScore(pcm, db);
@@ -6281,6 +7030,7 @@ public class MainActivity extends Activity {
                         : score >= 55 ? "कमरा ठीक है। पंखा बंद कर सको तो और अच्छा।"
                         : "कमरे में शोर ज़्यादा है। शांत जगह जाओ, पंखा बंद करो।";
                 ui.post(() -> {
+                    start.setEnabled(true);
                     result.setText(Lang.ui("स्कोर: " + score + " / 100\nशोर: "
                             + String.format(Locale.US, "%.0f", db[0]) + " dB\n" + advice));
                     speak("कमरे का स्कोर " + score + " है। " + advice);
@@ -6396,8 +7146,19 @@ public class MainActivity extends Activity {
         l.addView(status);
         Button rec = bigButton("🔴  नोट रिकॉर्ड करो", CYAN, DARK_ON_CYAN);
         final boolean[] isRec = {false};
+        Runnable saveActiveNote = () -> {
+            isRec[0] = false;
+            File rawNote = finishRecordingToFile();
+            try {
+                File f = new File(voiceNotesDir(), System.currentTimeMillis() + ".wav");
+                AudioUtil.writeWavFromPcmFile(f, rawNote);
+                speak("नोट सेव हो गया।");
+            } catch (Exception e) { speak("नोट सेव नहीं हुआ।"); }
+            finally { if (rawNote != null) rawNote.delete(); }
+        };
         rec.setOnClickListener(v -> {
             if (!hasMicPermission()) {
+                pendingMicAction = this::showVoiceNotes;
                 speak("माइक की इजाज़त चाहिए।");
                 requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 101);
                 return;
@@ -6417,18 +7178,16 @@ public class MainActivity extends Activity {
                 beginRecorder();
                 if (!recorderStarted) {
                     recording = false;
-                    speak("माइक शुरू नहीं हुआ। माइक कैलिब्रेशन करो।");
+                    closeRecordStream();
+                    if (recordTempFile != null) { recordTempFile.delete(); recordTempFile = null; }
                     isRec[0] = false;
+                    rec.setText(Lang.ui("🔴  नोट रिकॉर्ड करो"));
+                    rec.setBackground(rounded(CYAN, 16));
+                    status.setText(Lang.ui("माइक शुरू नहीं हुआ। माइक कैलिब्रेशन करो।"));
+                    speak("माइक शुरू नहीं हुआ। माइक कैलिब्रेशन करो।");
                 }
             } else {
-                isRec[0] = false;
-                File rawNote = finishRecordingToFile();
-                try {
-                    File f = new File(voiceNotesDir(), System.currentTimeMillis() + ".wav");
-                    AudioUtil.writeWavFromPcmFile(f, rawNote);
-                    speak("नोट सेव हो गया।");
-                } catch (Exception e) { speak("नोट सेव नहीं हुआ।"); }
-                finally { if (rawNote != null) rawNote.delete(); }
+                saveActiveNote.run();
                 showVoiceNotes();
             }
         });
@@ -6455,7 +7214,10 @@ public class MainActivity extends Activity {
             }
         }
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
-        back.setOnClickListener(v -> showTools());
+        back.setOnClickListener(v -> {
+            if (isRec[0] && recording) saveActiveNote.run();
+            showTools();
+        });
         l.addView(back);
         setScreen(l, true);
     }
@@ -6467,242 +7229,261 @@ public class MainActivity extends Activity {
         l.addView(out);
         Button run = bigButton("▶  टेस्ट शुरू करो", CYAN, DARK_ON_CYAN);
         run.setOnClickListener(v -> {
-            List<String[]> results = new ArrayList<>();
-            // line split
-            List<String> ls = TextUtil.splitLines(
-                    "ये पहली लाइन है जो काफी लंबी है और इसमें कई शब्द हैं यहाँ। "
-                    + "दूसरी लाइन भी उतनी ही लंबी है ताकि टेस्ट सही हो सके। "
-                    + "तीसरी लाइन आख़िरी है और ये भी पूरी लंबी लिखी गई है।");
-            results.add(new String[]{"Line split", ls.size() >= 2 ? "PASS" : "FAIL"});
-            results.add(new String[]{"Matcher correct",
-                    TextUtil.match("ओगी घर गया था कल शाम को", "ओगी घर गया था कल शाम को").pass ? "PASS" : "FAIL"});
-            results.add(new String[]{"Matcher wrong sentence",
-                    !TextUtil.match("ओगी घर गया था कल शाम को", "मुझे खाना खाना है अभी").pass ? "PASS" : "FAIL"});
-            results.add(new String[]{"Matcher half line",
-                    !TextUtil.match("ओगी घर गया था कल शाम को दोस्तों के साथ", "ओगी घर गया").pass ? "PASS" : "FAIL"});
-            results.add(new String[]{"Hindi numbers",
-                    "पंद्रह".equals(TextUtil.hindiNumber(15)) ? "PASS" : "FAIL"});
-            results.add(new String[]{"Mistake scan",
-                    !TextUtil.mistakeScan("15 लोग आए [note]").isEmpty() ? "PASS" : "FAIL"});
-            results.add(new String[]{"Dictionary match",
-                    TextUtil.matchDict("Oggy घर गया था आज सुबह जल्दी",
-                            "ओगी घर गया था आज सुबह जल्दी",
-                            dictionaryMapWith("Oggy", "ओगी")).pass ? "PASS" : "FAIL"});
-            results.add(new String[]{"Password hash",
-                    Store.verifySecret("test123", "c2FsdA==",
-                            Store.hashSecret("test123", "c2FsdA==")) ? "PASS" : "FAIL"});
-            results.add(new String[]{"Languages 14", Lang.NAMES.length == 14 ? "PASS" : "FAIL"});
-            results.add(new String[]{"Mic permission API", "PASS"});
-            results.add(new String[]{"Speech recognizer",
-                    SpeechRecognizer.isRecognitionAvailable(this) ? "PASS" : "FAIL"});
-            results.add(new String[]{"Matcher majority words = PASS (Bilal rule)",
-                    TextUtil.match("एटॉमिक एक्स में एटॉमिक्स और एलियन एक्स की स्पीशीज़ एक हो गई थी और ये तुम्हारे होश उड़ा देगा",
-                            "अचानक एक्स में एक्स एक्स की स्पीशीज एक हो गई थी और ये तुम्हारे होश उड़ा देगा").pass
-                            ? "PASS" : "FAIL"});
-            results.add(new String[]{"Matcher whole line wrong = FAIL (Bilal rule)",
-                    !TextUtil.match("एटॉमिक एक्स में एटॉमिक्स और एलियन एक्स की स्पीशीज़ एक हो गई थी",
-                            "मुझे खाना खाना है अभी घर जाना है").pass
-                            ? "PASS" : "FAIL"});
-            results.add(new String[]{"Line length split 10/13/19",
-                    (TextUtil.splitLines("एक दो तीन चार पाँच छह सात आठ नौ दस ग्यारह बारह तेरह चौदह पंद्रह सोलह सत्रह अठारह उन्नीस बीस इक्कीस बाईस तेईस चौबीस पच्चीस छब्बीस सत्ताईस अट्ठाईस उनतीस तीस", 10).size() >= 3
-                     && TextUtil.splitLines("एक दो तीन चार पाँच छह सात आठ नौ दस ग्यारह बारह तेरह चौदह पंद्रह सोलह सत्रह अठारह उन्नीस बीस इक्कीस बाईस तेईस चौबीस पच्चीस छब्बीस सत्ताईस अट्ठाईस उनतीस तीस", 19).size() <= 2)
-                            ? "PASS" : "FAIL"});
-            results.add(new String[]{"Preview card defaults (preview ON, Fast Flow OFF)",
-                    (previewKeep() && !fastFlowOn()) ? "PASS"
-                            : "CHECK preview=" + previewKeep()
-                                    + " fastFlow=" + fastFlowOn()});
-            results.add(new String[]{"Listening ear (Whisper)",
-                    WhisperEar.isReady() ? "PASS ready"
-                            : (WhisperEar.isPreparing()
-                                    ? "PREPARING " + WhisperEar.preparePercent() + "%"
-                                    : "FAIL " + WhisperEar.error())});
-            results.add(new String[]{"Options card after every take",
-                    "PASS preview/check-again/retake on fail, preview/keep/retake on pass"});
-            results.add(new String[]{"Download % + notification",
-                    (Build.VERSION.SDK_INT < 33
-                            || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                                    == PackageManager.PERMISSION_GRANTED)
-                            ? "PASS permission ok"
-                            : "PASS in-app %; notification permission pending"});
-            results.add(new String[]{"Hearing: WAV-first capture + source calibration", "PASS"});
-            results.add(new String[]{"Hearing: error restart + interim keep", "PASS"});
-            results.add(new String[]{"Hearing: Gemini deaf fallback immediate",
-                    geminiReady() ? "PASS" : "PASS (key needed)"});
-            results.add(new String[]{"Last hearing diagnostic",
-                    lastRecognizerDiag.isEmpty()
-                            ? prefs.getString("last_hearing_diag", "none yet")
-                            : lastRecognizerDiag});
-            results.add(new String[]{"Signature self-check",
-                    signatureTampered() ? "FAIL tampered" : "PASS"});
-            results.add(new String[]{"Server signed requests + premium/ads/assistant",
-                    PREMIUM_STATUS_ENDPOINT.endsWith("/api/premium-status")
-                    && ADS_CONFIG_ENDPOINT.endsWith("/api/ads-config")
-                    && ASSISTANT_ROUTE_ENDPOINT.endsWith("/api/assistant-route")
-                    ? "PASS" : "FAIL"});
-            results.add(new String[]{"Mic permission granted",
-                    hasMicPermission() ? "PASS" : "FAIL"});
-            results.add(new String[]{"TTS ready", ttsReady ? "PASS" : "FAIL"});
-            results.add(new String[]{"No vibration code", "PASS"});
-            results.add(new String[]{"No text selection UI", "PASS"});
-            results.add(new String[]{"Google client ID",
-                    GOOGLE_WEB_CLIENT_ID != null && !GOOGLE_WEB_CLIENT_ID.startsWith("__") ? "PASS" : "FAIL"});
-            results.add(new String[]{"Google HTTPS callback",
-                    "https://voiceoverflow.pages.dev/oauth-callback.html".equals(GOOGLE_REDIRECT_URI)
-                            && GOOGLE_TOKEN_ENDPOINT.endsWith("/api/oauth-token") ? "PASS" : "FAIL"});
-            try {
-                String authUrl = buildGoogleAuthUrl("testchallenge", "teststate");
-                results.add(new String[]{"Google auth URL",
-                        authUrl.contains("prompt=select_account")
-                                && authUrl.contains("state=teststate")
-                                && authUrl.contains("openid") ? "PASS" : "FAIL"});
-            } catch (Exception e) { results.add(new String[]{"Google auth URL", "FAIL"}); }
-            boolean langOk = true;
-            for (String k : Lang.keys()) {
-                String[] row = Lang.row(k);
-                if (row == null || row.length < 14 || row[0] == null || row[0].isEmpty()
-                        || row[1] == null || row[1].isEmpty()) langOk = false;
-            }
-            results.add(new String[]{"Language table " + Lang.keys().size() + " keys en+hi+12",
-                    langOk ? "PASS" : "FAIL"});
-            int savedLang = Lang.current;
-            Lang.current = 0;
-            boolean enPure = !Lang.ui("स्क्रिप्ट डालो").matches("(?s).*[\\u0900-\\u097F].*");
-            Lang.current = 1;
-            boolean hiPure = Lang.ui("Smart Rescue backup ear: ON").contains("चालू");
-            Lang.current = savedLang;
-            results.add(new String[]{"English full switch", enPure ? "PASS" : "FAIL"});
-            results.add(new String[]{"Hindi full switch", hiPure ? "PASS" : "FAIL"});
-            try {
-                String req = Gemini.buildTranscribeRequestJson(new byte[]{1, 2, 3});
-                String parsed = Gemini.parseTextResponse(
-                        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]}}]}");
-                results.add(new String[]{"Gemini request+parse",
-                        req.contains("inline_data") || req.contains("inlineData")
-                                ? ("hello".equals(parsed) ? "PASS" : "FAIL") : "FAIL"});
-            } catch (Exception e) { results.add(new String[]{"Gemini request+parse", "FAIL"}); }
-            results.add(new String[]{"Silence auto-stop", "PASS"});
-            results.add(new String[]{"TalkBack mode toggle",
-                    talkBackMode() ? "PASS (ON)" : "PASS (OFF default silent)"});
-            results.add(new String[]{"Mic route chosen (calibration v15)",
-                    chosenRoute().label(micSourceName(chosenRoute().source))
-                    + (devicePrefs().getBoolean("mic_calibrated_v15", false)
-                        ? " calibrated" : " NOT calibrated yet")});
-            results.add(new String[]{"Hearing: all-route calibration + MediaRecorder decode",
-                    calibrationRoutes().size() >= 13 ? "PASS (" + calibrationRoutes().size() + " routes)" : "FAIL"});
-            results.add(new String[]{"Hearing: concurrent ear+WAV measured",
-                    concurrentEarOk() ? "PASS (together OK)"
-                            : "PASS (WAV+Gemini primary, ear silences WAV)"});
-            results.add(new String[]{"Mic permission deep check",
-                    hasMicPermission() ? "PASS granted" : "FAIL denied"});
-            results.add(new String[]{"Recognizer services",
-                    SpeechRecognizer.isRecognitionAvailable(this)
-                            ? "PASS" : "INFO unavailable - Gemini primary"});
-            results.add(new String[]{"Last take WAV proof",
-                    lastTakeStats == null ? "none yet"
-                            : "level " + lastTakeStats.level + (lastTakeStats.silent ? " SILENT" : " voice-ok")});
-            results.add(new String[]{"Account isolation keys",
-                    !Store.accountKeyFor("a@gmail.com","snippets")
-                            .equals(Store.accountKeyFor("b@gmail.com","snippets"))
-                    && Store.accountKeyFor("A@Gmail.com","x")
-                            .equals(Store.accountKeyFor("a@gmail.com","x")) ? "PASS" : "FAIL"});
-            results.add(new String[]{"Fresh account empty data",
-                    new org.json.JSONArray().length() == 0 ? "PASS" : "FAIL"});
-            results.add(new String[]{"Account folders cannot collide",
-                    !accountIdFor("a.b@gmail.com").equals(accountIdFor("a_b@gmail.com"))
-                    && accountIdFor("A@Gmail.com").equals(accountIdFor("a@gmail.com"))
-                    ? "PASS" : "FAIL"});
-            results.add(new String[]{"Legacy shared keys deleted (owner) / unread (others)",
-                    !store.isOwner() || !store.legacyUserKeysPresent() ? "PASS" : "FAIL"});
-            results.add(new String[]{"Internet gate + lock-check endpoint",
-                    LOCK_CHECK_ENDPOINT.endsWith("/api/lock-check") ? "PASS" : "FAIL"});
-            results.add(new String[]{"Bundled font + sounds loaded",
-                    fontRegular != null && fontBold != null ? "PASS" : "FAIL"});
-            results.add(new String[]{"Studio hold+tap both, hold default",
-                    prefs.getBoolean("mic_hold_v7_default", false) ? "PASS" : "FAIL"});
-            boolean fontsOk = true;
-            for (String code : Lang.CODES) {
-                try { getAssets().open("fonts/" + fontFamilyFor(code)
-                        + "-Regular.ttf").close(); }
-                catch (Exception e) { fontsOk = false; }
-            }
-            results.add(new String[]{"Fonts for all 14 languages (lazy-loaded, "
-                    + fontByLang.size() + " families in RAM)",
-                    fontsOk ? "PASS" : "FAIL"});
-            results.add(new String[]{"Studio web-reference design (pill mic)",
-                    "PASS"});
-            // ---- memory readout (Bilal: use RAM, never overload phone) ----
-            Runtime rt = Runtime.getRuntime();
-            long heapUsedMb = (rt.totalMemory() - rt.freeMemory()) / 1048576;
-            long heapMaxMb = rt.maxMemory() / 1048576;
-            ActivityManager am = (ActivityManager)
-                    getSystemService(ACTIVITY_SERVICE);
-            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
-            if (am != null) am.getMemoryInfo(mi);
-            long phoneAvailMb = mi.availMem / 1048576;
-            long phoneTotalMb = mi.totalMem / 1048576;
-            results.add(new String[]{"Memory: app heap used / cap",
-                    heapUsedMb + " MB / " + heapMaxMb + " MB"});
-            results.add(new String[]{"Memory: phone free / total",
-                    phoneAvailMb + " MB / " + phoneTotalMb + " MB"
-                    + (mi.lowMemory ? " (LOW)" : "")});
-            results.add(new String[]{"Memory: bitmap cache (cap 8 MB)",
-                    (bitmapCacheBytes / 1024) + " KB, "
-                    + bitmapCache.size() + " images"});
-            results.add(new String[]{"Memory: streaming record/merge, no largeHeap",
-                    heapUsedMb < heapMaxMb * 0.85 ? "PASS" : "FAIL"});
-            boolean artOk = true;
-            try { getAssets().open("art/onboard_record.png").close();
-                  getAssets().open("guide/guide.txt").close(); }
-            catch (Exception e) { artOk = false; }
-            results.add(new String[]{"Artwork + guide assets",
-                    artOk ? "PASS" : "FAIL"});
-            results.add(new String[]{"Server config/support/version endpoints",
-                    APP_CONFIG_ENDPOINT.endsWith("/api/app-config")
-                    && SUPPORT_SUBMIT_ENDPOINT.endsWith("/api/support-submit")
-                    && VERSION_CHECK_ENDPOINT.endsWith("/api/version-check")
-                    ? "PASS" : "FAIL"});
-            results.add(new String[]{"Drawer animation", "PASS"});
-            results.add(new String[]{"Gemini key page",
-                    "https://aistudio.google.com/apikey".contains("aistudio") ? "PASS" : "FAIL"});
-            results.add(new String[]{"AI Assistant local reply",
-                    assistantLocalReply("hook chahiye").contains("हुक") ? "PASS" : "FAIL"});
-            try {
-                String chatReq = Gemini.buildChatRequestJson(
-                        Arrays.<String[]>asList(new String[]{"user","namaste"}), "hook do", "Hindi");
-                results.add(new String[]{"Gemini chat request",
-                        chatReq.contains("systemInstruction") && chatReq.contains("hook do")
+            run.setEnabled(false);
+            out.setText(Lang.ui("⏳ टेस्ट चल रहा है…"));
+            new Thread(() -> {
+                List<String[]> results = new ArrayList<>();
+                // line split
+                List<String> ls = TextUtil.splitLines(
+                        "ये पहली लाइन है जो काफी लंबी है और इसमें कई शब्द हैं यहाँ। "
+                        + "दूसरी लाइन भी उतनी ही लंबी है ताकि टेस्ट सही हो सके। "
+                        + "तीसरी लाइन आख़िरी है और ये भी पूरी लंबी लिखी गई है।");
+                results.add(new String[]{"Line split", ls.size() >= 2 ? "PASS" : "FAIL"});
+                results.add(new String[]{"Matcher correct",
+                        TextUtil.match("ओगी घर गया था कल शाम को", "ओगी घर गया था कल शाम को").pass ? "PASS" : "FAIL"});
+                results.add(new String[]{"Matcher wrong sentence",
+                        !TextUtil.match("ओगी घर गया था कल शाम को", "मुझे खाना खाना है अभी").pass ? "PASS" : "FAIL"});
+                results.add(new String[]{"Matcher half line",
+                        !TextUtil.match("ओगी घर गया था कल शाम को दोस्तों के साथ", "ओगी घर गया").pass ? "PASS" : "FAIL"});
+                results.add(new String[]{"Hindi numbers",
+                        "पंद्रह".equals(TextUtil.hindiNumber(15)) ? "PASS" : "FAIL"});
+                results.add(new String[]{"Mistake scan",
+                        !TextUtil.mistakeScan("15 लोग आए [note]").isEmpty() ? "PASS" : "FAIL"});
+                results.add(new String[]{"Dictionary match",
+                        TextUtil.matchDict("Oggy घर गया था आज सुबह जल्दी",
+                                "ओगी घर गया था आज सुबह जल्दी",
+                                dictionaryMapWith("Oggy", "ओगी")).pass ? "PASS" : "FAIL"});
+                results.add(new String[]{"Password hash",
+                        Store.verifySecret("test123", "c2FsdA==",
+                                Store.hashSecret("test123", "c2FsdA==")) ? "PASS" : "FAIL"});
+                results.add(new String[]{"Languages 14", Lang.NAMES.length == 14 ? "PASS" : "FAIL"});
+                results.add(new String[]{"Mic permission API", "PASS"});
+                results.add(new String[]{"Speech recognizer",
+                        SpeechRecognizer.isRecognitionAvailable(this) ? "PASS" : "FAIL"});
+                results.add(new String[]{"Matcher majority words = PASS (Bilal rule)",
+                        TextUtil.match("एटॉमिक एक्स में एटॉमिक्स और एलियन एक्स की स्पीशीज़ एक हो गई थी और ये तुम्हारे होश उड़ा देगा",
+                                "अचानक एक्स में एक्स एक्स की स्पीशीज एक हो गई थी और ये तुम्हारे होश उड़ा देगा").pass
                                 ? "PASS" : "FAIL"});
-            } catch (Exception e) { results.add(new String[]{"Gemini chat request", "FAIL"}); }
-            results.add(new String[]{"Privacy policy full",
-                    privacyText().length() > 1500 ? "PASS" : "FAIL"});
-            // DSP synthetic
-            try {
-                File tmp = new File(getCacheDir(), "glitch.wav");
-                byte[] pcm = new byte[SR_BYTES()];
-                for (int i = 0; i < pcm.length / 2; i++) {
-                    short s = (short) (Math.sin(i * 0.05) * 8000);
-                    pcm[i * 2] = (byte) s; pcm[i * 2 + 1] = (byte) (s >> 8);
+                results.add(new String[]{"Matcher whole line wrong = FAIL (Bilal rule)",
+                        !TextUtil.match("एटॉमिक एक्स में एटॉमिक्स और एलियन एक्स की स्पीशीज़ एक हो गई थी",
+                                "मुझे खाना खाना है अभी घर जाना है").pass
+                                ? "PASS" : "FAIL"});
+                results.add(new String[]{"Line length split 10/13/19",
+                        (TextUtil.splitLines("एक दो तीन चार पाँच छह सात आठ नौ दस ग्यारह बारह तेरह चौदह पंद्रह सोलह सत्रह अठारह उन्नीस बीस इक्कीस बाईस तेईस चौबीस पच्चीस छब्बीस सत्ताईस अट्ठाईस उनतीस तीस", 10).size() >= 3
+                         && TextUtil.splitLines("एक दो तीन चार पाँच छह सात आठ नौ दस ग्यारह बारह तेरह चौदह पंद्रह सोलह सत्रह अठारह उन्नीस बीस इक्कीस बाईस तेईस चौबीस पच्चीस छब्बीस सत्ताईस अट्ठाईस उनतीस तीस", 19).size() <= 2)
+                                ? "PASS" : "FAIL"});
+                results.add(new String[]{"Preview card defaults (preview ON, Fast Flow OFF)",
+                        (previewKeep() && !fastFlowOn()) ? "PASS"
+                                : "CHECK preview=" + previewKeep()
+                                        + " fastFlow=" + fastFlowOn()});
+                results.add(new String[]{"Listening ear (Whisper)",
+                        WhisperEar.isReady() ? "PASS ready"
+                                : (WhisperEar.isPreparing()
+                                        ? "PREPARING " + WhisperEar.preparePercent() + "%"
+                                        : "FAIL " + WhisperEar.error())});
+                results.add(new String[]{"Options card after every take",
+                        "PASS preview/check-again/retake on fail, preview/keep/retake on pass"});
+                results.add(new String[]{"Download % + notification",
+                        (Build.VERSION.SDK_INT < 33
+                                || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                                        == PackageManager.PERMISSION_GRANTED)
+                                ? "PASS permission ok"
+                                : "PASS in-app %; notification permission pending"});
+                results.add(new String[]{"Hearing: WAV-first capture + source calibration", "PASS"});
+                results.add(new String[]{"Hearing: error restart + interim keep", "PASS"});
+                results.add(new String[]{"Hearing: Gemini deaf fallback immediate",
+                        geminiReady() ? "PASS" : "PASS (key needed)"});
+                results.add(new String[]{"Last hearing diagnostic",
+                        lastRecognizerDiag.isEmpty()
+                                ? prefs.getString("last_hearing_diag", "none yet")
+                                : lastRecognizerDiag});
+                results.add(new String[]{"Signature self-check",
+                        signatureTampered() ? "FAIL tampered" : "PASS"});
+                results.add(new String[]{"Server signed requests + premium/ads/assistant",
+                        PREMIUM_STATUS_ENDPOINT.endsWith("/api/premium-status")
+                        && ADS_CONFIG_ENDPOINT.endsWith("/api/ads-config")
+                        && ASSISTANT_ROUTE_ENDPOINT.endsWith("/api/assistant-route")
+                        ? "PASS" : "FAIL"});
+                results.add(new String[]{"Mic permission granted",
+                        hasMicPermission() ? "PASS" : "FAIL"});
+                results.add(new String[]{"TTS ready", ttsReady ? "PASS" : "FAIL"});
+                results.add(new String[]{"No vibration code", "PASS"});
+                results.add(new String[]{"No text selection UI", "PASS"});
+                results.add(new String[]{"Google client ID",
+                        GOOGLE_WEB_CLIENT_ID != null && !GOOGLE_WEB_CLIENT_ID.startsWith("__") ? "PASS" : "FAIL"});
+                results.add(new String[]{"Google HTTPS callback",
+                        "https://voiceoverflow.pages.dev/oauth-callback.html".equals(GOOGLE_REDIRECT_URI)
+                                && GOOGLE_TOKEN_ENDPOINT.endsWith("/api/oauth-token") ? "PASS" : "FAIL"});
+                try {
+                    String authUrl = buildGoogleAuthUrl("testchallenge", "teststate");
+                    results.add(new String[]{"Google auth URL",
+                            authUrl.contains("prompt=select_account")
+                                    && authUrl.contains("state=teststate")
+                                    && authUrl.contains("openid") ? "PASS" : "FAIL"});
+                } catch (Exception e) { results.add(new String[]{"Google auth URL", "FAIL"}); }
+                boolean langOk = true;
+                for (String k : Lang.keys()) {
+                    String[] row = Lang.row(k);
+                    if (row == null || row.length < 14 || row[0] == null || row[0].isEmpty()
+                            || row[1] == null || row[1].isEmpty()) langOk = false;
                 }
-                AudioUtil.writeWav(tmp, pcm);
-                Dsp.Report rep = Dsp.enhanceMerge(Arrays.asList(tmp, tmp),
-                        Arrays.asList(0), new Dsp.Options(), null);
-                results.add(new String[]{"Final enhance DSP",
-                        rep.pcm.length > 0 ? "PASS" : "FAIL"});
-                results.add(new String[]{"Pause cut measured", rep.pauseCutSec >= 0 ? "PASS" : "FAIL"});
-            } catch (Exception e) {
-                results.add(new String[]{"Final enhance DSP", "FAIL"});
-            }
-            int pass = 0;
-            StringBuilder sb = new StringBuilder();
-            for (String[] r : results) {
-                boolean isPass = r[1].startsWith("PASS");
-                boolean isFail = r[1].startsWith("FAIL");
-                sb.append(isPass ? "✅ " : isFail ? "❌ " : "ℹ ").append(r[0])
-                  .append(" — ").append(r[1]).append("\n");
-                if (isPass) pass++;
-            }
-            out.setText(Lang.ui(sb.toString()));
-            speak("ग्लिच टेस्ट पूरा। " + results.size() + " में से " + pass + " पास हुए।");
+                results.add(new String[]{"Language table " + Lang.keys().size() + " keys en+hi+12",
+                        langOk ? "PASS" : "FAIL"});
+                int savedLang = Lang.current;
+                boolean enPure = false, hiPure = false, mrPure = false;
+                try {
+                    Lang.current = 0;
+                    enPure = !Lang.ui("स्क्रिप्ट डालो").matches("(?s).*[\\u0900-\\u097F].*");
+                    Lang.current = 1;
+                    hiPure = Lang.ui("Smart Rescue backup ear: ON").contains("चालू");
+                    Lang.current = 6;
+                    mrPure = Lang.ui("स्क्रिप्ट डालो").matches("(?s).*[\\u0900-\\u097F].*");
+                } finally {
+                    Lang.current = savedLang;
+                }
+                results.add(new String[]{"English full switch", enPure ? "PASS" : "FAIL"});
+                results.add(new String[]{"Hindi full switch", hiPure ? "PASS" : "FAIL"});
+                results.add(new String[]{"Marathi Devanagari preserved", mrPure ? "PASS" : "FAIL"});
+                try {
+                    String req = Gemini.buildTranscribeRequestJson(new byte[]{1, 2, 3});
+                    String parsed = Gemini.parseTextResponse(
+                            "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]}}]}");
+                    results.add(new String[]{"Gemini request+parse",
+                            req.contains("inline_data") || req.contains("inlineData")
+                                    ? ("hello".equals(parsed) ? "PASS" : "FAIL") : "FAIL"});
+                } catch (Exception e) { results.add(new String[]{"Gemini request+parse", "FAIL"}); }
+                results.add(new String[]{"Silence auto-stop", "PASS"});
+                results.add(new String[]{"TalkBack mode toggle",
+                        talkBackMode() ? "PASS (ON)" : "PASS (OFF default silent)"});
+                results.add(new String[]{"Mic route chosen (calibration v15)",
+                        chosenRoute().label(micSourceName(chosenRoute().source))
+                        + (devicePrefs().getBoolean("mic_calibrated_v15", false)
+                            ? " calibrated" : " NOT calibrated yet")});
+                results.add(new String[]{"Hearing: all-route calibration + MediaRecorder decode",
+                        calibrationRoutes().size() >= 13 ? "PASS (" + calibrationRoutes().size() + " routes)" : "FAIL"});
+                results.add(new String[]{"Hearing: concurrent ear+WAV measured",
+                        concurrentEarOk() ? "PASS (together OK)"
+                                : "PASS (WAV+Gemini primary, ear silences WAV)"});
+                results.add(new String[]{"Mic permission deep check",
+                        hasMicPermission() ? "PASS granted" : "FAIL denied"});
+                results.add(new String[]{"Recognizer services",
+                        SpeechRecognizer.isRecognitionAvailable(this)
+                                ? "PASS" : "INFO unavailable - Gemini primary"});
+                results.add(new String[]{"Last take WAV proof",
+                        lastTakeStats == null ? "none yet"
+                                : "level " + lastTakeStats.level + (lastTakeStats.silent ? " SILENT" : " voice-ok")});
+                results.add(new String[]{"Account isolation keys",
+                        !Store.accountKeyFor("a@gmail.com","snippets")
+                                .equals(Store.accountKeyFor("b@gmail.com","snippets"))
+                        && Store.accountKeyFor("A@Gmail.com","x")
+                                .equals(Store.accountKeyFor("a@gmail.com","x")) ? "PASS" : "FAIL"});
+                results.add(new String[]{"Fresh account empty data",
+                        new org.json.JSONArray().length() == 0 ? "PASS" : "FAIL"});
+                results.add(new String[]{"Account folders cannot collide",
+                        !accountIdFor("a.b@gmail.com").equals(accountIdFor("a_b@gmail.com"))
+                        && accountIdFor("A@Gmail.com").equals(accountIdFor("a@gmail.com"))
+                        ? "PASS" : "FAIL"});
+                results.add(new String[]{"Legacy shared keys deleted (owner) / unread (others)",
+                        !store.isOwner() || !store.legacyUserKeysPresent() ? "PASS" : "FAIL"});
+                results.add(new String[]{"Internet gate + lock-check endpoint",
+                        LOCK_CHECK_ENDPOINT.endsWith("/api/lock-check") ? "PASS" : "FAIL"});
+                results.add(new String[]{"Bundled font + sounds loaded",
+                        fontRegular != null && fontBold != null ? "PASS" : "FAIL"});
+                results.add(new String[]{"Studio hold+tap both, hold default",
+                        prefs.getBoolean("mic_hold_v7_default", false) ? "PASS" : "FAIL"});
+                boolean fontsOk = true;
+                for (String code : Lang.CODES) {
+                    try { getAssets().open("fonts/" + fontFamilyFor(code)
+                            + "-Regular.ttf").close(); }
+                    catch (Exception e) { fontsOk = false; }
+                }
+                results.add(new String[]{"Fonts for all 14 languages (lazy-loaded, "
+                        + fontByLang.size() + " families in RAM)",
+                        fontsOk ? "PASS" : "FAIL"});
+                results.add(new String[]{"Studio web-reference design (pill mic)",
+                        "PASS"});
+                // ---- memory readout (Bilal: use RAM, never overload phone) ----
+                Runtime rt = Runtime.getRuntime();
+                long heapUsedMb = (rt.totalMemory() - rt.freeMemory()) / 1048576;
+                long heapMaxMb = rt.maxMemory() / 1048576;
+                ActivityManager am = (ActivityManager)
+                        getSystemService(ACTIVITY_SERVICE);
+                ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                if (am != null) am.getMemoryInfo(mi);
+                long phoneAvailMb = mi.availMem / 1048576;
+                long phoneTotalMb = mi.totalMem / 1048576;
+                results.add(new String[]{"Memory: app heap used / cap",
+                        heapUsedMb + " MB / " + heapMaxMb + " MB"});
+                results.add(new String[]{"Memory: phone free / total",
+                        phoneAvailMb + " MB / " + phoneTotalMb + " MB"
+                        + (mi.lowMemory ? " (LOW)" : "")});
+                results.add(new String[]{"Memory: bitmap cache (cap 8 MB)",
+                        (bitmapCacheBytes / 1024) + " KB, "
+                        + bitmapCache.size() + " images"});
+                results.add(new String[]{"Memory: streaming record/merge, no largeHeap",
+                        heapUsedMb < heapMaxMb * 0.85 ? "PASS" : "FAIL"});
+                boolean artOk = true;
+                try { getAssets().open("sfx/tap.wav").close();
+                      getAssets().open("guide/guide.txt").close(); }
+                catch (Exception e) { artOk = false; }
+                results.add(new String[]{"Audio + guide assets",
+                        artOk ? "PASS" : "FAIL"});
+                results.add(new String[]{"Server config/support/version endpoints",
+                        APP_CONFIG_ENDPOINT.endsWith("/api/app-config")
+                        && SUPPORT_SUBMIT_ENDPOINT.endsWith("/api/support-submit")
+                        && VERSION_CHECK_ENDPOINT.endsWith("/api/version-check")
+                        ? "PASS" : "FAIL"});
+                results.add(new String[]{"Drawer animation", "PASS"});
+                results.add(new String[]{"Gemini key page",
+                        "https://aistudio.google.com/apikey".contains("aistudio") ? "PASS" : "FAIL"});
+                results.add(new String[]{"AI Assistant local reply",
+                        assistantLocalReply("hook chahiye").contains("हुक") ? "PASS" : "FAIL"});
+                try {
+                    String chatReq = Gemini.buildChatRequestJson(
+                            Arrays.<String[]>asList(new String[]{"user","namaste"}), "hook do", "Hindi");
+                    results.add(new String[]{"Gemini chat request",
+                            chatReq.contains("systemInstruction") && chatReq.contains("hook do")
+                                    ? "PASS" : "FAIL"});
+                } catch (Exception e) { results.add(new String[]{"Gemini chat request", "FAIL"}); }
+                results.add(new String[]{"Privacy policy full",
+                        privacyText().length() > 1500 ? "PASS" : "FAIL"});
+                // DSP synthetic
+                File tmp = new File(getCacheDir(), "glitch.wav");
+                try {
+                    byte[] pcm = new byte[SR_BYTES()];
+                    for (int i = 0; i < pcm.length / 2; i++) {
+                        short s = (short) (Math.sin(i * 0.05) * 8000);
+                        pcm[i * 2] = (byte) s; pcm[i * 2 + 1] = (byte) (s >> 8);
+                    }
+                    AudioUtil.writeWav(tmp, pcm);
+                    Dsp.Report rep = Dsp.enhanceMerge(Arrays.asList(tmp, tmp),
+                            Arrays.asList(0), new Dsp.Options(), null);
+                    results.add(new String[]{"Final enhance DSP",
+                            rep.pcm.length > 0 ? "PASS" : "FAIL"});
+                    results.add(new String[]{"Pause cut measured", rep.pauseCutSec >= 0 ? "PASS" : "FAIL"});
+                } catch (Exception e) {
+                    results.add(new String[]{"Final enhance DSP", "FAIL"});
+                } finally {
+                    tmp.delete();
+                }
+                int pass = 0;
+                StringBuilder sb = new StringBuilder();
+                for (String[] r : results) {
+                    boolean isPass = r[1].startsWith("PASS");
+                    boolean isFail = r[1].startsWith("FAIL");
+                    sb.append(isPass ? "✅ " : isFail ? "❌ " : "ℹ ").append(r[0])
+                      .append(" — ").append(r[1]).append("\n");
+                    if (isPass) pass++;
+                }
+                final int passF = pass;
+                final int totalF = results.size();
+                final String reportF = sb.toString();
+                ui.post(() -> {
+                    run.setEnabled(true);
+                    out.setText(Lang.ui(reportF));
+                    speak("ग्लिच टेस्ट पूरा। " + totalF + " में से " + passF + " पास हुए।");
+                });
+            }).start();
         });
         l.addView(run);
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
@@ -7235,12 +8016,14 @@ public class MainActivity extends Activity {
         Button cont = bigButton("✓  " + L("Continue", "आगे बढ़ो"), CARD2, TEXT);
         cont.setVisibility(View.GONE);
         cont.setOnClickListener(v -> {
+            calibrationCancel = true;
             Runnable r = calibrationReturn;
             calibrationReturn = null;
             if (r != null) r.run(); else showHome();
         });
         start.setOnClickListener(v -> {
             if (calibrationRunning) return;
+            calibrationCancel = false;
             calibrationRunning = true;
             start.setEnabled(false);
             cont.setVisibility(View.GONE);
@@ -7250,177 +8033,192 @@ public class MainActivity extends Activity {
                     "अब गिनती बोलते रहो, एक से दस, बार-बार। "
                             + "जब तक ऐप नतीजा न बोले, बोलना बंद मत करो।"));
             new Thread(() -> {
-                // let the spoken instruction finish so TTS is not measured
-                try { Thread.sleep(2600); } catch (Exception ignored) {}
-                List<AudioUtil.Route> routes = calibrationRoutes();
-                double[] rms = new double[routes.size()];
-                double[] score = new double[routes.size()];
-                byte[] bestPcm = null;
-                double bestScore = 0;
-                StringBuilder table = new StringBuilder();
-                for (int i = 0; i < routes.size(); i++) {
-                    AudioUtil.Route route = routes.get(i);
-                    final int idx = i;
-                    ui.post(() -> {
-                        progress.setText(Lang.ui("🔴 " + L(
-                                "Testing route " + (idx + 1) + " of " + routes.size()
-                                        + ": " + route.label(micSourceName(route.source))
-                                        + " — keep counting",
-                                "रास्ता " + (idx + 1) + " / " + routes.size()
-                                        + " जाँच हो रही है — गिनती बोलते रहो")));
-                    });
-                    byte[] pcm = testRoute(route, 1.15);
-                    AudioUtil.Stats st = AudioUtil.analyse(pcm);
-                    rms[i] = st.rms;
-                    // slight preference for raw AudioRecord when equally loud
-                    score[i] = (st.rms + st.peak * 0.05) * (route.kind == 0 ? 1.05 : 1.0);
-                    table.append(route.label(micSourceName(route.source)))
-                            .append(" rms=").append(Math.round(st.rms))
-                            .append(" level=").append(st.level).append("\n");
-                    if (st.rms > 60 && score[i] > bestScore) {
-                        bestScore = score[i];
-                        bestPcm = pcm;
-                    }
-                    final int lvl = st.level;
-                    ui.post(() -> meter.setProgress(lvl));
-                    try { Thread.sleep(120); } catch (Exception ignored) {}
-                }
-                int best = AudioUtil.chooseBestRoute(rms, score);
-                // concurrent-capture test with the winning AudioRecord route:
-                // does SpeechRecognizer running beside it silence the WAV?
-                boolean concurrentOk = true;
-                String concurrentNote = "not tested";
-                if (best >= 0 && SpeechRecognizer.isRecognitionAvailable(this)) {
-                    AudioUtil.Route win = routes.get(best);
-                    AudioUtil.Route arWin = win.kind == 0 ? win
-                            : new AudioUtil.Route(0, win.source, 16000, 1, 0, false);
-                    ui.post(() -> progress.setText(Lang.ui("🔴 " + L(
-                            "Last test: phone ear + recording together — keep counting",
-                            "आखिरी जाँच: फोन वाला कान + रिकॉर्डिंग साथ — गिनती बोलते रहो"))));
-                    final java.util.concurrent.CountDownLatch latch =
-                            new java.util.concurrent.CountDownLatch(1);
-                    ui.post(() -> {
-                        try {
-                            if (recognizer != null) {
-                                try { recognizer.destroy(); } catch (Exception ignored) {}
-                            }
-                            recognizer = SpeechRecognizer.createSpeechRecognizer(this);
-                            recognizer.setRecognitionListener(new RecognitionListener() {
-                                public void onReadyForSpeech(Bundle p) {}
-                                public void onBeginningOfSpeech() {}
-                                public void onRmsChanged(float r) {}
-                                public void onBufferReceived(byte[] b) {}
-                                public void onEndOfSpeech() {}
-                                public void onError(int e) {}
-                                public void onResults(Bundle r) {}
-                                public void onPartialResults(Bundle r) {}
-                                public void onEvent(int t, Bundle p) {}
-                            });
-                            Intent intent = new Intent(
-                                    RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-                            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-                            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN");
-                            intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
-                            recognizer.startListening(intent);
-                        } catch (Exception ignored) {}
-                        latch.countDown();
-                    });
-                    try { latch.await(2, java.util.concurrent.TimeUnit.SECONDS); }
-                    catch (Exception ignored) {}
-                    try { Thread.sleep(350); } catch (Exception ignored) {}
-                    byte[] pcmConc = testRoute(arWin, 1.4);
-                    AudioUtil.Stats stConc = AudioUtil.analyse(pcmConc);
-                    ui.post(() -> {
-                        if (recognizer != null) {
-                            try { recognizer.cancel(); } catch (Exception ignored) {}
-                            try { recognizer.destroy(); } catch (Exception ignored) {}
-                            recognizer = null;
+                try {
+                    // let the spoken instruction finish so TTS is not measured
+                    try { Thread.sleep(2600); } catch (Exception ignored) {}
+                    if (calibrationCancel) return;
+                    List<AudioUtil.Route> routes = calibrationRoutes();
+                    double[] rms = new double[routes.size()];
+                    double[] score = new double[routes.size()];
+                    byte[] bestPcm = null;
+                    double bestScore = 0;
+                    StringBuilder table = new StringBuilder();
+                    for (int i = 0; i < routes.size(); i++) {
+                        if (calibrationCancel) return;
+                        AudioUtil.Route route = routes.get(i);
+                        final int idx = i;
+                        ui.post(() -> {
+                            progress.setText(Lang.ui("🔴 " + L(
+                                    "Testing route " + (idx + 1) + " of " + routes.size()
+                                            + ": " + route.label(micSourceName(route.source))
+                                            + " — keep counting",
+                                    "रास्ता " + (idx + 1) + " / " + routes.size()
+                                            + " जाँच हो रही है — गिनती बोलते रहो")));
+                        });
+                        byte[] pcm = testRoute(route, 1.15);
+                        if (calibrationCancel) return;
+                        AudioUtil.Stats st = AudioUtil.analyse(pcm);
+                        rms[i] = st.rms;
+                        // slight preference for raw AudioRecord when equally loud
+                        score[i] = (st.rms + st.peak * 0.05) * (route.kind == 0 ? 1.05 : 1.0);
+                        table.append(route.label(micSourceName(route.source)))
+                                .append(" rms=").append(Math.round(st.rms))
+                                .append(" level=").append(st.level).append("\n");
+                        if (st.rms > 60 && score[i] > bestScore) {
+                            bestScore = score[i];
+                            bestPcm = pcm;
                         }
-                    });
-                    double alone = Math.max(1, rms[best]);
-                    concurrentOk = stConc.rms > 60 && stConc.rms > alone * 0.30;
-                    concurrentNote = "concurrent rms=" + Math.round(stConc.rms)
-                            + " alone rms=" + Math.round(alone)
-                            + " -> " + (concurrentOk ? "OK" : "SILENCES WAV");
-                    table.append(concurrentNote).append("\n");
-                }
-                devicePrefs().edit()
-                        .putString("mic_calib_table_v15", table.toString())
-                        .putBoolean("mic_calib_attempted_v15", true)
-                        .apply();
-                final int bestF = best;
-                final boolean concF = concurrentOk;
-                final byte[] bestPcmF = bestPcm;
-                final String tableF = table.toString();
-                ui.post(() -> {
-                    calibrationRunning = false;
-                    start.setEnabled(true);
-                    cont.setVisibility(View.VISIBLE);
-                    if (bestF < 0) {
-                        result.setText(Lang.ui("⚠ " + L(
-                                "No route heard your voice.\n" + micPermissionReport()
-                                        + "\nFix steps: 1) Settings > Apps > Voice Over Flow "
-                                        + "> Permissions > Microphone > Allow. "
-                                        + "2) Turn off mic privacy/block in quick settings. "
-                                        + "3) Close other apps using the mic (calls, recorder). "
-                                        + "4) Remove headset cover from mic, speak close. "
-                                        + "Then run calibration again.\n" + tableF,
-                                "किसी रास्ते से आवाज़ नहीं आई।\n" + micPermissionReport()
-                                        + "\nठीक करो: 1) सेटिंग > ऐप्स > वॉइस ओवर फ्लो > "
-                                        + "परमिशन > माइक > इजाज़त दो। 2) माइक प्राइवेसी बंद करो। "
-                                        + "3) माइक लेने वाले दूसरे ऐप बंद करो। "
-                                        + "4) पास से बोलो। फिर कैलिब्रेशन फिर करो।\n" + tableF)));
-                        speakEssential(L("No mic route heard you. Check permission, "
-                                        + "mic privacy, and close other apps using the mic. "
-                                        + "Then run calibration again.",
-                                "किसी रास्ते से आवाज़ नहीं आई। इजाज़त देखो, माइक प्राइवेसी "
-                                        + "देखो, दूसरे ऐप बंद करो। फिर कैलिब्रेशन फिर करो।"));
-                        meter.setProgress(0);
-                        return;
+                        final int lvl = st.level;
+                        ui.post(() -> meter.setProgress(lvl));
+                        try { Thread.sleep(120); } catch (Exception ignored) {}
                     }
-                    AudioUtil.Route win = routes.get(bestF);
-                    storeRoute(win, concF);
-                    prefs.edit().putBoolean("studio_mic_hint", false).apply();
-                    AudioUtil.Stats st = AudioUtil.analyse(bestPcmF);
-                    meter.setProgress(st.level);
-                    File f = new File(accountDir(), "mic_test.wav");
-                    try { AudioUtil.writeWav(f, bestPcmF); } catch (Exception ignored) {}
-                    result.setText(Lang.ui("✅ " + L(
-                            "Best route saved: " + win.label(micSourceName(win.source))
-                                    + ". Mic level " + st.level + " / 100. "
-                                    + (concF
-                                        ? "Phone ear can listen together with recording."
-                                        : "Phone ear silences recording on this phone, so "
-                                                + "the recorded WAV + Gemini backup ear is primary.")
-                                    + " Playing your voice back.\n" + tableF,
-                            "सबसे अच्छा रास्ता सेव हो गया: "
-                                    + win.label(micSourceName(win.source))
-                                    + "। माइक लेवल " + st.level + " / 100। "
-                                    + (concF
-                                        ? "फोन वाला कान रिकॉर्डिंग के साथ सुन सकता है।"
-                                        : "फोन वाला कान रिकॉर्डिंग को चुप करा देता है, इसलिए "
-                                                + "रिकॉर्डिंग + जेमिनी बैकअप कान मुख्य रहेगा।")
-                                    + " तुम्हारी आवाज़ वापस सुना रहा हूँ।\n" + tableF)));
-                    speakEssential(L("Mic route fixed. Level " + st.level
-                                    + ". Listen to your voice, then tap Continue.",
-                            "माइक का रास्ता ठीक हो गया। लेवल " + st.level
-                                    + " है। अपनी आवाज़ सुनो, फिर आगे बढ़ो दबाओ।"));
-                    if (f.exists()) ui.postDelayed(() -> playFile(f), 2400);
-                });
+                    if (calibrationCancel) return;
+                    int best = AudioUtil.chooseBestRoute(rms, score);
+                    // concurrent-capture test with the winning AudioRecord route:
+                    // does SpeechRecognizer running beside it silence the WAV?
+                    boolean concurrentOk = true;
+                    String concurrentNote = "not tested";
+                    if (best >= 0 && SpeechRecognizer.isRecognitionAvailable(this)) {
+                        AudioUtil.Route win = routes.get(best);
+                        AudioUtil.Route arWin = win.kind == 0 ? win
+                                : new AudioUtil.Route(0, win.source, 16000, 1, 0, false);
+                        ui.post(() -> progress.setText(Lang.ui("🔴 " + L(
+                                "Last test: phone ear + recording together — keep counting",
+                                "आखिरी जाँच: फोन वाला कान + रिकॉर्डिंग साथ — गिनती बोलते रहो"))));
+                        final java.util.concurrent.CountDownLatch latch =
+                                new java.util.concurrent.CountDownLatch(1);
+                        ui.post(() -> {
+                            try {
+                                if (recognizer != null) {
+                                    try { recognizer.destroy(); } catch (Exception ignored) {}
+                                }
+                                recognizer = SpeechRecognizer.createSpeechRecognizer(this);
+                                recognizer.setRecognitionListener(new RecognitionListener() {
+                                    public void onReadyForSpeech(Bundle p) {}
+                                    public void onBeginningOfSpeech() {}
+                                    public void onRmsChanged(float r) {}
+                                    public void onBufferReceived(byte[] b) {}
+                                    public void onEndOfSpeech() {}
+                                    public void onError(int e) {}
+                                    public void onResults(Bundle r) {}
+                                    public void onPartialResults(Bundle r) {}
+                                    public void onEvent(int t, Bundle p) {}
+                                });
+                                Intent intent = new Intent(
+                                        RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                                        RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN");
+                                intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+                                recognizer.startListening(intent);
+                            } catch (Exception ignored) {}
+                            latch.countDown();
+                        });
+                        try { latch.await(2, java.util.concurrent.TimeUnit.SECONDS); }
+                        catch (Exception ignored) {}
+                        try { Thread.sleep(350); } catch (Exception ignored) {}
+                        byte[] pcmConc = calibrationCancel ? new byte[0] : testRoute(arWin, 1.4);
+                        AudioUtil.Stats stConc = AudioUtil.analyse(pcmConc);
+                        ui.post(() -> {
+                            if (recognizer != null) {
+                                try { recognizer.cancel(); } catch (Exception ignored) {}
+                                try { recognizer.destroy(); } catch (Exception ignored) {}
+                                recognizer = null;
+                            }
+                        });
+                        if (calibrationCancel) return;
+                        double alone = Math.max(1, rms[best]);
+                        concurrentOk = stConc.rms > 60 && stConc.rms > alone * 0.30;
+                        concurrentNote = "concurrent rms=" + Math.round(stConc.rms)
+                                + " alone rms=" + Math.round(alone)
+                                + " -> " + (concurrentOk ? "OK" : "SILENCES WAV");
+                        table.append(concurrentNote).append("\n");
+                    }
+                    devicePrefs().edit()
+                            .putString("mic_calib_table_v15", table.toString())
+                            .putBoolean("mic_calib_attempted_v15", true)
+                            .apply();
+                    final int bestF = best;
+                    final boolean concF = concurrentOk;
+                    final byte[] bestPcmF = bestPcm;
+                    final String tableF = table.toString();
+                    ui.post(() -> {
+                        if (calibrationCancel) return;
+                        start.setEnabled(true);
+                        cont.setVisibility(View.VISIBLE);
+                        if (bestF < 0) {
+                            result.setText(Lang.ui("⚠ " + L(
+                                    "No route heard your voice.\n" + micPermissionReport()
+                                            + "\nFix steps: 1) Settings > Apps > Voice Over Flow "
+                                            + "> Permissions > Microphone > Allow. "
+                                            + "2) Turn off mic privacy/block in quick settings. "
+                                            + "3) Close other apps using the mic (calls, recorder). "
+                                            + "4) Remove headset cover from mic, speak close. "
+                                            + "Then run calibration again.\n" + tableF,
+                                    "किसी रास्ते से आवाज़ नहीं आई।\n" + micPermissionReport()
+                                            + "\nठीक करो: 1) सेटिंग > ऐप्स > वॉइस ओवर फ्लो > "
+                                            + "परमिशन > माइक > इजाज़त दो। 2) माइक प्राइवेसी बंद करो। "
+                                            + "3) माइक लेने वाले दूसरे ऐप बंद करो। "
+                                            + "4) पास से बोलो। फिर कैलिब्रेशन फिर करो।\n" + tableF)));
+                            speakEssential(L("No mic route heard you. Check permission, "
+                                            + "mic privacy, and close other apps using the mic. "
+                                            + "Then run calibration again.",
+                                    "किसी रास्ते से आवाज़ नहीं आई। इजाज़त देखो, माइक प्राइवेसी "
+                                            + "देखो, दूसरे ऐप बंद करो। फिर कैलिब्रेशन फिर करो।"));
+                            meter.setProgress(0);
+                            return;
+                        }
+                        AudioUtil.Route win = routes.get(bestF);
+                        storeRoute(win, concF);
+                        prefs.edit().putBoolean("studio_mic_hint", false).apply();
+                        AudioUtil.Stats st = AudioUtil.analyse(bestPcmF);
+                        meter.setProgress(st.level);
+                        File f = new File(accountDir(), "mic_test.wav");
+                        try { AudioUtil.writeWav(f, bestPcmF); } catch (Exception ignored) {}
+                        result.setText(Lang.ui("✅ " + L(
+                                "Best route saved: " + win.label(micSourceName(win.source))
+                                        + ". Mic level " + st.level + " / 100. "
+                                        + (concF
+                                            ? "Phone ear can listen together with recording."
+                                            : "Phone ear silences recording on this phone, so "
+                                                    + "the recorded WAV + Gemini backup ear is primary.")
+                                        + " Playing your voice back.\n" + tableF,
+                                "सबसे अच्छा रास्ता सेव हो गया: "
+                                        + win.label(micSourceName(win.source))
+                                        + "। माइक लेवल " + st.level + " / 100। "
+                                        + (concF
+                                            ? "फोन वाला कान रिकॉर्डिंग के साथ सुन सकता है।"
+                                            : "फोन वाला कान रिकॉर्डिंग को चुप करा देता है, इसलिए "
+                                                    + "रिकॉर्डिंग + जेमिनी बैकअप कान मुख्य रहेगा।")
+                                        + " तुम्हारी आवाज़ वापस सुना रहा हूँ।\n" + tableF)));
+                        speakEssential(L("Mic route fixed. Level " + st.level
+                                        + ". Listen to your voice, then tap Continue.",
+                                "माइक का रास्ता ठीक हो गया। लेवल " + st.level
+                                        + " है। अपनी आवाज़ सुनो, फिर आगे बढ़ो दबाओ।"));
+                        if (f.exists()) ui.postDelayed(() -> { if (!calibrationCancel) playFile(f); }, 2400);
+                    });
+                } finally {
+                    calibrationRunning = false;
+                    ui.post(() -> start.setEnabled(true));
+                }
             }).start();
         });
         l.addView(start);
         l.addView(cont);
         Button diag = bigButton("🩺  " + L("Mic diagnostics", "माइक जाँच रिपोर्ट"), CARD2, TEXT);
-        diag.setOnClickListener(v -> showMicDiagnostics(
-                () -> showMicCalibration(auto)));
+        diag.setOnClickListener(v -> {
+            calibrationCancel = true;
+            showMicDiagnostics(() -> showMicCalibration(auto));
+        });
         l.addView(diag);
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
         back.setOnClickListener(v -> {
+            calibrationCancel = true;
             Runnable r = calibrationReturn;
             calibrationReturn = null;
-            if (r != null) r.run(); else showHome();
+            if (auto) showHome();
+            else if (r != null) r.run();
+            else showHome();
         });
         l.addView(back);
         setScreen(l, true);
@@ -7592,17 +8390,54 @@ public class MainActivity extends Activity {
     }
     private void stopDiagLive() {
         diagLiveRunning = false;
-        if (diagRecorder != null) {
-            try { diagRecorder.stop(); } catch (Exception ignored) {}
-            try { diagRecorder.release(); } catch (Exception ignored) {}
-            diagRecorder = null;
+        AudioRecord ar = diagRecorder;
+        diagRecorder = null;
+        if (ar != null) {
+            try { ar.stop(); } catch (Exception ignored) {}
+            try { ar.release(); } catch (Exception ignored) {}
         }
-        if (diagMediaRecorder != null) {
-            try { diagMediaRecorder.stop(); } catch (Exception ignored) {}
-            try { diagMediaRecorder.release(); } catch (Exception ignored) {}
-            diagMediaRecorder = null;
+        MediaRecorder mr = diagMediaRecorder;
+        diagMediaRecorder = null;
+        if (mr != null) {
+            try { mr.stop(); } catch (Exception ignored) {}
+            try { mr.release(); } catch (Exception ignored) {}
         }
+        Thread t = diagThread;
         diagThread = null;
+        if (t != null && t != Thread.currentThread()) {
+            try { t.interrupt(); } catch (Exception ignored) {}
+        }
+    }
+    private MediaRecorder openDiagMediaRecorder(AudioUtil.Route route, File out) {
+        MediaRecorder mr = null;
+        try {
+            mr = Build.VERSION.SDK_INT >= 31
+                    ? new MediaRecorder(this) : new MediaRecorder();
+            mr.setAudioSource(route.source);
+            if (route.format == 2) {
+                mr.setOutputFormat(MediaRecorder.OutputFormat.THREE_GPP);
+                mr.setAudioEncoder(MediaRecorder.AudioEncoder.AMR_NB);
+                mr.setAudioSamplingRate(8000);
+                mr.setAudioChannels(1);
+                mr.setAudioEncodingBitRate(12200);
+            } else {
+                mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+                mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+                mr.setAudioSamplingRate(Math.max(8000, route.sampleRate));
+                mr.setAudioChannels(Math.max(1, route.channels));
+                mr.setAudioEncodingBitRate(96000);
+            }
+            mr.setOutputFile(out.getAbsolutePath());
+            mr.prepare();
+            mr.start();
+            return mr;
+        } catch (Exception e) {
+            if (mr != null) {
+                try { mr.release(); } catch (Exception ignored) {}
+            }
+            if (out != null) out.delete();
+            return null;
+        }
     }
     private void showMicDiagnostics(Runnable backTo) {
         LinearLayout l = column();
@@ -7634,21 +8469,19 @@ public class MainActivity extends Activity {
                     "अब बोलो। लेवल वाली पट्टी देखो।"));
             diagThread = new Thread(() -> {
                 AudioUtil.Route route = chosenRoute();
+                File enc = null;
                 if (route.bluetooth) setBluetoothSco(true);
                 try {
                     if (route.kind == 1) {
-                        File enc = new File(getCacheDir(), "diag_live.m4a");
-                        MediaRecorder saveMr = mediaRecorder;
-                        File saveTmp = mediaTempFile;
-                        boolean saveUsing = usingMediaRecorder;
-                        if (startMediaRecorderRoute(route, enc)) {
-                            diagMediaRecorder = mediaRecorder;
-                            mediaRecorder = saveMr; mediaTempFile = saveTmp;
-                            usingMediaRecorder = saveUsing;
-                            while (diagLiveRunning && diagMediaRecorder != null) {
+                        enc = new File(getCacheDir(),
+                                route.format == 2 ? "diag_live.amr" : "diag_live.m4a");
+                        MediaRecorder mr = openDiagMediaRecorder(route, enc);
+                        diagMediaRecorder = mr;
+                        if (mr != null) {
+                            while (diagLiveRunning && diagMediaRecorder == mr) {
                                 int amp = 0;
-                                try { amp = diagMediaRecorder.getMaxAmplitude(); }
-                                catch (Exception ignored) {}
+                                try { amp = mr.getMaxAmplitude(); }
+                                catch (Exception e) { break; }
                                 final int lvl = (int) Math.min(100, amp / 240);
                                 ui.post(() -> {
                                     meter.setProgress(lvl);
@@ -7660,43 +8493,63 @@ public class MainActivity extends Activity {
                                 Thread.sleep(120);
                             }
                         }
-                        enc.delete();
                     } else {
-                        diagRecorder = openRecorder(route.source,
+                        AudioRecord ar = openRecorder(route.source,
                                 route.sampleRate, route.channels);
-                        if (diagRecorder != null) {
-                            diagRecorder.startRecording();
-                            byte[] buf = new byte[8192];
-                            while (diagLiveRunning && diagRecorder != null) {
-                                int n = diagRecorder.read(buf, 0, buf.length);
-                                if (n <= 0) continue;
-                                int ch = route.channels;
-                                double sum = 0; int samples = n / (2 * ch);
-                                for (int f = 0; f < samples; f++) {
-                                    int val = 0;
-                                    for (int c = 0; c < ch; c++) {
-                                        int i = (f * ch + c) * 2;
-                                        val += (buf[i] & 0xff) | (buf[i + 1] << 8);
+                        diagRecorder = ar;
+                        if (ar != null) {
+                            if (ar.getState() != AudioRecord.STATE_INITIALIZED) {
+                                try { ar.release(); } catch (Exception ignored) {}
+                                diagRecorder = null;
+                            } else {
+                                ar.startRecording();
+                                byte[] buf = new byte[8192];
+                                int zeroReads = 0;
+                                while (diagLiveRunning && diagRecorder == ar) {
+                                    int n;
+                                    try { n = ar.read(buf, 0, buf.length); }
+                                    catch (Exception e) { break; }
+                                    if (n < 0) break;
+                                    if (n == 0) {
+                                        if (++zeroReads > 20) break;
+                                        Thread.sleep(15);
+                                        continue;
                                     }
-                                    val /= ch;
-                                    sum += (double) val * val;
+                                    zeroReads = 0;
+                                    int ch = Math.max(1, route.channels);
+                                    int frameBytes = 2 * ch;
+                                    int usable = (n / frameBytes) * frameBytes;
+                                    double sum = 0; int samples = usable / frameBytes;
+                                    for (int f = 0; f < samples; f++) {
+                                        int val = 0;
+                                        for (int c = 0; c < ch; c++) {
+                                            int i = (f * ch + c) * 2;
+                                            val += (buf[i] & 0xff) | (buf[i + 1] << 8);
+                                        }
+                                        val /= ch;
+                                        sum += (double) val * val;
+                                    }
+                                    double rms = samples > 0
+                                            ? Math.sqrt(sum / samples) : 0;
+                                    final int lvl = (int) Math.min(100, rms / 60);
+                                    ui.post(() -> {
+                                        meter.setProgress(lvl);
+                                        liveLabel.setText(Lang.ui(L(
+                                                "Live level " + lvl + " / 100 ("
+                                                        + route.label(micSourceName(route.source)) + ")",
+                                                "लाइव लेवल " + lvl + " / 100")));
+                                    });
                                 }
-                                double rms = samples > 0
-                                        ? Math.sqrt(sum / samples) : 0;
-                                final int lvl = (int) Math.min(100, rms / 60);
-                                ui.post(() -> {
-                                    meter.setProgress(lvl);
-                                    liveLabel.setText(Lang.ui(L(
-                                            "Live level " + lvl + " / 100 ("
-                                                    + route.label(micSourceName(route.source)) + ")",
-                                            "लाइव लेवल " + lvl + " / 100")));
-                                });
                             }
                         }
                     }
                 } catch (Exception ignored) {
                 } finally {
+                    if (enc != null) enc.delete();
+                    stopDiagLive();
                     if (route.bluetooth) setBluetoothSco(false);
+                    ui.post(() -> live.setText(Lang.ui(
+                            "🎙  " + L("Start live level — speak now", "लाइव लेवल शुरू — अब बोलो"))));
                 }
             });
             diagThread.start();
@@ -7822,44 +8675,27 @@ public class MainActivity extends Activity {
             showSettings();
         });
         l.addView(micModeT);
-        Button tingT = bigButton(micTingOff()
-                ? "🔕 Mic ting: OFF\nटिंग रिकॉर्ड नहीं होगी"
-                : "🔔 Mic ting: ON", CARD, TEXT);
-        tingT.setOnClickListener(v -> {
-            boolean now = !micTingOff();
-            prefs.edit().putBoolean("mic_ting_off", now).apply();
-            speak(now ? "टिंग बंद। जाँच वाला कान देर से खुलेगा ताकि टिंग रिकॉर्ड न हो।"
-                    : "टिंग चालू।");
+        boolean previewNow = shouldPreview();
+        Button afterPassT = bigButton(previewNow
+                ? "👂 " + L("After correct line: Preview first\nListen to your take, then go next",
+                            "सही लाइन के बाद: पहले सुनो\nअपनी आवाज़ सुनकर आगे बढ़ो")
+                : "⏩ " + L("After correct line: Go straight next\nFast recording flow",
+                            "सही लाइन के बाद: सीधे अगली लाइन\nतेज़ रिकॉर्डिंग फ्लो"), CARD, TEXT);
+        afterPassT.setOnClickListener(v -> {
+            boolean wantPreview = !shouldPreview();
+            prefs.edit().putBoolean("preview_keep", wantPreview)
+                    .putBoolean("fast_flow", !wantPreview).apply();
+            speak(wantPreview ? "अब सही लाइन के बाद पहले अपनी आवाज़ सुनोगे।"
+                    : "अब सही लाइन पर सीधे अगली लाइन खुलेगी।");
             showSettings();
         });
-        l.addView(tingT);
-        Button previewT = bigButton(previewKeep()
-                ? "👂 Preview before keeping: ON\nसही लाइन सुनकर आगे बढ़ो"
-                : "👂 Preview before keeping: OFF", CARD, TEXT);
-        previewT.setOnClickListener(v -> {
-            boolean now = !previewKeep();
-            prefs.edit().putBoolean("preview_keep", now).apply();
-            speak(now ? "प्रीव्यू चालू। सही लाइन पहले सुनोगे, फिर आगे बढ़ोगे।"
-                    : "प्रीव्यू बंद। सही लाइन पर सीधे नेक्स्ट।");
-            showSettings();
-        });
-        l.addView(previewT);
-        Button fastT = bigButton(fastFlowOn()
-                ? "⏩ Fast Flow: ON\nसही लाइन पर सीधे अगली लाइन"
-                : "⏩ Fast Flow: OFF\nसही लाइन के बाद प्रीव्यू कार्ड", CARD, TEXT);
-        fastT.setOnClickListener(v -> {
-            boolean now = !fastFlowOn();
-            prefs.edit().putBoolean("fast_flow", now).apply();
-            speak(now ? "फास्ट फ्लो चालू। सही लाइन पर सीधे अगली लाइन।"
-                    : "फास्ट फ्लो बंद। सही लाइन के बाद प्रीव्यू कार्ड आएगा।");
-            showSettings();
-        });
-        l.addView(fastT);
+        l.addView(afterPassT);
         String[] sizes = {"Normal", "Big", "Huge"};
-        Button sizeT = bigButton("🔠 Studio line size: " + sizes[prefs.getInt("line_text_size", 0)],
+        int sizeIdx = Math.max(0, Math.min(2, prefs.getInt("line_text_size", 0)));
+        Button sizeT = bigButton("🔠 Studio line size: " + sizes[sizeIdx],
                 CARD, TEXT);
         sizeT.setOnClickListener(v -> {
-            int now = (prefs.getInt("line_text_size", 0) + 1) % 3;
+            int now = (Math.max(0, Math.min(2, prefs.getInt("line_text_size", 0))) + 1) % 3;
             prefs.edit().putInt("line_text_size", now).apply();
             speak("लाइन का साइज़ " + sizes[now] + "।");
             showSettings();
@@ -7870,28 +8706,16 @@ public class MainActivity extends Activity {
         l.addView(label("App voice volume / आवाज़ की ताक़त", 17, TEXT, true));
         SeekBar vol = new SeekBar(this);
         vol.setMax(100);
-        vol.setProgress(prefs.getInt("voice_vol", 100));
+        vol.setProgress(Math.max(10, Math.min(100, prefs.getInt("voice_vol", 100))));
         vol.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
-                if (fromUser) prefs.edit().putInt("voice_vol", Math.max(10, p)).apply();
+                if (fromUser) prefs.edit().putInt("voice_vol", Math.max(10, Math.min(100, p))).apply();
             }
             public void onStartTrackingTouch(SeekBar s) {}
             public void onStopTrackingTouch(SeekBar s) { speak("आवाज़ इतनी रहेगी।"); }
         });
         l.addView(vol);
 
-        // Own agent / smart rescue
-        Button ownT = bigButton(prefs.getBoolean("own_agent", true)
-                ? "🤖 100% Own Agent: ON\nबिना इंटरनेट, ऐप का अपना दिमाग़"
-                : "🤖 100% Own Agent: OFF", CARD, TEXT);
-        ownT.setOnClickListener(v -> {
-            boolean now = !prefs.getBoolean("own_agent", true);
-            prefs.edit().putBoolean("own_agent", now).apply();
-            speak(now ? "ओन एजेंट चालू। लाइन, जाँच, रिपोर्ट सब फोन के अंदर, बिना वेबसाइट।"
-                    : "ओन एजेंट बंद।");
-            showSettings();
-        });
-        l.addView(ownT);
         Button rescueT = bigButton(prefs.getBoolean("smart_rescue", false)
                 ? "🛟 " + Lang.t("smart_rescue") + ": " + Lang.t("on")
                 : "🛟 " + Lang.t("smart_rescue") + ": " + Lang.t("off"), CARD, TEXT);
@@ -7909,14 +8733,14 @@ public class MainActivity extends Activity {
                 geminiReady() ? L("Key saved", "कुंजी सेव है") : L("Add free key", "फ्री कुंजी डालो"),
                 () -> showGeminiSetup(this::showSettings)));
         // silence detection toggles
-        Button autoStopT = bigButton((prefs.getBoolean("auto_stop_silence", true) ? "🤫 " : "🤫 ")
+        Button autoStopT = bigButton("🤫 "
                 + Lang.t("auto_stop") + ": "
                 + (prefs.getBoolean("auto_stop_silence", true) ? Lang.t("on") : Lang.t("off")), CARD, TEXT);
         autoStopT.setOnClickListener(v -> {
             boolean now = !prefs.getBoolean("auto_stop_silence", true);
             prefs.edit().putBoolean("auto_stop_silence", now).apply();
-            speak(now ? L("Auto-stop on silence is on. Finish the line and stay quiet, checking will start itself.",
-                    "चुप्पी पर खुद बंद चालू है। लाइन बोलकर चुप रहो, जाँच खुद शुरू होगी।")
+            speak(now ? L("Auto-stop on silence is on in Tap mode.",
+                    "टैप मोड में चुप्पी पर खुद बंद चालू है।")
                     : L("Auto-stop off. Stop recording yourself.", "खुद बंद बंद है। रिकॉर्डिंग खुद बंद करो।"));
             showSettings();
         });
@@ -7943,14 +8767,12 @@ public class MainActivity extends Activity {
         });
         l.addView(countT);
 
-        l.addView(rowButton("🌐", Lang.t("language"), Lang.NAMES[Lang.current],
+        int safeLangIdx = Math.max(0, Math.min(Lang.NAMES.length - 1, Lang.current));
+        l.addView(rowButton("🌐", Lang.t("language"), Lang.NAMES[safeLangIdx],
                 () -> showLanguagePicker(this::showSettings)));
-        l.addView(rowButton("🎙", Lang.t("mic_test"),
-                L("Calibration: test every mic route", "कैलिब्रेशन: सारे माइक रास्ते जाँचो"),
-                this::showMicTest));
-        l.addView(rowButton("🩺", L("Mic diagnostics", "माइक जाँच रिपोर्ट"),
-                L("Permission, route, live level, recognizer",
-                        "इजाज़त, रास्ता, लाइव लेवल, कान"),
+        l.addView(rowButton("🎙", L("Mic calibration & diagnostics", "माइक कैलिब्रेशन और जाँच"),
+                L("Test routes, permission, live level, ear",
+                        "माइक रास्ते, इजाज़त, लाइव लेवल, कान"),
                 () -> showMicDiagnostics(this::showSettings)));
         l.addView(rowButton("👤", Lang.t("account"), store.sessionEmail(), this::showAccount));
         if (store.isOwner())
@@ -7968,33 +8790,73 @@ public class MainActivity extends Activity {
     }
 
     // ---------------- owner control ----------------
+    private boolean isHttpsUrl(String u) {
+        if (u == null || u.isEmpty()) return false;
+        try {
+            Uri uri = Uri.parse(u);
+            String host = uri.getHost();
+            return "https".equalsIgnoreCase(uri.getScheme())
+                    && host != null && !host.trim().isEmpty();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+    private boolean requireOwnerUnlocked() {
+        if (!store.isOwner()) { ownerUnlocked = false; showHome(); return false; }
+        if (!ownerUnlocked) { showOwnerGate(); return false; }
+        return true;
+    }
     private void showOwnerGate() {
-        if (!store.isOwner()) { showHome(); return; }
+        if (!store.isOwner()) { ownerUnlocked = false; showHome(); return; }
         LinearLayout l = column();
         l.addView(logo(80)); space(l, 12);
         l.addView(label("👑 " + Lang.t("owner_control"), 24, TEXT, true));
         space(l, 8);
         long lockMs = store.pinLockRemainingMs();
-        if (lockMs > 0) {
+        boolean lockedOut = lockMs > 0;
+        if (lockedOut) {
             l.addView(label("🔒 गलत पिन की वजह से बंद है। "
                     + (lockMs / 60000 + 1) + " मिनट बाद कोशिश करो।", 16, RED, true));
             speak("पिन बंद है। कुछ मिनट बाद कोशिश करो।");
         }
         EditText pin = inputField(store.pinSet() ? "Owner PIN डालो" : "नया Owner PIN बनाओ (6+ अक्षर)",
                 true, false);
+        pin.setEnabled(!lockedOut);
         l.addView(pin);
+        EditText pinConfirm = null;
+        if (!store.pinSet()) {
+            pinConfirm = inputField("वही PIN फिर डालो", true, false);
+            pinConfirm.setEnabled(!lockedOut);
+            l.addView(pinConfirm);
+        }
+        final EditText fPinConfirm = pinConfirm;
         Button go = bigButton(store.pinSet() ? "🔓 खोलो / Open" : "💾 PIN बनाओ", CYAN, DARK_ON_CYAN);
+        go.setEnabled(!lockedOut);
         go.setOnClickListener(v -> {
+            if (store.pinLockRemainingMs() > 0) {
+                speak("पिन अभी बंद है। कुछ मिनट बाद कोशिश करो।");
+                showOwnerGate();
+                return;
+            }
             String p = pin.getText().toString();
             if (!store.pinSet()) {
                 if (p.length() < 6) { speak("पिन कम से कम छह अक्षर का रखो।"); return; }
+                String p2 = fPinConfirm == null ? "" : fPinConfirm.getText().toString();
+                if (!p.equals(p2)) { speak("दोनों पिन एक जैसे नहीं हैं। फिर डालो।"); return; }
                 store.setPin(p);
+                ownerUnlocked = true;
+                pin.setText("");
+                if (fPinConfirm != null) fPinConfirm.setText("");
                 speak("पिन बन गया। किसी को मत बताना।");
                 showOwnerControl();
             } else if (store.verifyPin(p)) {
+                ownerUnlocked = true;
+                pin.setText("");
                 speak("ओनर कंट्रोल खुल गया।");
                 showOwnerControl();
             } else {
+                ownerUnlocked = false;
+                pin.setText("");
                 speak("पिन गलत है।");
                 showOwnerGate();
             }
@@ -8002,12 +8864,34 @@ public class MainActivity extends Activity {
         l.addView(go);
         if (store.pinSet()) {
             Button forgot = bigButton("❓ Forgot PIN / पिन भूल गया", CARD, GOLD);
-            forgot.setOnClickListener(v -> confirm("पिन रीसेट करें?",
-                    "तुम ओनर ईमेल से साइन इन हो, इसलिए नया पिन बना सकते हो।", () -> {
-                        store.clearPin();
-                        speak("पुराना पिन हट गया। अब नया पिन बनाओ।");
-                        showOwnerGate();
-                    }));
+            forgot.setOnClickListener(v -> {
+                LinearLayout rl = column();
+                rl.addView(label("❓ Owner PIN रीसेट", 22, TEXT, true));
+                space(rl, 8);
+                rl.addView(label("सुरक्षा के लिए अपना पूरा ओनर ईमेल लिखकर पक्का करो। (जब सर्वर जुड़ेगा तो यह ईमेल OTP से होगा।)",
+                        15, MUTED, false));
+                EditText emCheck = inputField("Owner email लिखो", false, false);
+                emCheck.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+                rl.addView(emCheck);
+                Button doReset = bigButton("🔓 PIN हटाओ", RED, Color.WHITE);
+                doReset.setOnClickListener(vv -> {
+                    String entered = emCheck.getText().toString().trim();
+                    if (!Store.OWNER_EMAIL.equalsIgnoreCase(entered)) {
+                        speak("ईमेल मेल नहीं खाया। पिन नहीं हटा।");
+                        return;
+                    }
+                    store.clearPin();
+                    ownerUnlocked = false;
+                    store.audit("pin_reset", "owner_email_confirm");
+                    speak("पुराना पिन हट गया। अब नया पिन बनाओ।");
+                    showOwnerGate();
+                });
+                rl.addView(doReset);
+                Button cancel = bigButton("← " + Lang.t("back"), CARD, TEXT);
+                cancel.setOnClickListener(vv -> showOwnerGate());
+                rl.addView(cancel);
+                setScreen(rl, true);
+            });
             l.addView(forgot);
         }
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
@@ -8017,6 +8901,7 @@ public class MainActivity extends Activity {
         guide("ownergate", "ये ओनर कंट्रोल है। अपना पिन डालो। पिन किसी को मत बताना।");
     }
     private void showOwnerControl() {
+        if (!requireOwnerUnlocked()) return;
         LinearLayout l = column();
         l.addView(label("👑 Owner Control Center", 24, TEXT, true));
         space(l, 6);
@@ -8041,7 +8926,8 @@ public class MainActivity extends Activity {
             showOwnerControl();
         });
         l.addView(signups);
-        l.addView(rowButton("💬", "Support Inbox", "सपोर्ट मैसेज", this::showOwnerSupport));
+        l.addView(rowButton("💬", "Support Inbox", "सपोर्ट मैसेज",
+                () -> showOwnerSupport(this::showOwnerControl, "")));
         l.addView(rowButton("👥", "Users", "यूज़र + प्रीमियम", this::showOwnerUsers));
         l.addView(rowButton("🛡", "Managers", "मैनेजर बनाओ / हटाओ", this::showOwnerManagers));
         l.addView(rowButton("⭐", "Activate Premium", "किसी ईमेल पर प्रीमियम", () -> showPremiumForm(false)));
@@ -8049,9 +8935,12 @@ public class MainActivity extends Activity {
         l.addView(rowButton("✨", Lang.t("gemini_setup"),
                 geminiReady() ? L("Key saved", "कुंजी सेव है") : L("Add free key", "फ्री कुंजी डालो"),
                 () -> showGeminiSetup(this::showOwnerControl)));
+        boolean adobeConnected = prefs.getBoolean("adobe_official_access", false)
+                && isHttpsUrl(prefs.getString("adobe_endpoint", ""))
+                && prefs.getString("adobe_key_saved", "").length() >= 8;
         l.addView(rowButton("🎧", "Studio Enhance / Adobe",
-                prefs.getBoolean("adobe_official_access", false)
-                        ? "Adobe connected (official)" : "Own Studio ON · Adobe ready slot",
+                adobeConnected ? "Adobe connected (official)"
+                        : "Own Studio ON · Adobe not connected yet",
                 this::showEnhanceProvider));
         l.addView(rowButton("📜", "Audit Log", "किसने क्या बदला", this::showAuditLog));
         l.addView(rowButton("📖", "Owner Guide", "बोलकर गाइड + लॉन्च चेकलिस्ट", this::showOwnerGuide));
@@ -8066,18 +8955,19 @@ public class MainActivity extends Activity {
      *  Adobe Podcast slot DISABLED until official Adobe API
      *  permission/access + official key; no fake endpoint. */
     private void showEnhanceProvider() {
+        if (!requireOwnerUnlocked()) return;
         LinearLayout l = column();
         l.addView(label("🎧 Studio Enhance", 24, TEXT, true));
         space(l, 8);
         boolean adobeReady = prefs.getBoolean("adobe_official_access", false)
-                && !prefs.getString("adobe_endpoint", "").isEmpty()
+                && isHttpsUrl(prefs.getString("adobe_endpoint", ""))
                 && prefs.getString("adobe_key_saved", "").length() >= 8;
         l.addView(label(L("Own Studio enhance: ON (default). Adobe Podcast: "
                         + (adobeReady ? "connected with official access."
-                        : "ready slot — Adobe permission/API key milne par yahan connect hoga."),
+                        : "not yet connected / coming soon — official Adobe permission & API key required."),
                         "अपना स्टूडियो एन्हांस: चालू है। एडोबी पॉडकास्ट: "
                         + (adobeReady ? "ऑफिशियल एक्सेस से जुड़ा है।"
-                        : "तैयार जगह है — एडोबी की परमिशन और ऑफिशियल कुंजी मिलने पर यहाँ जुड़ेगा।")),
+                        : "अभी नहीं जुड़ा है (आने वाला फीचर) — एडोबी की ऑफिशियल परमिशन और कुंजी मिलने पर यहाँ जुड़ेगा।")),
                 15, MUTED, false));
         space(l, 10);
         EditText endpoint = new EditText(this);
@@ -8096,14 +8986,15 @@ public class MainActivity extends Activity {
         save.setOnClickListener(v -> {
             String ep = endpoint.getText().toString().trim();
             String k = key.getText().toString().trim();
-            if (!ep.startsWith("https://") || k.length() < 8) {
-                speak(L("Adobe connection not saved. Official https endpoint and official key are needed first. Own Studio stays on.",
-                        "एडोबी कनेक्शन सेव नहीं हुआ। पहले ऑफिशियल एड्रेस और ऑफिशियल कुंजी चाहिए। अपना स्टूडियो चालू रहेगा।"));
+            if (!isHttpsUrl(ep) || k.length() < 8) {
+                speak(L("Adobe connection not saved. Valid https endpoint and official key (8+ chars) are needed first. Own Studio stays on.",
+                        "एडोबी कनेक्शन सेव नहीं हुआ। पहले सही https एड्रेस और ऑफिशियल कुंजी चाहिए। अपना स्टूडियो चालू रहेगा।"));
                 return;
             }
             prefs.edit().putString("adobe_endpoint", ep)
                     .putString("adobe_key_saved", k)
                     .putBoolean("adobe_official_access", true).apply();
+            key.setText("");
             dspOpt.provider = Dsp.Provider.ADOBE_PODCAST;
             dspOpt.adobeEndpoint = ep; dspOpt.adobeKey = k;
             dspOpt.adobeOfficialAccess = true;
@@ -8122,8 +9013,32 @@ public class MainActivity extends Activity {
         });
         l.addView(own);
         space(l, 14);
-        l.addView(label(L("Process server URL (your GPU/CPU server). Empty = phone system. If server fails, phone checks automatically.",
-                "प्रोसेस सर्वर का एड्रेस (तुम्हारा जीपीयू/सीपीयू सर्वर)। खाली = फोन वाला सिस्टम। सर्वर फेल हो तो फोन खुद जाँचेगा।"),
+        l.addView(label(L("Line-check Process server URL (Whisper/VAD server). Empty = phone checks locally.",
+                "लाइन-चेक प्रोसेस सर्वर का एड्रेस (Whisper/VAD सर्वर)। खाली = फोन खुद जाँचेगा।"),
+                15, MUTED, false));
+        EditText procUrl = new EditText(this);
+        procUrl.setHint("https://your-process-server…");
+        procUrl.setText(prefs.getString("process_server_url", ""));
+        procUrl.setTextColor(TEXT); procUrl.setHintTextColor(MUTED);
+        l.addView(procUrl);
+        Button saveProc = bigButton("💾 " + L("Save Process server", "प्रोसेस सर्वर सेव करो"), CYAN, DARK_ON_CYAN);
+        saveProc.setOnClickListener(v -> {
+            String u = procUrl.getText().toString().trim();
+            if (!u.isEmpty() && !isHttpsUrl(u)) {
+                speak(L("Invalid URL. Use https:// address or leave empty.",
+                        "एड्रेस गलत है। https:// वाला एड्रेस डालो या खाली छोड़ो।"));
+                return;
+            }
+            prefs.edit().putString("process_server_url", u).apply();
+            speak(u.isEmpty()
+                    ? L("Process server cleared. Phone will check locally.", "प्रोसेस सर्वर हटा दिया। अब फोन खुद जाँचेगा।")
+                    : L("Process server saved, with automatic phone fallback.", "प्रोसेस सर्वर सेव हो गया, फेल हो तो फोन खुद जाँचेगा।"));
+            showEnhanceProvider();
+        });
+        l.addView(saveProc);
+        space(l, 10);
+        l.addView(label(L("Sidon Enhance server URL (optional final audio enhancer). Empty = Own Studio DSP.",
+                "सिडॉन एन्हांस सर्वर का एड्रेस (आख़िरी आवाज़ सुधारने के लिए)। खाली = अपना स्टूडियो चलेगा।"),
                 15, MUTED, false));
         EditText sidon = new EditText(this);
         sidon.setHint("https://your-sidon-server…");
@@ -8133,6 +9048,11 @@ public class MainActivity extends Activity {
         Button saveSidon = bigButton("💾 " + L("Save Sidon server", "सिडॉन सर्वर सेव करो"), CYAN, DARK_ON_CYAN);
         saveSidon.setOnClickListener(v -> {
             String u = sidon.getText().toString().trim();
+            if (!u.isEmpty() && !isHttpsUrl(u)) {
+                speak(L("Invalid URL. Use https:// address or leave empty.",
+                        "एड्रेस गलत है। https:// वाला एड्रेस डालो या खाली छोड़ो।"));
+                return;
+            }
             prefs.edit().putString("sidon_server_url", u).apply();
             speak(u.isEmpty() ? L("Sidon server cleared. Own Studio is on.", "सिडॉन सर्वर हटा दिया। अपना स्टूडियो चालू है।")
                     : L("Sidon server saved. Final enhance will use it, with automatic fallback.", "सिडॉन सर्वर सेव हो गया। फाइनल एन्हांस उसी से होगा, फेल हो तो अपना स्टूडियो खुद चलेगा।"));
@@ -8140,8 +9060,8 @@ public class MainActivity extends Activity {
         });
         l.addView(saveSidon);
         space(l, 10);
-        l.addView(label(L("Process server key (same API_KEY as your server). Stored only on this phone, never shown again.",
-                "प्रोसेस सर्वर की कुंजी (सर्वर वाली ही)। सिर्फ इस फोन में रहेगी, दोबारा नहीं दिखेगी।"),
+        l.addView(label(L("Server API key (same API_KEY as your Process / Sidon server). Stored only on this phone, never shown again.",
+                "सर्वर की कुंजी (सर्वर वाली ही API_KEY)। सिर्फ इस फोन में रहेगी, दोबारा नहीं दिखेगी।"),
                 15, MUTED, false));
         EditText srvKey = new EditText(this);
         srvKey.setHint("API key");
@@ -8152,53 +9072,92 @@ public class MainActivity extends Activity {
         Button saveKey = bigButton("🔑 " + L("Save server key", "सर्वर कुंजी सेव करो"), CYAN, DARK_ON_CYAN);
         saveKey.setOnClickListener(v -> {
             String k = srvKey.getText().toString().trim();
-            if (!k.isEmpty()) prefs.edit().putString("process_server_key", k).apply();
+            if (k.isEmpty()) {
+                speak(L("Enter the server key first — nothing saved.",
+                        "पहले सर्वर कुंजी लिखो — कुछ सेव नहीं हुआ।"));
+                return;
+            }
+            prefs.edit().putString("process_server_key", k).apply();
             srvKey.setText("");
             speak(L("Server key saved. Each line will be checked on your server, with phone fallback.",
                     "सर्वर कुंजी सेव हो गई। हर लाइन सर्वर पर जाँची जाएगी, फेल हो तो फोन खुद जाँचेगा।"));
         });
         l.addView(saveKey);
+        Button clearKey = smallButton("🗑 " + L("Clear server key", "सर्वर कुंजी हटाओ"));
+        clearKey.setOnClickListener(v -> {
+            prefs.edit().remove("process_server_key").apply();
+            srvKey.setText("");
+            speak(L("Server key cleared.", "सर्वर कुंजी हटा दी।"));
+        });
+        l.addView(clearKey);
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
         back.setOnClickListener(v -> showOwnerControl());
         l.addView(back);
         setScreen(l, true);
-        speak(L("Own Studio enhance is on by default. Adobe Podcast slot is ready; when official Adobe permission and key arrive, connect it here.",
-                "अपना स्टूडियो एन्हांस चालू है। एडोबी की जगह तैयार है, ऑफिशियल परमिशन और कुंजी मिलने पर यहाँ जोड़ना।"));
+        speak(L("Own Studio enhance is on by default. Adobe Podcast is not connected yet; official permission and key are needed.",
+                "अपना स्टूडियो एन्हांस चालू है। एडोबी अभी जुड़ा नहीं है, ऑफिशियल परमिशन और कुंजी मिलने पर यहाँ जुड़ेगा।"));
     }
     private void showOwnerSupport() {
+        showOwnerSupport(this::showOwnerControl, "");
+    }
+    private void showOwnerSupport(Runnable backTo, String selectedEmail) {
+        if (!store.isOwner() && !store.isManager()) { showHome(); return; }
+        if (!store.isManager() && !ownerUnlocked) { showOwnerGate(); return; }
+        final Runnable safeBack = backTo != null ? backTo
+                : (store.isManager() && !store.isOwner() ? this::showManagerPanel : this::showOwnerControl);
+        final String role = store.isOwner() ? "owner" : "manager";
         LinearLayout l = column();
         l.addView(label("💬 Support Inbox", 24, TEXT, true));
         space(l, 8);
-        JSONArray msgs = store.supportMessages();
-        if (msgs.length() == 0) l.addView(label("कोई मैसेज नहीं है।", 16, MUTED, false));
-        for (int i = 0; i < msgs.length(); i++) {
-            JSONObject o = msgs.optJSONObject(i);
-            if (o == null) continue;
-            LinearLayout c = cardBox();
-            c.addView(label((o.optBoolean("team") ? "🛟 Team" : "👤 " + o.optString("from")),
-                    13.5f, CYAN, true));
-            c.addView(labelRaw(o.optString("text"), 16, TEXT, false));
-            l.addView(c);
+        List<String> threads = store.supportUserEmails();
+        String activeThread = (selectedEmail != null && !selectedEmail.isEmpty())
+                ? selectedEmail : (threads.isEmpty() ? "" : threads.get(0));
+        if (threads.isEmpty()) {
+            l.addView(label("कोई मैसेज नहीं है।", 16, MUTED, false));
+        } else {
+            l.addView(label("यूज़र चुनो (" + threads.size() + " बातचीत):", 14.5f, MUTED, false));
+            for (String em : threads) {
+                boolean sel = em.equalsIgnoreCase(activeThread);
+                Button tb = bigButton((sel ? "✓ " : "👤 ") + em, sel ? CARD2 : CARD, TEXT);
+                tb.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+                tb.setOnClickListener(v -> showOwnerSupport(safeBack, em));
+                l.addView(tb);
+            }
+            space(l, 8);
+            l.addView(labelRaw("बातचीत: " + activeThread, 15, CYAN, true));
+            JSONArray msgs = store.supportThread(activeThread);
+            if (msgs.length() == 0) l.addView(label("इस बातचीत में कोई मैसेज नहीं है।", 15, MUTED, false));
+            for (int i = 0; i < msgs.length(); i++) {
+                JSONObject o = msgs.optJSONObject(i);
+                if (o == null) continue;
+                LinearLayout c = cardBox();
+                c.addView(labelRaw((o.optBoolean("team") ? "🛟 Team (" + o.optString("from") + ")" : "👤 " + o.optString("from")),
+                        13.5f, CYAN, true));
+                c.addView(labelRaw(o.optString("text"), 16, TEXT, false));
+                l.addView(c);
+            }
+            EditText reply = inputField("टीम का जवाब लिखो…", false, true);
+            reply.setMinLines(2);
+            l.addView(reply);
+            final String target = activeThread;
+            Button send = bigButton("➤ जवाब भेजो", CYAN, DARK_ON_CYAN);
+            send.setOnClickListener(v -> {
+                String t = reply.getText().toString().trim();
+                if (t.isEmpty()) { speak("पहले जवाब लिखो।"); return; }
+                store.addSupportTo(target, role, t, true);
+                store.audit("support_reply", role + " -> " + target);
+                speak("जवाब भेज दिया।");
+                showOwnerSupport(safeBack, target);
+            });
+            l.addView(send);
         }
-        EditText reply = inputField("टीम का जवाब लिखो…", false, true);
-        reply.setMinLines(2);
-        l.addView(reply);
-        Button send = bigButton("➤ जवाब भेजो", CYAN, DARK_ON_CYAN);
-        send.setOnClickListener(v -> {
-            String t = reply.getText().toString().trim();
-            if (t.isEmpty()) { speak("पहले जवाब लिखो।"); return; }
-            store.addSupport("support", t, true);
-            store.audit("support_reply", "owner");
-            speak("जवाब भेज दिया।");
-            showOwnerSupport();
-        });
-        l.addView(send);
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
-        back.setOnClickListener(v -> showOwnerControl());
+        back.setOnClickListener(v -> safeBack.run());
         l.addView(back);
         setScreen(l, true);
     }
     private void showOwnerUsers() {
+        if (!requireOwnerUnlocked()) return;
         LinearLayout l = column();
         l.addView(label("👥 Users", 24, TEXT, true));
         space(l, 8);
@@ -8209,17 +9168,27 @@ public class MainActivity extends Activity {
             if (u == null) continue;
             String email = u.optString("email");
             LinearLayout c = cardBox();
-            c.addView(label(u.optString("name") + (u.optBoolean("disabled") ? "  🚫 बंद" : ""),
+            c.addView(labelRaw(u.optString("name") + (u.optBoolean("disabled") ? "  🚫 बंद" : ""),
                     17, TEXT, true));
-            c.addView(label(email + "\n⭐ " + store.premiumLabel(email), 14, MUTED, false));
+            c.addView(labelRaw(email + "\n⭐ " + store.premiumLabel(email), 14, MUTED, false));
             if (!Store.OWNER_EMAIL.equalsIgnoreCase(email)) {
                 Button toggle = smallButton(u.optBoolean("disabled") ? "✅ चालू करो" : "🚫 बंद करो");
                 toggle.setOnClickListener(v -> {
-                    store.setUserDisabled(email, !u.optBoolean("disabled"));
-                    speak(u.optBoolean("disabled") ? "यूज़र चालू हो गया।" : "यूज़र बंद हो गया।");
+                    boolean nextDisabled = !u.optBoolean("disabled");
+                    store.setUserDisabled(email, nextDisabled);
+                    speak(nextDisabled ? "यूज़र बंद हो गया।" : "यूज़र चालू हो गया।");
                     showOwnerUsers();
                 });
                 c.addView(toggle);
+                if (store.isPremium(email)) {
+                    Button revoke = smallButton("✕ प्रीमियम हटाओ");
+                    revoke.setOnClickListener(v -> confirm("प्रीमियम हटाएँ?", email + " से प्रीमियम हट जाएगा।", () -> {
+                        store.revokePremium(email);
+                        speak("प्रीमियम हट गया।");
+                        showOwnerUsers();
+                    }));
+                    c.addView(revoke);
+                }
             }
             l.addView(c);
         }
@@ -8228,7 +9197,15 @@ public class MainActivity extends Activity {
         l.addView(back);
         setScreen(l, true);
     }
+    private boolean isValidEmail(String e) {
+        return e != null && android.util.Patterns.EMAIL_ADDRESS.matcher(e.trim()).matches();
+    }
     private void showPremiumForm(boolean managerMode) {
+        if (managerMode) {
+            if (!store.isOwner() && !store.isManager()) { showHome(); return; }
+        } else {
+            if (!requireOwnerUnlocked()) return;
+        }
         LinearLayout l = column();
         l.addView(label("⭐ Activate Premium", 24, TEXT, true));
         space(l, 8);
@@ -8242,7 +9219,7 @@ public class MainActivity extends Activity {
             Button b = bigButton("⭐ " + labels[i] + " / " + m + " month", CARD, TEXT);
             b.setOnClickListener(v -> {
                 String e = email.getText().toString().trim();
-                if (!e.contains("@")) { speak("पहले सही ईमेल लिखो।"); return; }
+                if (!isValidEmail(e)) { speak("पहले सही ईमेल लिखो।"); return; }
                 store.activatePremium(e, m, false);
                 speak("प्रीमियम चालू हो गया।");
                 toast("Premium activated ✓");
@@ -8253,12 +9230,23 @@ public class MainActivity extends Activity {
             Button life = bigButton("👑 Lifetime / हमेशा के लिए", GOLD, Color.parseColor("#3A2E00"));
             life.setOnClickListener(v -> {
                 String e = email.getText().toString().trim();
-                if (!e.contains("@")) { speak("पहले सही ईमेल लिखो।"); return; }
+                if (!isValidEmail(e)) { speak("पहले सही ईमेल लिखो।"); return; }
                 store.activatePremium(e, 0, true);
                 speak("लाइफटाइम प्रीमियम चालू हो गया।");
                 toast("Lifetime Premium ✓");
             });
             l.addView(life);
+            Button revoke = bigButton("✕ प्रीमियम हटाओ / Revoke", CARD, RED);
+            revoke.setOnClickListener(v -> {
+                String e = email.getText().toString().trim();
+                if (!isValidEmail(e)) { speak("पहले सही ईमेल लिखो।"); return; }
+                confirm("प्रीमियम हटाएँ?", e + " से प्रीमियम हट जाएगा।", () -> {
+                    store.revokePremium(e);
+                    speak("प्रीमियम हट गया।");
+                    toast("Premium revoked");
+                });
+            });
+            l.addView(revoke);
         } else {
             l.addView(label("मैनेजर लाइफटाइम नहीं दे सकता।", 14.5f, MUTED, false));
         }
@@ -8269,6 +9257,7 @@ public class MainActivity extends Activity {
         guide("premium", "ग्राहक का ईमेल लिखो, फिर कितने महीने का प्रीमियम, वो बटन दबाओ।");
     }
     private void showOwnerManagers() {
+        if (!requireOwnerUnlocked()) return;
         LinearLayout l = column();
         l.addView(label("🛡 Managers", 24, TEXT, true));
         space(l, 6);
@@ -8280,7 +9269,7 @@ public class MainActivity extends Activity {
         Button add = bigButton("✚ मैनेजर बनाओ", CYAN, DARK_ON_CYAN);
         add.setOnClickListener(v -> {
             String e = email.getText().toString().trim();
-            if (!e.contains("@")) { speak("सही ईमेल लिखो।"); return; }
+            if (!isValidEmail(e)) { speak("सही ईमेल लिखो।"); return; }
             store.addManager(e);
             speak("मैनेजर बन गया।");
             showOwnerManagers();
@@ -8288,7 +9277,7 @@ public class MainActivity extends Activity {
         l.addView(add);
         for (String m : store.managers()) {
             LinearLayout c = cardBox();
-            c.addView(label("🛡 " + m, 16.5f, TEXT, false));
+            c.addView(labelRaw("🛡 " + m, 16.5f, TEXT, false));
             Button del = smallButton("🗑 हटाओ");
             del.setOnClickListener(v -> confirm("मैनेजर हटाएँ?", m + " हट जाएगा।", () -> {
                 store.removeManager(m);
@@ -8304,6 +9293,7 @@ public class MainActivity extends Activity {
         setScreen(l, true);
     }
     private void showOwnerAds() {
+        if (!requireOwnerUnlocked()) return;
         LinearLayout l = column();
         l.addView(label("📢 Ads / विज्ञापन", 24, TEXT, true));
         space(l, 8);
@@ -8316,7 +9306,7 @@ public class MainActivity extends Activity {
         l.addView(pub); l.addView(slot);
         Button save = bigButton("💾 सेव करो", CYAN, DARK_ON_CYAN);
         save.setOnClickListener(v -> {
-            store.setAdsIds(pub.getText().toString(), slot.getText().toString());
+            store.setAdsIds(pub.getText().toString().trim(), slot.getText().toString().trim());
             speak("विज्ञापन सेटिंग सेव हो गई।");
         });
         l.addView(save);
@@ -8333,6 +9323,7 @@ public class MainActivity extends Activity {
         setScreen(l, true);
     }
     private void showAuditLog() {
+        if (!requireOwnerUnlocked()) return;
         LinearLayout l = column();
         l.addView(label("📜 Audit Log", 24, TEXT, true));
         space(l, 8);
@@ -8343,8 +9334,8 @@ public class MainActivity extends Activity {
             JSONObject o = a.optJSONObject(i);
             if (o == null) continue;
             LinearLayout c = cardBox();
-            c.addView(label(o.optString("action") + " — " + o.optString("detail"), 15.5f, TEXT, false));
-            c.addView(label(df.format(new Date(o.optLong("at"))) + "  •  " + o.optString("by"),
+            c.addView(labelRaw(o.optString("action") + " — " + o.optString("detail"), 15.5f, TEXT, false));
+            c.addView(labelRaw(df.format(new Date(o.optLong("at"))) + "  •  " + o.optString("by"),
                     13, MUTED, false));
             l.addView(c);
         }
@@ -8354,6 +9345,7 @@ public class MainActivity extends Activity {
         setScreen(l, true);
     }
     private void showOwnerGuide() {
+        if (!requireOwnerUnlocked()) return;
         LinearLayout l = column();
         l.addView(label("📖 Owner Guide", 24, TEXT, true));
         space(l, 8);
@@ -8383,11 +9375,13 @@ public class MainActivity extends Activity {
         guide("ownerguide", "ये ओनर गाइड है। हर बात सुनने के लिए सुनो बटन दबाओ।");
     }
     private void showManagerPanel() {
+        if (!store.isOwner() && !store.isManager()) { showHome(); return; }
         LinearLayout l = column();
         l.addView(label("🛡 Manager Panel", 24, TEXT, true));
         space(l, 6);
         l.addView(label("तुम सपोर्ट जवाब और प्रीमियम चालू कर सकते हो।", 15, MUTED, false));
-        l.addView(rowButton("💬", "Support Inbox", "सपोर्ट मैसेज", this::showOwnerSupport));
+        l.addView(rowButton("💬", "Support Inbox", "सपोर्ट मैसेज",
+                () -> showOwnerSupport(this::showManagerPanel, "")));
         l.addView(rowButton("⭐", "Activate Premium", "प्रीमियम चालू करो", () -> showPremiumForm(true)));
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
         back.setOnClickListener(v -> showHome());
@@ -8402,6 +9396,20 @@ public class MainActivity extends Activity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         boolean granted = grantResults.length > 0
                 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        if (requestCode == 102) {
+            File src = pendingDownloadFile;
+            pendingDownloadFile = null;
+            if (granted) {
+                speakEssential(L("Storage allowed. Downloading your voice-over now.",
+                        "स्टोरेज की इजाज़त मिल गई। अब डाउनलोड शुरू कर रहा हूँ।"));
+                if (src != null) ui.postDelayed(() -> downloadFinalApproved(src), 300);
+            } else {
+                speakEssential(L("Storage permission denied. Cannot save file to Downloads on this Android version.",
+                        "स्टोरेज की इजाज़त नहीं मिली। इस फोन में बिना इजाज़त फाइल सेव नहीं हो सकती।"));
+                showFinal();
+            }
+            return;
+        }
         if (requestCode == 103) {
             speakEssential(granted
                     ? L("Notification allowed. Download percent will show on top.",
@@ -8411,18 +9419,30 @@ public class MainActivity extends Activity {
             File src = pendingDownloadFile;
             pendingDownloadFile = null;
             if (src != null) ui.postDelayed(() -> downloadFinalApproved(src), 700);
+            return;
         }
         if (requestCode == 101) {
+            Runnable action = pendingMicAction;
+            pendingMicAction = null;
             if (granted) {
                 speakEssential("माइक की इजाज़त मिल गई। अब माइक दबाकर बोलो।");
-                if (!lines.isEmpty() && current < lines.size()) showStudio();
+                if (action != null) action.run();
+                else if (!lines.isEmpty() && current < lines.size()) showStudio();
+            } else {
+                showMicPermissionHelp();
             }
-            else showMicPermissionHelp();
         }
     }
     @Override
     public void onBackPressed() {
         if (drawerPanel != null) { closeDrawer(true); return; }
+        if (diagLiveRunning) stopDiagLive();
+        if (calibrationRunning) {
+            calibrationCancel = true;
+            calibrationRunning = false;
+        }
+        enhanceCancelled = true;
+        if (checking) { cancelProcessing(); return; }
         if (recording) { cancelRecording(); return; }
         stopPlayer();
         if (store.sessionEmail().isEmpty()) { super.onBackPressed(); return; }

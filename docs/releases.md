@@ -1,7 +1,7 @@
 # Releases Plan
 
 - APK/AAB files are **release artifacts**, never committed to git history.
-- Each founder-approved build gets a GitHub Release (private repo: visible only to invited people)
+- Each founder-approved build gets a GitHub Release (never commit keystores, API keys, or secrets)
   tagged `v1.0+<versionCode>` with: APK attached, SHA-256, what changed, how it was tested, what remains.
 - The Whisper model binary (~57 MB) is attached as a release asset (or Git LFS) so builds are reproducible
   without bloating history.
