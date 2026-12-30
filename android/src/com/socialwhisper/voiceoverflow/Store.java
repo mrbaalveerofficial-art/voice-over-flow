@@ -209,9 +209,28 @@ public final class Store {
     public boolean isOwner(){ return OWNER_EMAIL.equalsIgnoreCase(sessionEmail()); }
     public boolean isManager(){
         String e=sessionEmail(); if(e.isEmpty()) return false;
+        String checked=p.getString("server_manager_email","");
+        if(!checked.isEmpty() && e.equalsIgnoreCase(checked)){
+            return p.getBoolean("server_manager_ok", false);
+        }
         JSONArray m=arr("managers");
         for(int i=0;i<m.length();i++) if(e.equalsIgnoreCase(m.optString(i))) return true;
         return false;
+    }
+    public void setServerManager(String email, boolean ok){
+        String norm=email==null?"":email.trim().toLowerCase(java.util.Locale.ROOT);
+        if(norm.isEmpty()) return;
+        p.edit().putString("server_manager_email", norm)
+                .putBoolean("server_manager_ok", ok)
+                .putLong("server_manager_at", System.currentTimeMillis()).apply();
+        if(!ok) removeManager(norm);
+    }
+    public void clearServerManager(){
+        p.edit().remove("server_manager_email").remove("server_manager_ok").remove("server_manager_at").apply();
+    }
+    public boolean serverManagerChecked(){
+        String e=sessionEmail();
+        return !e.isEmpty() && e.equalsIgnoreCase(p.getString("server_manager_email",""));
     }
 
     // ---------- owner settings ----------
@@ -261,8 +280,23 @@ public final class Store {
         for(int i=0;i<m.length();i++) out.add(m.optString(i));
         return out;
     }
+    public void replaceManagers(List<String> emails){
+        JSONArray out=new JSONArray();
+        if(emails!=null){
+            java.util.LinkedHashSet<String> seen=new java.util.LinkedHashSet<>();
+            for(String em: emails){
+                if(em==null) continue;
+                String norm=em.trim().toLowerCase(java.util.Locale.ROOT);
+                if(norm.isEmpty() || OWNER_EMAIL.equalsIgnoreCase(norm)) continue;
+                if(seen.add(norm)) out.put(norm);
+            }
+        }
+        putArr("managers", out);
+        audit("managers_sync", "count=" + out.length());
+    }
     public void addManager(String email){
-        email=email.trim().toLowerCase(java.util.Locale.ROOT); if(email.isEmpty()) return;
+        email=email.trim().toLowerCase(java.util.Locale.ROOT);
+        if(email.isEmpty() || OWNER_EMAIL.equalsIgnoreCase(email)) return;
         JSONArray m=arr("managers");
         for(int i=0;i<m.length();i++) if(email.equalsIgnoreCase(m.optString(i))) return;
         m.put(email); putArr("managers",m); audit("manager_add",email);
@@ -376,6 +410,36 @@ public final class Store {
     public void addSupport(String from, String text, boolean fromTeam){
         // Scoped to current session's own thread by default (prevents misrouted replies).
         addSupportTo(sessionEmail(), from, text, fromTeam);
+    }
+    /** Merge a server support message into targetEmail's thread without duplicates. */
+    public boolean mergeSupportMessage(String targetEmail, String serverId, String from,
+                                       String text, boolean fromTeam){
+        if(targetEmail==null || targetEmail.trim().isEmpty() || text==null || text.trim().isEmpty())
+            return false;
+        String key = accountKeyFor(targetEmail, "support");
+        if(!isOwner() && !isManager() && !targetEmail.equalsIgnoreCase(sessionEmail())) return false;
+        JSONArray s = arr(key);
+        for(int i=0;i<s.length();i++){
+            JSONObject ex = s.optJSONObject(i);
+            if(ex==null) continue;
+            if(serverId!=null && !serverId.isEmpty() && serverId.equals(ex.optString("sid","")))
+                return false;
+            if(ex.optBoolean("team",false)==fromTeam
+                    && text.trim().equals(ex.optString("text","").trim())
+                    && (from==null || from.equalsIgnoreCase(ex.optString("from",""))))
+                return false;
+        }
+        try{
+            JSONObject m = new JSONObject();
+            if(serverId!=null && !serverId.isEmpty()) m.put("sid", serverId);
+            m.put("from", from==null?"":from);
+            m.put("text", text.trim());
+            m.put("team", fromTeam);
+            m.put("at", System.currentTimeMillis());
+            s.put(m);
+        }catch(Exception ignored){}
+        putArr(key, s);
+        return true;
     }
 
     // ---------- dictionary ----------

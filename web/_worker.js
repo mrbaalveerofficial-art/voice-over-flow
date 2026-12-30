@@ -6,7 +6,7 @@
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
 };
 
 function json(obj, status) {
@@ -258,6 +258,13 @@ async function handleSupportSubmit(request, env) {
     Math.random().toString(36).slice(2, 6).toUpperCase();
   const stored = { ticket, email, text, version, at: new Date().toISOString() };
   const backend = await kvPut(env, 'support:' + ticket, JSON.stringify(stored), 2592000);
+  try {
+    const rawIdx = await kvGet(env, 'support_index');
+    const idx = rawIdx ? JSON.parse(rawIdx) : [];
+    const list = Array.isArray(idx) ? idx : [];
+    list.unshift(stored);
+    await kvPut(env, 'support_index', JSON.stringify(list.slice(0, 100)), 31536000);
+  } catch (e) {}
   return json({ ok: true, ticket, durable: backend === 'kv' });
 }
 
@@ -307,13 +314,240 @@ async function guard(request, env, action, bucket, limit) {
   try { body = await request.json(); } catch (e) { body = {}; }
   return guardBody(request, env, body, action, bucket, limit);
 }
+function ownerEmail(env) {
+  return ((env && env.OWNER_EMAIL) || 'mrbaalveerofficial@gmail.com').trim().toLowerCase();
+}
+function isValidEmailStr(e) {
+  return typeof e === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e.trim()) && e.trim().length <= 120;
+}
+function bearerToken(request) {
+  const auth = request.headers.get('Authorization') || '';
+  if (!auth.startsWith('Bearer ')) return '';
+  return auth.slice(7).trim();
+}
+async function verifyGoogleUser(token) {
+  if (!token || token.length < 16) return null;
+  try {
+    const r = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+      headers: { Authorization: 'Bearer ' + token },
+    });
+    if (!r || !r.ok) return null;
+    const info = await r.json();
+    if (!info || info.email_verified !== true || !isValidEmailStr(info.email)) return null;
+    return info.email.trim().toLowerCase();
+  } catch (e) {
+    return null;
+  }
+}
+async function getManagersList(env) {
+  try {
+    const raw = await kvGet(env, 'managers_list');
+    const parsed = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(parsed)) return [];
+    const owner = ownerEmail(env);
+    const seen = new Set();
+    const out = [];
+    for (const x of parsed) {
+      if (typeof x !== 'string') continue;
+      const norm = x.trim().toLowerCase();
+      if (!isValidEmailStr(norm) || norm === owner || seen.has(norm)) continue;
+      seen.add(norm);
+      out.push(norm);
+    }
+    return out;
+  } catch (e) {
+    return [];
+  }
+}
+async function getServerPremiumMap(env) {
+  try {
+    const raw = await kvGet(env, 'server_premium_map');
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+}
+async function verifyRole(request, env, allowManager) {
+  const tok = bearerToken(request);
+  if (!tok) return null;
+  if (env && env.OWNER_ADMIN_TOKEN && env.OWNER_ADMIN_TOKEN.length >= 16 && tok === env.OWNER_ADMIN_TOKEN) {
+    return { role: 'owner', email: ownerEmail(env), via: 'token' };
+  }
+  const email = await verifyGoogleUser(tok);
+  if (!email) return null;
+  if (email === ownerEmail(env)) {
+    return { role: 'owner', email, via: 'google' };
+  }
+  if (allowManager) {
+    const mgrs = await getManagersList(env);
+    if (mgrs.includes(email)) {
+      return { role: 'manager', email, via: 'google' };
+    }
+  }
+  return null;
+}
+async function handleManagerStatus(request, env) {
+  const g = await guard(request, env, 'manager-status', 'manager', 60);
+  if (g.error) return g.error;
+  const tok = bearerToken(request);
+  const email = await verifyGoogleUser(tok);
+  if (!email) {
+    // Never reveal manager emails or trust unverified local email claims
+    return json({ ok: true, is_manager: false, is_owner: false, verified: false,
+      server_time: new Date().toISOString() });
+  }
+  const owner = ownerEmail(env);
+  if (email === owner) {
+    return json({ ok: true, is_manager: false, is_owner: true, verified: true,
+      email, server_time: new Date().toISOString() });
+  }
+  const mgrs = await getManagersList(env);
+  return json({ ok: true, is_manager: mgrs.includes(email), is_owner: false, verified: true,
+    email, server_time: new Date().toISOString() });
+}
+async function handleAdminManagers(request, env) {
+  const actor = await verifyRole(request, env, false);
+  if (!actor) return json({ ok: false, error: 'unauthorized_owner_only' }, 401);
+  if (request.method === 'GET') {
+    const managers = await getManagersList(env);
+    return json({ ok: true, managers, owner: ownerEmail(env),
+      server_time: new Date().toISOString() });
+  }
+  let body = {};
+  try { body = await request.json(); } catch (e) { return json({ ok: false, error: 'invalid_json' }, 400); }
+  const action = body && typeof body.action === 'string' ? body.action.trim().toLowerCase() : '';
+  const target = body && typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+  if (!isValidEmailStr(target)) return json({ ok: false, error: 'invalid_email' }, 400);
+  if (target === ownerEmail(env)) return json({ ok: false, error: 'cannot_modify_owner' }, 400);
+  const cur = await getManagersList(env);
+  let next = cur;
+  if (action === 'add') {
+    if (!cur.includes(target)) {
+      if (cur.length >= 50) return json({ ok: false, error: 'manager_limit_reached' }, 400);
+      next = [...cur, target];
+    }
+  } else if (action === 'remove') {
+    next = cur.filter(x => x !== target);
+  } else {
+    return json({ ok: false, error: 'invalid_action' }, 400);
+  }
+  const backend = await kvPut(env, 'managers_list', JSON.stringify(next), 31536000);
+  return json({ ok: true, managers: next, durable: backend === 'kv',
+    server_time: new Date().toISOString() });
+}
+async function handleAdminPremium(request, env) {
+  const actor = await verifyRole(request, env, true);
+  if (!actor) return json({ ok: false, error: 'unauthorized' }, 401);
+  let body = {};
+  try { body = await request.json(); } catch (e) { return json({ ok: false, error: 'invalid_json' }, 400); }
+  const target = body && typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+  if (!isValidEmailStr(target)) return json({ ok: false, error: 'invalid_email' }, 400);
+  const revoke = body.revoke === true;
+  const lifetime = body.lifetime === true;
+  if (actor.role === 'manager' && (revoke || lifetime)) {
+    return json({ ok: false, error: 'owner_only_action' }, 403);
+  }
+  const map = await getServerPremiumMap(env);
+  const now = Date.now();
+  if (revoke) {
+    delete map[target];
+  } else if (lifetime) {
+    map[target] = { until: -1, by: actor.email, at: new Date(now).toISOString() };
+  } else {
+    const months = Math.max(1, Math.min(12, Math.round(Number(body.months) || 1)));
+    const existing = map[target] && typeof map[target].until === 'number' ? map[target].until : 0;
+    const base = existing === -1 ? -1 : Math.max(now, existing);
+    const until = base === -1 ? -1 : base + months * 30 * 24 * 3600 * 1000;
+    map[target] = { until, by: actor.email, at: new Date(now).toISOString() };
+  }
+  const backend = await kvPut(env, 'server_premium_map', JSON.stringify(map), 31536000);
+  return json({ ok: true, email: target, entry: map[target] || null,
+    revoked: revoke, durable: backend === 'kv',
+    server_time: new Date().toISOString() });
+}
+async function getRepliesFor(env, email) {
+  try {
+    const raw = await kvGet(env, 'support_replies:' + email);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (e) {
+    return [];
+  }
+}
+async function handleAdminSupport(request, env) {
+  const actor = await verifyRole(request, env, true);
+  if (!actor) return json({ ok: false, error: 'unauthorized' }, 401);
+  let tickets = [];
+  try {
+    const raw = await kvGet(env, 'support_index');
+    const parsed = raw ? JSON.parse(raw) : [];
+    tickets = Array.isArray(parsed) ? parsed : [];
+  } catch (e) {}
+  const byEmail = {};
+  for (const t of tickets.slice(0, 60)) {
+    if (!t || !t.email || !isValidEmailStr(t.email)) continue;
+    const em = t.email.trim().toLowerCase();
+    if (!byEmail[em]) byEmail[em] = [];
+    byEmail[em].push({ id: t.ticket || '', from: em, text: String(t.text || ''), team: false, at: t.at || '' });
+  }
+  const emails = Object.keys(byEmail).slice(0, 30);
+  const threads = [];
+  for (const em of emails) {
+    const replies = await getRepliesFor(env, em);
+    const msgs = [...byEmail[em].reverse(), ...replies].slice(-60);
+    threads.push({ email: em, messages: msgs });
+  }
+  return json({ ok: true, role: actor.role, threads, server_time: new Date().toISOString() });
+}
+async function handleAdminSupportReply(request, env) {
+  const actor = await verifyRole(request, env, true);
+  if (!actor) return json({ ok: false, error: 'unauthorized' }, 401);
+  let body = {};
+  try { body = await request.json(); } catch (e) { return json({ ok: false, error: 'invalid_json' }, 400); }
+  const target = body && typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+  const text = body && typeof body.text === 'string' ? body.text.trim().slice(0, 2000) : '';
+  if (!isValidEmailStr(target)) return json({ ok: false, error: 'invalid_email' }, 400);
+  if (!text) return json({ ok: false, error: 'missing_text' }, 400);
+  const replies = await getRepliesFor(env, target);
+  const msg = {
+    id: 'R-' + Date.now().toString(36).toUpperCase() + '-' + Math.random().toString(36).slice(2, 5).toUpperCase(),
+    from: actor.role,
+    text,
+    team: true,
+    at: new Date().toISOString(),
+  };
+  replies.push(msg);
+  const backend = await kvPut(env, 'support_replies:' + target, JSON.stringify(replies.slice(-50)), 2592000);
+  return json({ ok: true, message: msg, durable: backend === 'kv' });
+}
+async function handleMySupport(request, env) {
+  const g = await guard(request, env, 'my-support', 'support', 30);
+  if (g.error) return g.error;
+  const email = await verifyGoogleUser(bearerToken(request));
+  if (!email) return json({ ok: false, error: 'google_signin_required' }, 401);
+  const replies = await getRepliesFor(env, email);
+  return json({ ok: true, email, replies, server_time: new Date().toISOString() });
+}
 async function handlePremiumStatus(request, env) {
   const g = await guard(request, env, 'premium-status', 'premium', 60);
   if (g.error) return g.error;
   const email = g.body && typeof g.body.email === 'string'
     ? g.body.email.trim().toLowerCase().slice(0, 120) : '';
   const list = (env.PREMIUM_EMAILS || '').toLowerCase().split(',').map(x => x.trim()).filter(Boolean);
-  return json({ ok: true, premium: !!email && list.includes(email),
+  let active = !!email && list.includes(email);
+  let until = active ? -1 : 0;
+  if (email && !active) {
+    const map = await getServerPremiumMap(env);
+    const entry = map[email];
+    if (entry && typeof entry.until === 'number') {
+      if (entry.until === -1 || entry.until > Date.now()) {
+        active = true;
+        until = entry.until;
+      }
+    }
+  }
+  return json({ ok: true, premium: active, until,
     source: 'server', message: env.APP_PREMIUM_MESSAGE || '',
     server_time: new Date().toISOString() });
 }
@@ -387,6 +621,37 @@ export default {
       if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
       if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
       return handleAdminConfigUpdate(request, env);
+    }
+    if (url.pathname === '/api/manager-status') {
+      if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+      if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
+      return handleManagerStatus(request, env);
+    }
+    if (url.pathname === '/api/admin/managers') {
+      if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+      if (request.method !== 'GET' && request.method !== 'POST')
+        return json({ error: 'method_not_allowed' }, 405);
+      return handleAdminManagers(request, env);
+    }
+    if (url.pathname === '/api/admin/premium') {
+      if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+      if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
+      return handleAdminPremium(request, env);
+    }
+    if (url.pathname === '/api/admin/support') {
+      if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+      if (request.method !== 'GET') return json({ error: 'method_not_allowed' }, 405);
+      return handleAdminSupport(request, env);
+    }
+    if (url.pathname === '/api/admin/support-reply') {
+      if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+      if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
+      return handleAdminSupportReply(request, env);
+    }
+    if (url.pathname === '/api/my-support') {
+      if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+      if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
+      return handleMySupport(request, env);
     }
     return env.ASSETS.fetch(request);
   },

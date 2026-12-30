@@ -115,6 +115,12 @@ public class MainActivity extends Activity {
     static final String PREMIUM_STATUS_ENDPOINT = "https://voiceoverflow.pages.dev/api/premium-status";
     static final String ADS_CONFIG_ENDPOINT = "https://voiceoverflow.pages.dev/api/ads-config";
     static final String ASSISTANT_ROUTE_ENDPOINT = "https://voiceoverflow.pages.dev/api/assistant-route";
+    static final String MANAGER_STATUS_ENDPOINT = "https://voiceoverflow.pages.dev/api/manager-status";
+    static final String ADMIN_MANAGERS_ENDPOINT = "https://voiceoverflow.pages.dev/api/admin/managers";
+    static final String ADMIN_PREMIUM_ENDPOINT = "https://voiceoverflow.pages.dev/api/admin/premium";
+    static final String ADMIN_SUPPORT_ENDPOINT = "https://voiceoverflow.pages.dev/api/admin/support";
+    static final String ADMIN_SUPPORT_REPLY_ENDPOINT = "https://voiceoverflow.pages.dev/api/admin/support-reply";
+    static final String MY_SUPPORT_ENDPOINT = "https://voiceoverflow.pages.dev/api/my-support";
     // Founder signing cert (public hash) for tamper self-check.
     static final String EXPECTED_CERT_SHA256 =
             "1cfbe35989d72c76dc77d8ed564b651dc86c241aa37da9292634f280a4aa5f23";
@@ -162,6 +168,14 @@ public class MainActivity extends Activity {
     private boolean reopenStudioMoreOnce = false;
     private int remoteConfigRevision = 1;
     private final Set<String> remoteDisabledFeatures = new HashSet<>();
+    private String managersSyncStatus = "";
+    private String supportSyncStatus = "";
+    private boolean managersSyncBusy = false;
+    private boolean supportSyncBusy = false;
+    private boolean mySupportSyncBusy = false;
+    private long lastManagersFetchMs = 0L;
+    private long lastSupportFetchMs = 0L;
+    private long lastMySupportFetchMs = 0L;
     private View drawerScrim = null;
     private View drawerPanel = null;
     private Runnable backAction = null;
@@ -662,7 +676,235 @@ public class MainActivity extends Activity {
             }
         } catch (Exception ignored) {}
     }
-    private void afterAuthChanged() { loadAccountPrefs(); }
+    private void afterAuthChanged() {
+        loadAccountPrefs();
+        if (store.sessionEmail().isEmpty()) {
+            clearGoogleToken();
+            store.clearServerManager();
+        }
+    }
+    private void saveGoogleToken(String token, int expiresInSec) {
+        if (token == null || token.isEmpty()) return;
+        long ttl = Math.max(300L, Math.min(7200L, expiresInSec > 0 ? expiresInSec : 3600L));
+        long exp = System.currentTimeMillis() + (ttl - 120L) * 1000L;
+        prefs.edit().putString("google_access_tok", token)
+                .putLong("google_access_exp", exp).apply();
+    }
+    private String googleAccessToken() {
+        return prefs.getString("google_access_tok", "");
+    }
+    private boolean hasValidGoogleToken() {
+        String t = googleAccessToken();
+        long exp = prefs.getLong("google_access_exp", 0L);
+        return !t.isEmpty() && System.currentTimeMillis() < exp;
+    }
+    private void clearGoogleToken() {
+        prefs.edit().remove("google_access_tok").remove("google_access_exp").apply();
+    }
+    private JSONObject httpJsonWithAuth(String urlStr, String method, String body, String bearer) throws Exception {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(urlStr).openConnection();
+            c.setRequestMethod(method);
+            c.setConnectTimeout(8000);
+            c.setReadTimeout(10000);
+            if (bearer != null && !bearer.isEmpty()) {
+                c.setRequestProperty("Authorization", "Bearer " + bearer);
+            }
+            if (body != null) {
+                c.setDoOutput(true);
+                c.setRequestProperty("Content-Type", "application/json");
+                try (OutputStream os = c.getOutputStream()) {
+                    os.write(body.getBytes(StandardCharsets.UTF_8));
+                }
+            }
+            int code = c.getResponseCode();
+            JSONObject r = readJson(c);
+            if (r == null) r = new JSONObject();
+            r.put("_http_status", code);
+            return r;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+    private void fetchManagerStatus(boolean notifyIfChanged, Runnable onDone) {
+        final String curEmail = store.sessionEmail();
+        if (curEmail.isEmpty()) {
+            if (onDone != null) ui.post(onDone);
+            return;
+        }
+        final boolean wasMgr = store.isManager();
+        final String tok = hasValidGoogleToken() ? googleAccessToken() : "";
+        new Thread(() -> {
+            try {
+                JSONObject req = new JSONObject();
+                req.put("email", curEmail);
+                req.put("version", APP_VERSION);
+                signRequest(req, "manager-status");
+                JSONObject r = httpJsonWithAuth(MANAGER_STATUS_ENDPOINT, "POST", req.toString(), tok);
+                int code = r.optInt("_http_status", 0);
+                if (code == 200 && r.optBoolean("ok", false)) {
+                    boolean verified = r.optBoolean("verified", false);
+                    if (verified) {
+                        boolean isMgr = r.optBoolean("is_manager", false);
+                        store.setServerManager(curEmail, isMgr);
+                        if (notifyIfChanged && isMgr != wasMgr) {
+                            ui.post(() -> toast(isMgr
+                                    ? L("Manager access activated!", "मैनेजर एक्सेस चालू हो गया!")
+                                    : L("Manager access removed.", "मैनेजर एक्सेस हटा दिया गया।")));
+                        }
+                    } else if (!tok.isEmpty()) {
+                        // Google token rejected/expired; clear expired token
+                        clearGoogleToken();
+                    }
+                }
+            } catch (Exception ignored) {}
+            if (onDone != null) ui.post(onDone);
+        }).start();
+    }
+    private void refreshRoleAndPlanFromServer(Runnable onDone) {
+        final String curEmail = store.sessionEmail();
+        if (curEmail.isEmpty()) {
+            if (onDone != null) onDone.run();
+            return;
+        }
+        new Thread(() -> {
+            try {
+                JSONObject req = new JSONObject();
+                req.put("email", curEmail);
+                req.put("version", APP_VERSION);
+                signRequest(req, "premium-status");
+                JSONObject r = httpJsonWithAuth(PREMIUM_STATUS_ENDPOINT, "POST", req.toString(), "");
+                if (r.optInt("_http_status", 0) == 200 && r.optBoolean("ok", false)) {
+                    prefs.edit().putBoolean("server_premium", r.optBoolean("premium", false)).apply();
+                }
+            } catch (Exception ignored) {}
+            fetchManagerStatus(true, onDone);
+        }).start();
+    }
+    private void syncManagersFromServer(Runnable onDone) {
+        if (managersSyncBusy) return;
+        if (!hasValidGoogleToken()) {
+            managersSyncStatus = L("Sign in with Google as Owner to sync across phones.",
+                    "सभी फोन पर सिंक करने के लिए ओनर ईमेल से Google साइन-इन करो।");
+            if (onDone != null) onDone.run();
+            return;
+        }
+        managersSyncBusy = true;
+        lastManagersFetchMs = System.currentTimeMillis();
+        final String tok = googleAccessToken();
+        new Thread(() -> {
+            try {
+                JSONObject r = httpJsonWithAuth(ADMIN_MANAGERS_ENDPOINT, "GET", null, tok);
+                int code = r.optInt("_http_status", 0);
+                if (code == 200 && r.optBoolean("ok", false)) {
+                    JSONArray arr = r.optJSONArray("managers");
+                    List<String> synced = new ArrayList<>();
+                    if (arr != null) {
+                        for (int i = 0; i < arr.length(); i++) {
+                            String em = arr.optString(i, "").trim();
+                            if (!em.isEmpty()) synced.add(em);
+                        }
+                    }
+                    store.replaceManagers(synced);
+                    managersSyncStatus = L("Cloud synced · " + synced.size() + " manager(s)",
+                            "क्लाउड से सिंक · " + synced.size() + " मैनेजर");
+                } else if (code == 401 || code == 403) {
+                    clearGoogleToken();
+                    managersSyncStatus = L("Google session expired — sign in again to sync.",
+                            "Google सेशन समाप्त — सिंक के लिए फिर साइन-इन करो।");
+                } else if (code == 404 || code == 405) {
+                    managersSyncStatus = L("Deploy updated web/_worker.js to enable cloud sync.",
+                            "क्लाउड सिंक के लिए नया web/_worker.js डिप्लॉय करो।");
+                } else {
+                    managersSyncStatus = L("Server sync unavailable (" + code + ").",
+                            "सर्वर सिंक अभी उपलब्ध नहीं (" + code + ")।");
+                }
+            } catch (Exception e) {
+                managersSyncStatus = L("Offline — showing last synced list.",
+                        "ऑफ़लाइन — आखिरी सिंक लिस्ट दिख रही है।");
+            } finally {
+                managersSyncBusy = false;
+            }
+            if (onDone != null) ui.post(onDone);
+        }).start();
+    }
+    private void syncAdminSupportFromServer(Runnable onDone) {
+        if (supportSyncBusy || !hasValidGoogleToken()) return;
+        supportSyncBusy = true;
+        lastSupportFetchMs = System.currentTimeMillis();
+        final String tok = googleAccessToken();
+        new Thread(() -> {
+            try {
+                JSONObject r = httpJsonWithAuth(ADMIN_SUPPORT_ENDPOINT, "GET", null, tok);
+                int code = r.optInt("_http_status", 0);
+                if (code == 200 && r.optBoolean("ok", false)) {
+                    JSONArray threads = r.optJSONArray("threads");
+                    int merged = 0;
+                    if (threads != null) {
+                        for (int i = 0; i < threads.length(); i++) {
+                            JSONObject th = threads.optJSONObject(i);
+                            if (th == null) continue;
+                            String em = th.optString("email", "");
+                            JSONArray msgs = th.optJSONArray("messages");
+                            if (em.isEmpty() || msgs == null) continue;
+                            for (int j = 0; j < msgs.length(); j++) {
+                                JSONObject m = msgs.optJSONObject(j);
+                                if (m == null) continue;
+                                if (store.mergeSupportMessage(em, m.optString("id", ""),
+                                        m.optString("from", ""), m.optString("text", ""),
+                                        m.optBoolean("team", false))) merged++;
+                            }
+                        }
+                    }
+                    supportSyncStatus = L("Cloud inbox synced", "क्लाउड इनबॉक्स सिंक हो गया");
+                    if (merged > 0 && onDone != null) ui.post(onDone);
+                } else if (code == 401 || code == 403) {
+                    clearGoogleToken();
+                    supportSyncStatus = L("Sign in with Google again to sync inbox.",
+                            "इनबॉक्स सिंक के लिए फिर Google साइन-इन करो।");
+                }
+            } catch (Exception ignored) {
+                supportSyncStatus = L("Offline — showing cached inbox.",
+                        "ऑफ़लाइन — पुराना इनबॉक्स दिख रहा है।");
+            } finally {
+                supportSyncBusy = false;
+            }
+        }).start();
+    }
+    private void syncMySupportFromServer(Runnable onDone) {
+        if (mySupportSyncBusy || !hasValidGoogleToken()) return;
+        mySupportSyncBusy = true;
+        lastMySupportFetchMs = System.currentTimeMillis();
+        final String tok = googleAccessToken();
+        final String me = store.sessionEmail();
+        new Thread(() -> {
+            try {
+                JSONObject req = new JSONObject();
+                req.put("email", me);
+                req.put("version", APP_VERSION);
+                signRequest(req, "my-support");
+                JSONObject r = httpJsonWithAuth(MY_SUPPORT_ENDPOINT, "POST", req.toString(), tok);
+                if (r.optInt("_http_status", 0) == 200 && r.optBoolean("ok", false)) {
+                    JSONArray replies = r.optJSONArray("replies");
+                    int merged = 0;
+                    if (replies != null) {
+                        for (int i = 0; i < replies.length(); i++) {
+                            JSONObject m = replies.optJSONObject(i);
+                            if (m == null) continue;
+                            if (store.mergeSupportMessage(me, m.optString("id", ""),
+                                    m.optString("from", "support"), m.optString("text", ""), true))
+                                merged++;
+                        }
+                    }
+                    if (merged > 0 && onDone != null) ui.post(onDone);
+                }
+            } catch (Exception ignored) {
+            } finally {
+                mySupportSyncBusy = false;
+            }
+        }).start();
+    }
 
     // ---------- internet required (Bilal rule 2026-12-26: ads need internet) ----------
     private boolean isOnline() {
@@ -1026,9 +1268,10 @@ public class MainActivity extends Activity {
                     os.write(req.toString().getBytes(StandardCharsets.UTF_8));
                 }
                 JSONObject r = readJson(c);
-                if (r.optBoolean("premium", false))
-                    prefs.edit().putBoolean("server_premium", true).apply();
+                if (r != null && r.optBoolean("ok", false) && r.has("premium"))
+                    prefs.edit().putBoolean("server_premium", r.optBoolean("premium", false)).apply();
             } catch (Exception ignored) {}
+            fetchManagerStatus(false, null);
             try {
                 HttpURLConnection c = (HttpURLConnection) new URL(
                         ADS_CONFIG_ENDPOINT).openConnection();
@@ -2595,6 +2838,8 @@ public class MainActivity extends Activity {
                 if (email.isEmpty()) throw new Exception("no email");
                 if (!info.optBoolean("email_verified", false))
                     throw new Exception("email not verified by Google");
+                final int expSec = tok.optInt("expires_in", 3600);
+                final String gTok = access;
                 ui.post(() -> {
                     oauthFinishing = false;
                     if (epoch != accountEpoch || isFinishing() || isDestroyed()) return;
@@ -2605,7 +2850,9 @@ public class MainActivity extends Activity {
                         speakEssential(signErr);
                         return;
                     }
+                    saveGoogleToken(gTok, expSec);
                     afterAuthChanged();
+                    fetchManagerStatus(true, null);
                     speakEssential(L("Signed in with Google as " + store.sessionEmail() + ". Welcome.",
                             "गूगल से साइन इन हो गया। अकाउंट है " + store.sessionEmail() + "। स्वागत है।"));
                     routeAfterSplash();
@@ -3231,6 +3478,17 @@ public class MainActivity extends Activity {
         l.addView(rowButtonIcon("globe", CYAN, Color.parseColor("#112C45"),
                 Lang.t("language"), Lang.NAMES[safeLang] + " · " + Lang.t("desc_language"),
                 () -> showLanguagePicker(this::showAccount)));
+        l.addView(rowButtonIcon("refresh", CYAN, Color.parseColor("#112C45"),
+                L("Refresh role & plan", "रोल और प्लान रिफ्रेश करो"),
+                hasValidGoogleToken()
+                        ? L("Check latest Manager & Premium status from server",
+                            "सर्वर से मैनेजर और प्रीमियम स्टेटस चेक करो")
+                        : L("Sign in with Google for live Manager verification",
+                            "लाइव मैनेजर जाँच के लिए Google साइन-इन करो"),
+                () -> {
+                    toast(L("Checking server...", "सर्वर जाँच हो रही है..."));
+                    refreshRoleAndPlanFromServer(() -> refreshInPlace(this::showAccount));
+                }));
         if (store.isManager() && !store.isOwner()) {
             l.addView(rowButtonIcon("shield", GOLD, Color.parseColor("#332709"),
                     L("Manager Panel", "मैनेजर पैनल"),
@@ -7846,6 +8104,11 @@ public class MainActivity extends Activity {
         setScreen(l, true);
         guide("support", L("Support. Write your message and tap Send.",
                 "ये मदद वाला हिस्सा है। सवाल लिखकर भेजो, तुरंत जवाब मिलेगा।"));
+        if (hasValidGoogleToken() && System.currentTimeMillis() - lastMySupportFetchMs > 8000L) {
+            syncMySupportFromServer(() -> {
+                if ("support".equals(currentTab)) refreshInPlace(this::showSupport);
+            });
+        }
     }
 
     // ---------------- tools ----------------
@@ -10674,7 +10937,13 @@ public class MainActivity extends Activity {
         final String role = store.isOwner() ? "owner" : "manager";
         LinearLayout l = column();
         l.addView(label("💬 Support Inbox", 24, TEXT, true));
+        if (!supportSyncStatus.isEmpty()) {
+            l.addView(labelRaw(supportSyncStatus, 13, MUTED, false));
+        }
         space(l, 8);
+        if (hasValidGoogleToken() && System.currentTimeMillis() - lastSupportFetchMs > 8000L) {
+            syncAdminSupportFromServer(() -> refreshInPlace(() -> showOwnerSupport(safeBack, selectedEmail)));
+        }
         List<String> threads = store.supportUserEmails();
         String activeThread = (selectedEmail != null && !selectedEmail.isEmpty())
                 ? selectedEmail : (threads.isEmpty() ? "" : threads.get(0));
@@ -10712,8 +10981,30 @@ public class MainActivity extends Activity {
                 if (t.isEmpty()) { speak("पहले जवाब लिखो।"); return; }
                 store.addSupportTo(target, role, t, true);
                 store.audit("support_reply", role + " -> " + target);
+                if (hasValidGoogleToken()) {
+                    final String gTok = googleAccessToken();
+                    new Thread(() -> {
+                        try {
+                            JSONObject req = new JSONObject();
+                            req.put("email", target);
+                            req.put("text", t);
+                            JSONObject res = httpJsonWithAuth(ADMIN_SUPPORT_REPLY_ENDPOINT, "POST", req.toString(), gTok);
+                            int code = res.optInt("_http_status", 0);
+                            if (code == 200 && res.optBoolean("ok", false)) {
+                                ui.post(() -> toast(L("Reply synced to user ✓", "जवाब यूज़र के फोन पर सिंक हो गया ✓")));
+                            } else if (code == 401 || code == 403) {
+                                clearGoogleToken();
+                                ui.post(() -> toast(L("Sign in with Google again to sync reply.", "सिंक के लिए फिर Google साइन-इन करो।")));
+                            }
+                        } catch (Exception ignored) {
+                            ui.post(() -> toast(L("Saved locally — offline right now.", "लोकल सेव — अभी ऑफ़लाइन।")));
+                        }
+                    }).start();
+                } else {
+                    toast(L("Saved locally — sign in with Google to sync.", "लोकल सेव — सिंक के लिए Google साइन-इन करो।"));
+                }
                 speak("जवाब भेज दिया।");
-                showOwnerSupport(safeBack, target);
+                refreshInPlace(() -> showOwnerSupport(safeBack, target));
             });
             l.addView(send);
         }
@@ -10787,8 +11078,8 @@ public class MainActivity extends Activity {
                 String e = email.getText().toString().trim();
                 if (!isValidEmail(e)) { speak("पहले सही ईमेल लिखो।"); return; }
                 store.activatePremium(e, m, false);
+                pushServerPremium(e, m, false, false);
                 speak("प्रीमियम चालू हो गया।");
-                toast("Premium activated ✓");
             });
             l.addView(b);
         }
@@ -10798,8 +11089,8 @@ public class MainActivity extends Activity {
                 String e = email.getText().toString().trim();
                 if (!isValidEmail(e)) { speak("पहले सही ईमेल लिखो।"); return; }
                 store.activatePremium(e, 0, true);
+                pushServerPremium(e, 0, true, false);
                 speak("लाइफटाइम प्रीमियम चालू हो गया।");
-                toast("Lifetime Premium ✓");
             });
             l.addView(life);
             Button revoke = bigButton("✕ प्रीमियम हटाओ / Revoke", CARD, RED);
@@ -10808,8 +11099,8 @@ public class MainActivity extends Activity {
                 if (!isValidEmail(e)) { speak("पहले सही ईमेल लिखो।"); return; }
                 confirm("प्रीमियम हटाएँ?", e + " से प्रीमियम हट जाएगा।", () -> {
                     store.revokePremium(e);
+                    pushServerPremium(e, 0, false, true);
                     speak("प्रीमियम हट गया।");
-                    toast("Premium revoked");
                 });
             });
             l.addView(revoke);
@@ -10822,33 +11113,163 @@ public class MainActivity extends Activity {
         setScreen(l, true);
         guide("premium", "ग्राहक का ईमेल लिखो, फिर कितने महीने का प्रीमियम, वो बटन दबाओ।");
     }
+    private void pushServerPremium(String email, int months, boolean lifetime, boolean revoke) {
+        if (!hasValidGoogleToken()) {
+            toast(L("Saved locally — sign in with Google to sync globally.",
+                    "लोकल सेव — सभी फोन पर सिंक के लिए Google साइन-इन करो।"));
+            return;
+        }
+        final String gTok = googleAccessToken();
+        new Thread(() -> {
+            try {
+                JSONObject req = new JSONObject();
+                req.put("email", email);
+                req.put("months", months);
+                req.put("lifetime", lifetime);
+                req.put("revoke", revoke);
+                JSONObject r = httpJsonWithAuth(ADMIN_PREMIUM_ENDPOINT, "POST", req.toString(), gTok);
+                int code = r.optInt("_http_status", 0);
+                if (code == 200 && r.optBoolean("ok", false)) {
+                    ui.post(() -> toast(revoke
+                            ? L("Premium revoked globally ✓", "प्रीमियम हर फोन से हट गया ✓")
+                            : L("Premium synced globally ✓", "प्रीमियम हर फोन पर चालू ✓")));
+                } else if (code == 401) {
+                    clearGoogleToken();
+                    ui.post(() -> toast(L("Google session expired — sign in again to sync.",
+                            "Google सेशन समाप्त — फिर साइन-इन करो।")));
+                } else if (code == 403) {
+                    ui.post(() -> toast(L("Owner only action.", "यह काम सिर्फ़ मालिक कर सकता है।")));
+                } else {
+                    ui.post(() -> toast(L("Server update failed (" + code + ").",
+                            "सर्वर अपडेट नहीं हुआ (" + code + ")।")));
+                }
+            } catch (Exception e) {
+                ui.post(() -> toast(L("Offline — saved locally only.",
+                        "ऑफ़लाइन — सिर्फ़ इस फोन पर सेव।")));
+            }
+        }).start();
+    }
+    private void mutateServerManager(String action, String targetEmail) {
+        if (!hasValidGoogleToken()) {
+            managersSyncStatus = L("Sign in with Google as Owner first to sync across phones.",
+                    "सभी फोन पर सिंक करने के लिए पहले ओनर ईमेल से Google साइन-इन करो।");
+            toast(managersSyncStatus);
+            refreshInPlace(this::showOwnerManagers);
+            return;
+        }
+        final String gTok = googleAccessToken();
+        new Thread(() -> {
+            try {
+                JSONObject req = new JSONObject();
+                req.put("action", action);
+                req.put("email", targetEmail);
+                JSONObject r = httpJsonWithAuth(ADMIN_MANAGERS_ENDPOINT, "POST", req.toString(), gTok);
+                int code = r.optInt("_http_status", 0);
+                if (code == 200 && r.optBoolean("ok", false)) {
+                    JSONArray arr = r.optJSONArray("managers");
+                    List<String> synced = new ArrayList<>();
+                    if (arr != null) {
+                        for (int i = 0; i < arr.length(); i++) {
+                            String em = arr.optString(i, "").trim();
+                            if (!em.isEmpty()) synced.add(em);
+                        }
+                    }
+                    store.replaceManagers(synced);
+                    boolean dur = r.optBoolean("durable", false);
+                    managersSyncStatus = dur
+                            ? L("Cloud synced · " + synced.size() + " manager(s)",
+                                "क्लाउड से सिंक · " + synced.size() + " मैनेजर")
+                            : L("Synced (bind VOF_KV in Cloudflare for permanent storage)",
+                                "सिंक हो गया (स्थायी सेव के लिए VOF_KV जोड़ो)");
+                    ui.post(() -> {
+                        speak("add".equals(action) ? "मैनेजर बन गया और सभी फोन के लिए सिंक हो गया।"
+                                : "मैनेजर हट गया और सभी फोन के लिए सिंक हो गया।");
+                        toast("add".equals(action)
+                                ? L("Manager added globally ✓", "मैनेजर हर फोन के लिए जुड़ गया ✓")
+                                : L("Manager removed globally ✓", "मैनेजर हर फोन से हट गया ✓"));
+                        refreshInPlace(this::showOwnerManagers);
+                    });
+                } else if (code == 401 || code == 403) {
+                    clearGoogleToken();
+                    managersSyncStatus = L("Google session expired — sign in again to sync.",
+                            "Google सेशन समाप्त — सिंक के लिए फिर साइन-इन करो।");
+                    ui.post(() -> {
+                        toast(managersSyncStatus);
+                        refreshInPlace(this::showOwnerManagers);
+                    });
+                } else if (code == 404 || code == 405) {
+                    managersSyncStatus = L("Deploy updated web/_worker.js on Cloudflare Pages first.",
+                            "पहले नया web/_worker.js Cloudflare Pages पर डिप्लॉय करो।");
+                    ui.post(() -> {
+                        toast(managersSyncStatus);
+                        refreshInPlace(this::showOwnerManagers);
+                    });
+                } else {
+                    String err = r.optString("error", "server_error");
+                    ui.post(() -> toast(L("Failed: " + err, "फेल: " + err)));
+                }
+            } catch (Exception e) {
+                ui.post(() -> toast(L("Offline — check internet and retry.",
+                        "ऑफ़लाइन — इंटरनेट जाँचकर फिर कोशिश करो।")));
+            }
+        }).start();
+    }
     private void showOwnerManagers() {
         if (!requireOwnerUnlocked()) return;
+        if (hasValidGoogleToken() && System.currentTimeMillis() - lastManagersFetchMs > 8000L) {
+            syncManagersFromServer(() -> refreshInPlace(this::showOwnerManagers));
+        }
         LinearLayout l = column();
         l.addView(label("🛡 Managers", 24, TEXT, true));
         space(l, 6);
-        l.addView(label("मैनेजर सिर्फ़ सपोर्ट जवाब और प्रीमियम चालू कर सकता है। "
-                + "पिन, विज्ञापन, चाबियाँ कभी नहीं।", 15, MUTED, false));
+        l.addView(label("मैनेजर सिर्फ़ सपोर्ट जवाब और महीने वाला प्रीमियम चालू कर सकता है। "
+                + "पिन, विज्ञापन, चाबियाँ, लाइफटाइम कभी नहीं। मैनेजर को अपने फोन पर Google से साइन-इन करना होगा।",
+                14.5f, MUTED, false));
+        LinearLayout statusCard = cardBox();
+        boolean tokOk = hasValidGoogleToken();
+        statusCard.addView(labelRaw(tokOk ? "☁ " + (managersSyncStatus.isEmpty()
+                        ? L("Ready to sync with cloud", "क्लाउड सिंक के लिए तैयार") : managersSyncStatus)
+                : "⚠ " + L("Google sign-in needed to sync across phones",
+                        "सभी फोन पर सिंक करने के लिए Google साइन-इन ज़रूरी है"),
+                13.5f, tokOk ? CYAN : GOLD, true));
+        if (!tokOk) {
+            Button reSign = compactButton("🔑 " + L("Refresh Google Sign-In", "Google साइन-इन रिफ्रेश करो"));
+            reSign.setOnClickListener(v -> startGoogleSignIn());
+            statusCard.addView(reSign);
+        } else {
+            Button syncNow = compactButton("↻ " + L("Sync list now", "अभी सिंक करो"));
+            syncNow.setOnClickListener(v -> {
+                lastManagersFetchMs = 0L;
+                syncManagersFromServer(() -> refreshInPlace(this::showOwnerManagers));
+            });
+            statusCard.addView(syncNow);
+        }
+        l.addView(statusCard);
+        space(l, 6);
         EditText email = inputField("Manager email / मैनेजर का ईमेल", false, false);
         email.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
         l.addView(email);
         Button add = bigButton("✚ मैनेजर बनाओ", CYAN, DARK_ON_CYAN);
         add.setOnClickListener(v -> {
-            String e = email.getText().toString().trim();
+            String e = email.getText().toString().trim().toLowerCase(Locale.ROOT);
             if (!isValidEmail(e)) { speak("सही ईमेल लिखो।"); return; }
-            store.addManager(e);
-            speak("मैनेजर बन गया।");
-            showOwnerManagers();
+            if (Store.OWNER_EMAIL.equalsIgnoreCase(e)) {
+                toast(L("Owner already has full access.", "ओनर के पास पहले से पूरा एक्सेस है।"));
+                return;
+            }
+            mutateServerManager("add", e);
         });
         l.addView(add);
-        for (String m : store.managers()) {
+        List<String> list = store.managers();
+        if (list.isEmpty()) {
+            l.addView(label(L("No managers yet.", "अभी कोई मैनेजर नहीं है।"), 14.5f, MUTED, false));
+        }
+        for (String m : list) {
             LinearLayout c = cardBox();
             c.addView(labelRaw("🛡 " + m, 16.5f, TEXT, false));
             Button del = compactButton("🗑 " + L("Remove", "हटाओ"));
-            del.setOnClickListener(v -> confirm("मैनेजर हटाएँ?", m + " हट जाएगा।", () -> {
-                store.removeManager(m);
-                speak("मैनेजर हट गया।");
-                showOwnerManagers();
+            del.setOnClickListener(v -> confirm("मैनेजर हटाएँ?", m + " हर फोन से हट जाएगा।", () -> {
+                mutateServerManager("remove", m);
             }));
             c.addView(del);
             l.addView(c);
