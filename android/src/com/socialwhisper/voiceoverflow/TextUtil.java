@@ -190,6 +190,11 @@ public final class TextUtil {
             case "studio": case "studiyo": case "istudiyo": return "studio";
             case "namaste": case "namste": return "namaste";
             case "dosto": case "doston": case "dostoon": return "dosto";
+            case "clown": case "claun": case "klaun": case "klon": case "klawn": return "klon";
+            case "audience": case "odiyans": case "odiyens": case "aadiyans": case "adiyans": case "audiens": return "odiyans";
+            case "cheez": case "chiz": case "chij": case "cheese": case "cheej": return "chij";
+            case "pata": case "pta": case "ptaa": return "pata";
+            case "zombozo": case "jombojo": case "zombojo": case "zonbozo": case "jombozo": return "jombojo";
             default: break;
         }
         String r = romanFold(raw);
@@ -222,6 +227,12 @@ public final class TextUtil {
             case "studio": case "studiyo": return "studio";
             case "namaste": case "namste": return "namaste";
             case "dosto": case "doston": return "dosto";
+            case "klon": case "klonh": return "klon";
+            case "odiyans": case "odiyens": case "odiens": case "adiyans": return "odiyans";
+            case "chij": case "chis": return "chij";
+            case "jombojo": case "jonbojo": return "jombojo";
+            case "apan": case "apne": return "apne";
+            case "achcha": case "accha": case "acha": return "acha";
             default: return r;
         }
     }
@@ -455,13 +466,16 @@ public final class TextUtil {
         w = w.replace("ph", "f").replace("v", "w").replace("z", "j")
              .replace("qu", "kw").replace("ck", "k")
              .replace("aa", "a").replace("ee", "i").replace("oo", "u")
-             .replace("kh", "k").replace("gh", "g").replace("chh", "ch")
+             .replace("au", "o").replace("aw", "o").replace("ow", "o")
+             .replace("kh", "k").replace("gh", "g").replace("chh", "ch").replace("chch", "ch")
              .replace("th", "t").replace("dh", "d").replace("bh", "b")
              .replace("sh", "s");
         w = w.replaceAll("c(?=[eiy])", "s")
              .replaceAll("c(?!h)", "k")
-             .replaceAll("ow$", "o")
              .replaceAll("([a-z])\\1+", "$1");
+        if (w.length() >= 5 && w.endsWith("e") && !w.endsWith("ie")) {
+            w = w.substring(0, w.length() - 1);
+        }
         return w;
     }
 
@@ -585,45 +599,51 @@ public final class TextUtil {
         List<String> got = normalizeWords(heard);
         m.total = want.size();
         if (m.total == 0 || got.isEmpty()) { m.pass = false; return m; }
-        // fuzzy alignment DP with partial credit per word
+        // Fuzzy alignment DP with partial credit per word, plus 2->1 and 1->2 merge/split handling.
         int n=want.size(), g=got.size();
         double[][] dp=new double[n+1][g+1];
         for(int i=n-1;i>=0;i--)for(int j=g-1;j>=0;j--){
             double take=wordSimilarity(want.get(i),got.get(j))+dp[i+1][j+1];
-            // Handle merged adjacent tokens common in Whisper Urdu output (e.g. "جارہاں" for "जा रहा").
+            // 2 expected words merged into 1 heard token (e.g. "जारहा" / "पताही" / "نہیںہے")
             if(i+1<n && !want.get(i).startsWith("#") && !want.get(i+1).startsWith("#")
                     && !got.get(j).startsWith("#") && got.get(j).length()>=4){
                 double ms=wordSimilarity(want.get(i)+want.get(i+1),got.get(j));
-                if(ms>=0.75) take=Math.max(take,2.0*ms+dp[i+2][j+1]);
+                if(ms>=0.72) take=Math.max(take,2.0*ms+dp[i+2][j+1]);
+            }
+            // 1 expected word split into 2 heard tokens (e.g. "जोम्बो जो" / "ओडि यंस")
+            if(j+1<g && !want.get(i).startsWith("#") && !got.get(j).startsWith("#")
+                    && !got.get(j+1).startsWith("#") && want.get(i).length()>=4){
+                double ms=wordSimilarity(want.get(i),got.get(j)+got.get(j+1));
+                if(ms>=0.72) take=Math.max(take,ms+dp[i+1][j+2]);
             }
             dp[i][j]=Math.max(take,Math.max(dp[i+1][j],dp[i][j+1]));
         }
         double score=dp[0][0];
-        m.matched=(int)Math.round(score);
-        int denom=Math.max(n,g);
-        m.similarity=score/denom;
+        m.matched=Math.min(n,(int)Math.round(score));
+        // Don't unfairly fail an accurate line if Whisper hallucinates 1-2 extra filler words.
+        double denom=n + Math.max(0, g - n) * 0.35;
+        m.similarity=Math.min(1.0, score/Math.max(1.0, denom));
         m.percent=(int)Math.round(m.similarity*100);
-        int tailFrom = Math.max(0, got.size() - 4);
-        int wantTailFrom = Math.max(0, want.size() - 2);
+        int tailFrom = Math.max(0, got.size() - (want.size() >= 7 ? 5 : 4));
+        int wantTailFrom = Math.max(0, want.size() - (want.size() >= 7 ? 3 : 2));
         for (int i = wantTailFrom; i < want.size(); i++) {
             for (int j = tailFrom; j < got.size(); j++) {
                 if (wordsMatch(want.get(i), got.get(j))
                         || (want.get(i).length() >= 4
-                            && wordSimilarity(want.get(i), got.get(j)) >= 0.72)) {
+                            && wordSimilarity(want.get(i), got.get(j)) >= 0.65)) {
                     m.endReached = true;
                 }
                 if (i + 1 < want.size() && !want.get(i).startsWith("#")
                         && !want.get(i + 1).startsWith("#")
                         && !got.get(j).startsWith("#") && got.get(j).length() >= 4
-                        && wordSimilarity(want.get(i) + want.get(i + 1), got.get(j)) >= 0.75) {
+                        && wordSimilarity(want.get(i) + want.get(i + 1), got.get(j)) >= 0.72) {
                     m.endReached = true;
                 }
             }
         }
-        // Bilal v29 majority rule: most words matched + line end reached = correct.
-        // Also pass when >=72% of the line matched so a single dropped tail particle
-        // ("है"/"हूँ") never falsely rejects a clean take. Half-lines (<=50%) still fail.
-        m.pass = m.similarity > 0.50 && (m.endReached || m.similarity >= 0.72);
+        // Accurate majority rule: >=50% + line end reached, OR >=68% overall so one clipped
+        // final particle never falsely rejects a clean take. Half-lines (<=50% without end) still fail.
+        m.pass = (m.similarity >= 0.50 && m.endReached) || m.similarity >= 0.68;
         return m;
     }
 
@@ -632,10 +652,10 @@ public final class TextUtil {
         public List<String> matchedWords=new ArrayList<>();
         public List<String> missedWords=new ArrayList<>();
     }
-    /** dict: word -> heardAs list. Supports multi-word phrases via longest-match n-gram replacement. */
-    public static Match matchDict(String line,String heard,Map<String,List<String>> dict){
-        if(dict==null||dict.isEmpty()) return match(line,heard);
+    private static String applyDict(String heard, Map<String,List<String>> dict){
+        if(dict==null||dict.isEmpty()||heard==null||heard.trim().isEmpty()) return heard==null?"":heard;
         List<String> got=normalizeWords(heard);
+        if(got.isEmpty()) return heard;
         List<String[]> patterns=new ArrayList<>();
         List<String> targets=new ArrayList<>();
         for(Map.Entry<String,List<String>> e:dict.entrySet()){
@@ -651,7 +671,6 @@ public final class TextUtil {
                 targets.add(target);
             }
         }
-        // Sort longest pattern first so multi-word phrases match before single words.
         Integer[] order=new Integer[patterns.size()];
         for(int i=0;i<order.length;i++) order[i]=i;
         java.util.Arrays.sort(order,(a,b)->Integer.compare(patterns.get(b).length,patterns.get(a).length));
@@ -678,9 +697,20 @@ public final class TextUtil {
                 i++;
             }
         }
-        return match(line,sb.toString());
+        return sb.toString();
+    }
+    /** dict: word -> heardAs list. Supports multi-word phrases via longest-match n-gram replacement. */
+    public static Match matchDict(String line,String heard,Map<String,List<String>> dict){
+        return match(line, applyDict(heard, dict));
+    }
+    private static String stripDisplayPunct(String raw){
+        if(raw==null) return "";
+        return raw.replaceAll("^[।॥.,!?;:\"'“”‘’۔؟،؛()\\[\\]]+|[।॥.,!?;:\"'“”‘’۔؟،؛()\\[\\]]+$", "").trim();
     }
     public static Feedback feedback(String line,String heard){
+        return feedback(line, heard, null);
+    }
+    public static Feedback feedback(String line,String heard,Map<String,List<String>> dict){
         Feedback f=new Feedback();
         if(line==null||line.trim().isEmpty()) return f;
         List<String> wantRaw=new ArrayList<>();
@@ -690,21 +720,49 @@ public final class TextUtil {
             if(raw.isEmpty()) continue;
             List<String> parts=normalizeWords(raw);
             if(parts.isEmpty()) continue;
+            String display=stripDisplayPunct(raw);
+            if(display.isEmpty()) display=raw;
             int st=want.size();
             want.addAll(parts);
-            wantRaw.add(raw);
+            wantRaw.add(display);
             rawRange.add(new int[]{st, want.size()});
         }
-        List<String> got=normalizeWords(heard);
+        List<String> got=normalizeWords(applyDict(heard, dict));
         int n=want.size(),m=got.size();
-        int[][] dp=new int[n+1][m+1];
-        for(int i=n-1;i>=0;i--)for(int j=m-1;j>=0;j--)
-            dp[i][j]=wordsMatch(want.get(i),got.get(j))?dp[i+1][j+1]+1:Math.max(dp[i+1][j],dp[i][j+1]);
+        double[][] dp=new double[n+1][m+1];
+        for(int i=n-1;i>=0;i--)for(int j=m-1;j>=0;j--){
+            double sim=wordSimilarity(want.get(i),got.get(j));
+            double take=(sim>=0.60?sim:0.0)+dp[i+1][j+1];
+            if(i+1<n && !want.get(i).startsWith("#") && !want.get(i+1).startsWith("#")
+                    && !got.get(j).startsWith("#") && got.get(j).length()>=4){
+                double ms=wordSimilarity(want.get(i)+want.get(i+1),got.get(j));
+                if(ms>=0.72) take=Math.max(take,2.0*ms+dp[i+2][j+1]);
+            }
+            if(j+1<m && !want.get(i).startsWith("#") && !got.get(j).startsWith("#")
+                    && !got.get(j+1).startsWith("#") && want.get(i).length()>=4){
+                double ms=wordSimilarity(want.get(i),got.get(j)+got.get(j+1));
+                if(ms>=0.72) take=Math.max(take,ms+dp[i+1][j+2]);
+            }
+            dp[i][j]=Math.max(take,Math.max(dp[i+1][j],dp[i][j+1]));
+        }
         boolean[] hit=new boolean[n];
         int i=0,j=0;
         while(i<n&&j<m){
-            if(wordsMatch(want.get(i),got.get(j))){hit[i]=true;i++;j++;}
-            else if(dp[i+1][j]>=dp[i][j+1]) i++; else j++;
+            double sim=wordSimilarity(want.get(i),got.get(j));
+            if(sim>=0.60 && Math.abs(dp[i][j]-(sim+dp[i+1][j+1]))<1e-6){
+                hit[i]=true; i++; j++;
+            } else if(i+1<n && !want.get(i).startsWith("#") && !want.get(i+1).startsWith("#")
+                    && !got.get(j).startsWith("#") && got.get(j).length()>=4
+                    && wordSimilarity(want.get(i)+want.get(i+1),got.get(j))>=0.72
+                    && Math.abs(dp[i][j]-(2.0*wordSimilarity(want.get(i)+want.get(i+1),got.get(j))+dp[i+2][j+1]))<1e-6){
+                hit[i]=true; hit[i+1]=true; i+=2; j++;
+            } else if(j+1<m && !want.get(i).startsWith("#") && !got.get(j).startsWith("#")
+                    && !got.get(j+1).startsWith("#") && want.get(i).length()>=4
+                    && wordSimilarity(want.get(i),got.get(j)+got.get(j+1))>=0.72
+                    && Math.abs(dp[i][j]-(wordSimilarity(want.get(i),got.get(j)+got.get(j+1))+dp[i+1][j+2]))<1e-6){
+                hit[i]=true; i++; j+=2;
+            } else if(dp[i+1][j]>=dp[i][j+1]) i++;
+            else j++;
         }
         for(int r=0;r<wantRaw.size();r++){
             int st=rawRange.get(r)[0], en=rawRange.get(r)[1];
