@@ -7,12 +7,12 @@ import java.util.Map;
 public final class Lang {
     public static final String[] CODES = {"en","hi","ur","bn","ta","te","mr","gu","pa","es","pt","fr","ar","id"};
     public static final String[] NAMES = {"English","हिन्दी","اردو","বাংলা","தமிழ்","తెలుగు","मराठी","ગુજરાતી","ਪੰਜਾਬੀ","Español","Português","Français","العربية","Bahasa Indonesia"};
-    public static volatile int current = 1; // Hindi default for Bilal
+    public static volatile int current = 0; // English default; user can switch anytime
     private static final Map<String,String[]> S = new HashMap<>();
     private Lang(){}
     private static int safeCurrent(){
         int c = current;
-        return (c >= 0 && c < CODES.length) ? c : 1;
+        return (c >= 0 && c < CODES.length) ? c : 0;
     }
     public static boolean isRtl(){ String code = CODES[safeCurrent()]; return code.equals("ur")||code.equals("ar"); }
     public static boolean isMarathi(){ return safeCurrent() == 6; }
