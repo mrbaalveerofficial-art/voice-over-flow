@@ -119,7 +119,7 @@ public class MainActivity extends Activity {
     static final String EXPECTED_CERT_SHA256 =
             "aa58c9914f2b850118d29b60466b29cbcd64cec5bff3afcf085c17650580b56e";
     static final String VERSION_CHECK_ENDPOINT = "https://voiceoverflow.pages.dev/api/version-check";
-    static final String APP_VERSION = "1.0.4";
+    static final String APP_VERSION = "1.0";
     static final String APP_DEEP_LINK_SCHEME = "com.socialwhisper.voiceoverflow";
     // Old mobile-client reversed scheme, kept only as a deep-link fallback.
     static final String OLD_REDIRECT_SCHEME =
@@ -807,19 +807,9 @@ public class MainActivity extends Activity {
     /** Ads placeholder: online + non-premium + founder ads on. No fake network. */
     private View adSlotView() {
         if (!store.adsOn() || !serverAds || !isOnline() || store.isPremium(store.sessionEmail())) return null;
-        LinearLayout c = cardBox();
-        c.setGravity(Gravity.CENTER);
-        TextView t = label(L("Ad", "विज्ञापन"), 12, MUTED, true);
-        t.setGravity(Gravity.CENTER); c.addView(t);
-        String pub = store.adsPublisher(), slot = store.adsSlot();
-        TextView m = label(pub.isEmpty()
-                ? L("Ads space — founder sets publisher/slot in Owner Control",
-                    "विज्ञापन की जगह — फाउंडर ओनर कंट्रोल में सेट करेगा")
-                : L("Ads space • " + pub + (slot.isEmpty() ? "" : " / " + slot),
-                    "विज्ञापन की जगह • " + pub + (slot.isEmpty() ? "" : " / " + slot)),
-                13.5f, MUTED, false);
-        m.setGravity(Gravity.CENTER); c.addView(m);
-        return c;
+        String pub = store.adsPublisher() == null ? "" : store.adsPublisher().trim();
+        if (pub.isEmpty()) return null; // Never show placeholder box to users
+        return null;
     }
     // ---------- bundled font + soft UI sounds (real assets, actually used) ----------
     private Typeface fontRegular = null, fontBold = null;
@@ -1695,8 +1685,15 @@ public class MainActivity extends Activity {
             root.addView(tabBar());
             frame.addView(root);
         }
+        frame.setOnApplyWindowInsetsListener((v, insets) -> {
+            int top = insets.getSystemWindowInsetTop();
+            int bot = insets.getSystemWindowInsetBottom();
+            v.setPadding(0, top, 0, bot);
+            return insets.consumeSystemWindowInsets();
+        });
         screenRoot = frame;
         setContentView(frame);
+        frame.requestApplyInsets();
         // smooth native screen transition
         content.setAlpha(0f); content.setTranslationY(dp(12));
         content.animate().alpha(1f).translationY(0f).setDuration(220)
@@ -1713,30 +1710,42 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setPadding(dp(6), dp(6), dp(6), dp(8));
+        bar.setPadding(dp(8), dp(7), dp(8), dp(9));
         bar.setSoundEffectsEnabled(false);
-        String[][] tabs = {{"home","🏠"},{"previous","🗂"},{"dictionary","📖"},
-                {"snippets","✂"},{"support","💬"}};
+        String[][] tabs = {
+                {"home","home"},
+                {"previous","folder"},
+                {"dictionary","book"},
+                {"snippets","scissors"},
+                {"support","chat"}
+        };
         for (String[] t : tabs) {
             boolean active = currentTab.equals(t[0]);
-            Button b = new Button(this);
-            b.setText(t[1] + "\n" + Lang.t(t[0]));
-            b.setTextSize(11);
-            b.setTypeface(sans(active));
-            b.setTextColor(active ? CYAN : MUTED);
+            LinearLayout b = new LinearLayout(this);
+            b.setOrientation(LinearLayout.VERTICAL);
+            b.setGravity(Gravity.CENTER);
             if (active) {
-                GradientDrawable pill = rounded(Color.parseColor("#142F4B"), 14);
-                pill.setStroke(dp(1), Color.parseColor("#1F4F70"));
+                GradientDrawable pill = rounded(Color.parseColor("#132F4B"), 14);
+                pill.setStroke(dp(1), Color.parseColor("#1F5477"));
                 b.setBackground(pill);
             } else {
                 b.setBackgroundColor(Color.TRANSPARENT);
             }
-            b.setAllCaps(false);
-            b.setTextIsSelectable(false);
-            b.setLongClickable(false);
+            b.setPadding(dp(2), dp(7), dp(2), dp(6));
+            b.setClickable(true);
+            b.setFocusable(true);
             b.setSoundEffectsEnabled(false);
-            b.setStateListAnimator(null);
-            b.setPadding(dp(2), dp(7), dp(2), dp(7));
+            ImageView iv = Icons.view(this, t[1], active ? CYAN : MUTED, 20);
+            b.addView(iv, new LinearLayout.LayoutParams(dp(20), dp(20)));
+            TextView tv = label(Lang.t(t[0]), 10.5f, active ? CYAN : MUTED, active);
+            tv.setSingleLine(true);
+            tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            tv.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams tvLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            tvLp.topMargin = dp(3);
+            tv.setLayoutParams(tvLp);
+            b.addView(tv);
             LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             tLp.setMargins(dp(2), 0, dp(2), 0);
@@ -1824,29 +1833,42 @@ public class MainActivity extends Activity {
         attachClickFeedback(b, text);
         return b;
     }
-    /** Professional row: icon left, title, subtitle under it, chevron right. */
-    private View rowButton(String icon, String title, String sub, Runnable action) {
+    /** Vector-icon row button: rounded tinted vector badge left, title + 1-line description, crisp chevron right. */
+    private View rowButtonIcon(String iconName, int iconColor, int badgeBg,
+                               String title, String sub, Runnable action) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setBackground(rippleBordered(CARD, BORDER, 16));
-        row.setPadding(dp(14), dp(13), dp(14), dp(13));
+        row.setPadding(dp(13), dp(12), dp(13), dp(12));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(8);
+        lp.topMargin = dp(9);
         row.setLayoutParams(lp);
-        TextView ic = label(icon, 21, TEXT, false);
-        ic.setGravity(Gravity.CENTER);
-        ic.setLayoutParams(new LinearLayout.LayoutParams(dp(38), ViewGroup.LayoutParams.WRAP_CONTENT));
+        View ic = Icons.badge(this, iconName, iconColor, badgeBg, 40, 20);
+        LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        icLp.rightMargin = dp(13);
+        ic.setLayoutParams(icLp);
         row.addView(ic);
         LinearLayout texts = new LinearLayout(this);
         texts.setOrientation(LinearLayout.VERTICAL);
         texts.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        texts.addView(label(title, 16, TEXT, true));
-        if (sub != null && !sub.isEmpty()) texts.addView(label(sub, 13, MUTED, false));
+        TextView tTitle = label(title, 15.5f, TEXT, true);
+        tTitle.setSingleLine(true);
+        tTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        texts.addView(tTitle);
+        if (sub != null && !sub.isEmpty()) {
+            TextView tSub = label(sub, 12.5f, MUTED, false);
+            tSub.setMaxLines(2);
+            texts.addView(tSub);
+        }
         row.addView(texts);
-        row.addView(label("›", 22, MUTED, false));
+        ImageView chev = Icons.view(this, "chevron_right", MUTED, 18);
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(dp(18), dp(18));
+        cLp.leftMargin = dp(8);
+        chev.setLayoutParams(cLp);
+        row.addView(chev);
         row.setClickable(true);
         row.setFocusable(true);
         row.setLongClickable(false);
@@ -1855,21 +1877,51 @@ public class MainActivity extends Activity {
         row.setOnClickListener(v -> action.run());
         return row;
     }
-    /** Clean single-line Studio toggle row with aligned ON/OFF or value badge pill. */
+    /** Automatically upgrades legacy emoji rowButton calls to premium vector icons. */
+    private View rowButton(String icon, String title, String sub, Runnable action) {
+        return rowButtonIcon(Icons.mapEmoji(icon), CYAN, Color.parseColor("#132642"),
+                title, sub, action);
+    }
+    private Button bigButtonIcon(String iconName, String text, int bg, int fg) {
+        Button b = bigButton(text, bg, fg);
+        b.setCompoundDrawablesWithIntrinsicBounds(Icons.get(this, iconName, fg, 20), null, null, null);
+        b.setCompoundDrawablePadding(dp(10));
+        b.setGravity(Gravity.CENTER);
+        return b;
+    }
+    private View iconCircleButton(String iconName, String talkLabel, int sizeDp, int bg, int fg, Runnable action) {
+        FrameLayout f = new FrameLayout(this);
+        f.setBackground(bg == Color.TRANSPARENT ? ripple(Color.argb(40, 255, 255, 255), 999) : rippleBordered(bg, BORDER, 999));
+        f.setLayoutParams(new LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp)));
+        f.setClickable(true);
+        f.setFocusable(true);
+        f.setSoundEffectsEnabled(false);
+        ImageView iv = Icons.view(this, iconName, fg, Math.max(18, sizeDp / 2));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                dp(Math.max(18, sizeDp / 2)), dp(Math.max(18, sizeDp / 2)));
+        lp.gravity = Gravity.CENTER;
+        f.addView(iv, lp);
+        attachClickFeedback(f, talkLabel);
+        f.setOnClickListener(v -> action.run());
+        return f;
+    }
+    /** Clean single-line Studio toggle row with crisp vector icon + aligned ON/OFF or value badge pill. */
     private View studioToggleRow(String icon, String title, String badgeText,
                                  boolean active, Runnable action) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setBackground(rippleBordered(CARD, BORDER, 14));
-        row.setPadding(dp(14), dp(12), dp(12), dp(12));
+        row.setPadding(dp(13), dp(11), dp(12), dp(11));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = dp(7);
         row.setLayoutParams(lp);
-        TextView ic = label(icon, 18, TEXT, false);
-        ic.setGravity(Gravity.CENTER);
-        ic.setLayoutParams(new LinearLayout.LayoutParams(dp(32), ViewGroup.LayoutParams.WRAP_CONTENT));
+        View ic = Icons.badge(this, Icons.mapEmoji(icon), active ? Color.parseColor("#34D399") : MUTED,
+                active ? Color.parseColor("#0B3A2C") : Color.parseColor("#1B2844"), 32, 16);
+        LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(dp(32), dp(32));
+        icLp.rightMargin = dp(11);
+        ic.setLayoutParams(icLp);
         row.addView(ic);
         TextView tv = label(title, 15, TEXT, true);
         tv.setSingleLine(true);
@@ -2545,132 +2597,155 @@ public class MainActivity extends Activity {
         JSONObject user = store.currentUser();
         String name = user != null ? user.optString("name", "") : "";
         LinearLayout l = column();
-        // top row: menu, logo+name, avatar
+        // Top row: crisp compact menu icon | logo + full "Voice Over Flow" | avatar
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
-        Button menu = new Button(this);
-        menu.setText("☰"); menu.setTextSize(22); menu.setTextColor(TEXT);
-        menu.setBackgroundColor(Color.TRANSPARENT); menu.setAllCaps(false);
-        menu.setTextIsSelectable(false); menu.setLongClickable(false);
-        menu.setSoundEffectsEnabled(false);
-        menu.setStateListAnimator(null);
-        attachClickFeedback(menu, L("Menu", "मेनू"));
-        menu.setOnClickListener(v -> showDrawer());
+        View menu = iconCircleButton("menu", L("Menu", "मेनू"), 42, CARD, TEXT, this::showDrawer);
         top.addView(menu);
-        ImageView lg = logo(44);
-        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(dp(44), dp(44));
-        llp.leftMargin = dp(6); lg.setLayoutParams(llp);
+        ImageView lg = logo(38);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(dp(38), dp(38));
+        llp.leftMargin = dp(10); lg.setLayoutParams(llp);
         top.addView(lg);
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
         titles.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        titles.setPadding(dp(10), 0, 0, 0);
-        titles.addView(label("Voice Over Flow", 19, TEXT, true));
-        titles.addView(label("Social Whisper", 12.5f, CYAN, false));
+        titles.setPadding(dp(10), 0, dp(8), 0);
+        TextView brand = label("Voice Over Flow", 17.5f, TEXT, true);
+        brand.setSingleLine(true);
+        brand.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        titles.addView(brand);
+        TextView subBrand = label("Social Whisper", 11.5f, CYAN, false);
+        subBrand.setSingleLine(true);
+        titles.addView(subBrand);
         top.addView(titles);
         Button avatar = new Button(this);
-        avatar.setText(name.isEmpty() ? "👤" : nameOrInitial(name));
-        avatar.setTextSize(17); avatar.setTextColor(DARK_ON_CYAN); avatar.setTypeface(sans(true));
-        avatar.setBackground(ripple(CYAN, 24)); avatar.setAllCaps(false);
+        avatar.setText(name.isEmpty() ? "V" : nameOrInitial(name));
+        avatar.setTextSize(16); avatar.setTextColor(DARK_ON_CYAN); avatar.setTypeface(sans(true));
+        avatar.setBackground(ripple(CYAN, 999)); avatar.setAllCaps(false);
         avatar.setTextIsSelectable(false); avatar.setLongClickable(false);
         avatar.setSoundEffectsEnabled(false);
         avatar.setStateListAnimator(null);
-        avatar.setLayoutParams(new LinearLayout.LayoutParams(dp(46), dp(46)));
+        avatar.setPadding(0, 0, 0, 0);
+        avatar.setLayoutParams(new LinearLayout.LayoutParams(dp(42), dp(42)));
         attachClickFeedback(avatar, Lang.t("account"));
         avatar.setOnClickListener(v -> showAccount());
         top.addView(avatar);
         l.addView(top);
-        space(l, 12);
-        l.addView(label(Lang.t("welcome") + (name.isEmpty() ? "" : ", " + name) + " 👋", 21, TEXT, true));
+        space(l, 18);
+        TextView greet = label(Lang.t("welcome") + (name.isEmpty() ? "" : ", " + name), 21, TEXT, true);
+        l.addView(greet);
         if (store.isPremium(store.sessionEmail()))
-            l.addView(label("⭐ " + store.premiumLabel(store.sessionEmail()), 14, GOLD, true));
-        space(l, 8);
+            l.addView(label(store.premiumLabel(store.sessionEmail()), 13, GOLD, true));
+        space(l, 10);
 
-        // Quick-Resume card if an unfinished session exists; else compact engine ready badge.
+        // Quick-Resume card if an unfinished session exists; else sleek engine ready pill.
         if (!lines.isEmpty() && current >= 0 && current < lines.size()) {
             LinearLayout resCard = cardBox();
             resCard.setBackground(rippleBordered(Color.parseColor("#112A3E"),
-                    Color.parseColor("#1F4F70"), 16));
+                    Color.parseColor("#1F5477"), 16));
             resCard.setClickable(true);
             resCard.setFocusable(true);
             resCard.setSoundEffectsEnabled(false);
             attachClickFeedback(resCard, L("Resume recording", "रिकॉर्डिंग जारी रखो"));
-            resCard.addView(label(L("▶ Resume recording · Line " + (current + 1) + " / " + lines.size(),
-                    "▶ रिकॉर्डिंग जारी रखो · लाइन " + (current + 1) + " / " + lines.size()),
-                    16.5f, CYAN, true));
-            resCard.addView(label(L(savedTakeCount() + " takes saved · Fast 6s offline check",
-                    savedTakeCount() + " रिकॉर्डिंग सेव · तेज़ 6s ऑफ़लाइन जाँच"), 13.5f, MUTED, false));
+            LinearLayout rh = new LinearLayout(this);
+            rh.setOrientation(LinearLayout.HORIZONTAL);
+            rh.setGravity(Gravity.CENTER_VERTICAL);
+            rh.addView(Icons.badge(this, "play", CYAN, Color.parseColor("#163B59"), 34, 15));
+            LinearLayout rtx = new LinearLayout(this);
+            rtx.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout.LayoutParams rtxLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            rtxLp.leftMargin = dp(11);
+            rtx.setLayoutParams(rtxLp);
+            rtx.addView(label(L("Resume recording · Line " + (current + 1) + " / " + lines.size(),
+                    "रिकॉर्डिंग जारी रखो · लाइन " + (current + 1) + " / " + lines.size()),
+                    15.5f, CYAN, true));
+            rtx.addView(label(L(savedTakeCount() + " takes saved · Offline check ready",
+                    savedTakeCount() + " रिकॉर्डिंग सेव · ऑफ़लाइन जाँच तैयार"), 12.5f, MUTED, false));
+            rh.addView(rtx);
+            rh.addView(Icons.view(this, "chevron_right", CYAN, 18));
+            resCard.addView(rh);
             resCard.setOnClickListener(v -> showStudio());
             l.addView(resCard);
             space(l, 8);
         } else {
             boolean earOk = WhisperEar.isReady();
             String earTxt = earOk
-                    ? L("● Offline ear ready · 6s fast check lock", "● ऑफ़लाइन कान तैयार · 6 सेकंड तेज़ जाँच लॉक")
-                    : L("◌ Offline ear loading… · 6s fast check lock", "◌ ऑफ़लाइन कान तैयार हो रहा है… · 6 सेकंड जाँच लॉक");
-            TextView badge = label(earTxt, 13.5f,
-                    earOk ? Color.parseColor("#34D399") : GOLD, true);
-            GradientDrawable badgeBg = rounded(CARD, 12);
+                    ? L("Offline ear ready · Fast 6s check", "ऑफ़लाइन कान तैयार · तेज़ 6s जाँच")
+                    : L("Preparing offline ear…", "ऑफ़लाइन कान तैयार हो रहा है…");
+            LinearLayout badgeRow = new LinearLayout(this);
+            badgeRow.setOrientation(LinearLayout.HORIZONTAL);
+            badgeRow.setGravity(Gravity.CENTER_VERTICAL);
+            GradientDrawable badgeBg = rounded(CARD, 999);
             badgeBg.setStroke(dp(1), earOk
                     ? Color.parseColor("#145E47") : Color.parseColor("#6B4D0C"));
-            badge.setBackground(badgeBg);
-            badge.setPadding(dp(12), dp(8), dp(12), dp(8));
-            l.addView(badge);
-            space(l, 10);
+            badgeRow.setBackground(badgeBg);
+            badgeRow.setPadding(dp(12), dp(7), dp(14), dp(7));
+            View statusDot = new View(this);
+            GradientDrawable sdBg = new GradientDrawable();
+            sdBg.setShape(GradientDrawable.OVAL);
+            sdBg.setColor(earOk ? Color.parseColor("#34D399") : GOLD);
+            statusDot.setBackground(sdBg);
+            LinearLayout.LayoutParams sdLp = new LinearLayout.LayoutParams(dp(8), dp(8));
+            sdLp.rightMargin = dp(8);
+            statusDot.setLayoutParams(sdLp);
+            badgeRow.addView(statusDot);
+            badgeRow.addView(label(earTxt, 12.5f,
+                    earOk ? Color.parseColor("#34D399") : GOLD, true));
+            LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            badgeRow.setLayoutParams(brLp);
+            l.addView(badgeRow);
+            space(l, 12);
         }
 
-        Button add = bigButton("🎙   " + Lang.t("add_script"), CYAN, DARK_ON_CYAN);
-        add.setTextSize(20);
-        add.setGravity(Gravity.CENTER);
+        // Primary CTA: Add Script with crisp vector mic icon & 1-line subtitle
+        Button add = bigButtonIcon("mic", Lang.t("add_script"), CYAN, DARK_ON_CYAN);
+        add.setTextSize(18);
         add.setOnClickListener(v -> showAddScript(prefs.getString("draft", "")));
         l.addView(add);
+        TextView addSub = label(Lang.t("desc_add_script"), 12.5f, MUTED, false);
+        addSub.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams asLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        asLp.topMargin = dp(5);
+        addSub.setLayoutParams(asLp);
+        l.addView(addSub);
+        space(l, 10);
 
-        View prevBtn = rowButton("🗂", Lang.t("previous"),
-                L("Saved scripts & voice-overs", "पिछली स्क्रिप्ट और आवाज़"), this::showPrevious);
-        l.addView(prevBtn);
-        View aiBtn = rowButton("🤖", L("AI Assistant", "एआई असिस्टेंट"),
-                L("Hooks, titles & script help", "हुक, टाइटल और स्क्रिप्ट मदद"),
-                this::showAssistant);
+        // No duplicate Previous card here (Previous lives in the bottom tab bar).
+        // No fake Ad placeholder card.
+        View aiBtn = rowButtonIcon("sparkles", Color.parseColor("#A78BFA"), Color.parseColor("#211A3D"),
+                Lang.t("ai_assistant"), Lang.t("desc_ai"), this::showAssistant);
         l.addView(aiBtn);
-        View toolsBtn = rowButton("🧰", Lang.t("tools"),
-                L("Practice, room check & more", "प्रैक्टिस, रूम चेक और टूल्स"), this::showTools);
+        View toolsBtn = rowButtonIcon("sliders", CYAN, Color.parseColor("#112C45"),
+                Lang.t("tools"), Lang.t("desc_tools"), this::showTools);
         l.addView(toolsBtn);
         if (store.isManager() && !store.isOwner())
-            l.addView(rowButton("🛡", L("Manager Panel", "मैनेजर पैनल"),
+            l.addView(rowButtonIcon("shield", GOLD, Color.parseColor("#332709"),
+                    L("Manager Panel", "मैनेजर पैनल"),
                     L("Support & Premium", "सपोर्ट और प्रीमियम"), this::showManagerPanel));
-        View adHome = adSlotView();
-        if (adHome != null) l.addView(adHome);
 
         setScreen(l, true);
         if (!maybeStartTour("tour_home_v33", Arrays.asList(
                 new TourStep(menu,
                         L("Menu & Settings", "मेनू और सेटिंग"),
-                        L("Change language, mic settings, voice guide, or replay this tutorial.",
-                                "यहाँ से भाषा, माइक सेटिंग, आवाज़ गाइड या ट्यूटोरियल खोल सकते हो।"),
-                        L("Settings → Voice, Text & Language switches English ↔ Hindi anytime.",
-                                "सेटिंग → आवाज़ और भाषा से कभी भी इंग्लिश ↔ हिंदी बदल सकते हो।")),
+                        L("Open Settings, How it works, and About from here.",
+                                "यहाँ से सेटिंग, कैसे काम करता है और ऐप जानकारी खोलें।"),
+                        L("Settings lets you switch language and TalkBack anytime.",
+                                "सेटिंग में कभी भी भाषा और बोलकर पढ़ना बदल सकते हैं।")),
                 new TourStep(add,
-                        L("Start a voice-over", "नई वॉइस-ओवर शुरू करो"),
-                        L("Paste your script here. It splits into easy lines and opens Studio immediately.",
-                                "यहाँ स्क्रिप्ट पेस्ट करो। ऐप आसान लाइनों में बाँटकर तुरंत स्टूडियो खोल देगा।"),
-                        L("Auto-check has already tuned your mic & ear.",
-                                "ऑटो जाँच पहले ही माइक और कान तैयार कर चुकी है।")),
-                new TourStep(prevBtn,
-                        L("Saved scripts & audio", "पिछली स्क्रिप्ट और आवाज़"),
-                        L("Resume unfinished sessions or re-download finished voice-overs.",
-                                "अधूरी रिकॉर्डिंग जारी रखो या तैयार आवाज़ फिर से डाउनलोड करो।"),
+                        Lang.t("add_script"),
+                        Lang.t("desc_add_script"),
                         null),
                 new TourStep(aiBtn,
-                        L("AI Assistant", "एआई असिस्टेंट"),
-                        L("Get hooks, titles, or smoother lines by typing or speaking.",
-                                "बोलकर या लिखकर दमदार हुक, टाइटल या आसान लाइन पाओ।"),
+                        Lang.t("ai_assistant"),
+                        Lang.t("desc_ai"),
                         null),
                 new TourStep(toolsBtn,
-                        L("Tools", "टूल्स"),
-                        L("Practice mode, room noise check, hard-word trainer, and more.",
-                                "प्रैक्टिस मोड, कमरे का शोर जाँच और बाकी टूल्स यहाँ मिलेंगे।"),
+                        Lang.t("tools"),
+                        Lang.t("desc_tools"),
                         null)
         ))) {
             guide("home", L("Welcome to Voice Over Flow. Tap Add script to begin.",
@@ -2718,35 +2793,37 @@ public class MainActivity extends Activity {
         TextView em = labelRaw(user != null ? user.optString("email") : "", 13.5f, MUTED, false);
         em.setGravity(Gravity.CENTER); panel.addView(em);
         if (store.isOwner()) {
-            TextView own = label(L("👑 Owner", "👑 मालिक"), 13.5f, GOLD, true);
+            TextView own = label(L("Owner", "मालिक"), 12.5f, GOLD, true);
             own.setGravity(Gravity.CENTER); panel.addView(own);
         }
-        space(panel, 14);
-        Object[][] items = {
-            {"🤖", L("AI Assistant", "एआई असिस्टेंट"), (Runnable) this::showAssistant},
-            {"⚙", Lang.t("settings"), (Runnable) this::showSettings},
-            {"👤", Lang.t("account"), (Runnable) this::showAccount},
-            {"🗣", L("Voice guide: ", "बोलकर बताए: ")
-                    + (talkBackMode() ? Lang.t("on") : Lang.t("off")),
-                (Runnable) () -> { setTalkBackMode(!talkBackMode()); showHome(); }},
-            {"💬", L("Support & Feedback", "मदद और सुझाव"), (Runnable) this::showSupport},
-            {"❓", Lang.t("how"), (Runnable) this::showHowItWorks},
-            {"ℹ", Lang.t("about"), (Runnable) this::showAbout},
-        };
+        space(panel, 16);
+        java.util.List<Object[]> itemsList = new java.util.ArrayList<>();
+        itemsList.add(new Object[]{"settings", CYAN, Color.parseColor("#112C45"),
+                Lang.t("settings"), Lang.t("desc_settings"), (Runnable) this::showSettings});
+        itemsList.add(new Object[]{"help", Color.parseColor("#34D399"), Color.parseColor("#0B3A2C"),
+                Lang.t("how"), Lang.t("desc_how"), (Runnable) this::showHowItWorks});
+        itemsList.add(new Object[]{"info", Color.parseColor("#93C5FD"), Color.parseColor("#172A4D"),
+                Lang.t("about"), Lang.t("desc_about"), (Runnable) this::showAbout});
+        if (store.isOwner()) {
+            itemsList.add(new Object[]{"crown", GOLD, Color.parseColor("#332709"),
+                    Lang.t("owner_control"), L("Admin management", "एडमिन कंट्रोल"), (Runnable) this::showOwnerGate});
+        }
         ScrollView ps = new ScrollView(this);
+        ps.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        ps.setSoundEffectsEnabled(false);
         LinearLayout plist = new LinearLayout(this);
         plist.setOrientation(LinearLayout.VERTICAL);
-        for (int i = 0; i < items.length; i++) {
-            final Runnable act = (Runnable) items[i][2];
-            Button b = bigButton(items[i][0] + "  " + items[i][1], CARD, TEXT);
-            b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-            b.setAlpha(0f); b.setTranslationX(-dp(26));
-            b.setOnClickListener(v -> { closeDrawer(false); act.run(); });
-            plist.addView(b);
+        for (int i = 0; i < itemsList.size(); i++) {
+            final Object[] it = itemsList.get(i);
+            final Runnable act = (Runnable) it[5];
+            View row = rowButtonIcon((String) it[0], (Integer) it[1], (Integer) it[2],
+                    (String) it[3], (String) it[4], () -> { closeDrawer(false); act.run(); });
+            row.setAlpha(0f); row.setTranslationX(-dp(20));
+            plist.addView(row);
             final int idx = i;
-            ui.postDelayed(() -> b.animate().alpha(1f).translationX(0)
-                    .setDuration(260).setInterpolator(new OvershootInterpolator(1.1f)).start(),
-                    90 + idx * 45L);
+            ui.postDelayed(() -> row.animate().alpha(1f).translationX(0)
+                    .setDuration(220).setInterpolator(new DecelerateInterpolator()).start(),
+                    60 + idx * 45L);
         }
         ps.addView(plist);
         panel.addView(ps, new LinearLayout.LayoutParams(
@@ -2831,27 +2908,62 @@ public class MainActivity extends Activity {
     }
     private void showAbout() {
         LinearLayout l = column();
-        l.addView(logo(100)); space(l, 12);
-        TextView t = label("Voice Over Flow\nVersion 1.0.4\nPublisher: Social Whisper", 19, TEXT, true);
-        t.setGravity(Gravity.CENTER); l.addView(t);
-        space(l, 10);
-        l.addView(label(L(
-                "Paste a script, record line by line with fast offline checking, "
-                        + "and get one ready voice-over audio.",
-                "स्क्रिप्ट डालो, लाइन बाय लाइन बोलो, ऐप तेज़ ऑफ़लाइन जाँच करेगा, "
-                        + "और आख़िर में एक तैयार वॉइस-ओवर ऑडियो मिलेगा।"), 16.5f, TEXT, false));
-        Button privacy = bigButton("🔒  " + Lang.t("privacy"), CARD2, TEXT);
-        privacy.setOnClickListener(v -> showPrivacy(this::showAbout));
-        l.addView(privacy);
-        Button terms = bigButton("📄  " + Lang.t("terms"), CARD2, TEXT);
-        terms.setOnClickListener(v -> showTerms());
-        l.addView(terms);
-        Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
+        LinearLayout hero = cardBox();
+        hero.setGravity(Gravity.CENTER_HORIZONTAL);
+        hero.setPadding(dp(20), dp(22), dp(20), dp(20));
+        hero.addView(logo(74));
+        space(hero, 12);
+        TextView appName = label("Voice Over Flow", 23, TEXT, true);
+        appName.setGravity(Gravity.CENTER);
+        hero.addView(appName);
+        space(hero, 6);
+        TextView verPill = label(Lang.t("version") + " " + APP_VERSION, 12, CYAN, true);
+        GradientDrawable vpBg = rounded(Color.parseColor("#132F4B"), 999);
+        vpBg.setStroke(dp(1), Color.parseColor("#1F5477"));
+        verPill.setBackground(vpBg);
+        verPill.setPadding(dp(12), dp(4), dp(12), dp(4));
+        LinearLayout.LayoutParams vpLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vpLp.gravity = Gravity.CENTER_HORIZONTAL;
+        verPill.setLayoutParams(vpLp);
+        hero.addView(verPill);
+        space(hero, 10);
+        TextView tag = label(Lang.t("tagline"), 13.5f, MUTED, false);
+        tag.setGravity(Gravity.CENTER);
+        hero.addView(tag);
+        l.addView(hero);
+
+        space(l, 14);
+        l.addView(label(Lang.t("info_legal"), 11.5f, CYAN, true));
+        l.addView(rowButtonIcon("sparkles", CYAN, Color.parseColor("#112C45"),
+                "Social Whisper", Lang.t("publisher_role"),
+                () -> toast("Social Whisper · mrbaalveerofficial@gmail.com")));
+        l.addView(rowButtonIcon("mail", Color.parseColor("#34D399"), Color.parseColor("#0B3A2C"),
+                Lang.t("support"), Lang.t("desc_support_about"), this::showSupport));
+        l.addView(rowButtonIcon("shield", Color.parseColor("#60A5FA"), Color.parseColor("#142B4F"),
+                Lang.t("privacy"), Lang.t("desc_privacy"), () -> showPrivacy(this::showAbout)));
+        l.addView(rowButtonIcon("file_text", Color.parseColor("#A78BFA"), Color.parseColor("#211A3D"),
+                Lang.t("terms"), Lang.t("desc_terms"), this::showTerms));
+        l.addView(rowButtonIcon("code", GOLD, Color.parseColor("#332709"),
+                Lang.t("licenses"), Lang.t("desc_licenses"), () -> {
+                    new AlertDialog.Builder(this)
+                            .setTitle(Lang.t("licenses"))
+                            .setMessage("• whisper.cpp (MIT License)\n  On-device offline speech recognition.\n\n• Noto Fonts (SIL Open Font License 1.1)\n  Multilingual typography across 14 scripts.")
+                            .setPositiveButton("OK", null)
+                            .show();
+                }));
+
+        space(l, 14);
+        TextView copy = label("© 2026 Social Whisper · All rights reserved", 12, MUTED, false);
+        copy.setGravity(Gravity.CENTER);
+        l.addView(copy);
+        space(l, 8);
+        Button back = bigButtonIcon("arrow_left", Lang.t("back"), CARD, TEXT);
         back.setOnClickListener(v -> showHome());
         l.addView(back);
         setScreen(l, true);
-        guide("about", L("This is Voice Over Flow by Social Whisper, version 1.0.4.",
-                "ये वॉइस ओवर फ्लो है, सोशल विस्पर का ऐप, वर्ज़न 1.0.4।"));
+        guide("about", L("Voice Over Flow, version 1.0, by Social Whisper.",
+                "वॉइस ओवर फ्लो, वर्ज़न 1.0, सोशल विस्पर।"));
     }
     private String privacyText() {
         if (Lang.isHindi()) return "प्राइवेसी पॉलिसी — Voice Over Flow\nप्रकाशक: Social Whisper\nलागू तारीख़: 26 दिसंबर 2026\n\n"
@@ -2971,29 +3083,77 @@ public class MainActivity extends Activity {
     private void showAccount() {
         JSONObject user = store.currentUser();
         LinearLayout l = column();
-        l.addView(label("👤 " + Lang.t("account"), 24, TEXT, true));
+        l.addView(label(Lang.t("account"), 24, TEXT, true));
         space(l, 12);
         if (user != null) {
+            String uName = user.optString("name", "");
+            String uEmail = user.optString("email", "");
             LinearLayout c = cardBox();
-            c.addView(labelRaw(user.optString("name"), 20, TEXT, true));
-            c.addView(labelRaw(user.optString("email"), 15, MUTED, false));
-            c.addView(label("⭐ " + store.premiumLabel(user.optString("email")), 15, GOLD, true));
-            c.addView(label(store.isOwner() ? L("👑 Owner", "👑 मालिक")
-                    : store.isManager() ? L("🛡 Manager", "🛡 मैनेजर") : L("User", "यूज़र"), 14, CYAN, false));
+            c.setGravity(Gravity.CENTER_HORIZONTAL);
+            c.setPadding(dp(20), dp(22), dp(20), dp(20));
+            TextView av = labelRaw(uName.isEmpty() ? "V" : nameOrInitial(uName), 26, DARK_ON_CYAN, true);
+            av.setGravity(Gravity.CENTER);
+            av.setBackground(rounded(CYAN, 999));
+            LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(dp(64), dp(64));
+            avLp.gravity = Gravity.CENTER_HORIZONTAL;
+            av.setLayoutParams(avLp);
+            c.addView(av);
+            space(c, 12);
+            TextView nm = labelRaw(uName.isEmpty() ? uEmail : uName, 20, TEXT, true);
+            nm.setGravity(Gravity.CENTER);
+            c.addView(nm);
+            TextView em = labelRaw(uEmail, 13.5f, MUTED, false);
+            em.setGravity(Gravity.CENTER);
+            c.addView(em);
+            space(c, 10);
+            LinearLayout badges = new LinearLayout(this);
+            badges.setOrientation(LinearLayout.HORIZONTAL);
+            badges.setGravity(Gravity.CENTER);
+            TextView plan = label(store.premiumLabel(uEmail), 11.5f, GOLD, true);
+            GradientDrawable plBg = rounded(Color.parseColor("#332709"), 999);
+            plBg.setStroke(dp(1), Color.parseColor("#6B4D0C"));
+            plan.setBackground(plBg);
+            plan.setPadding(dp(12), dp(4), dp(12), dp(4));
+            badges.addView(plan);
+            if (store.isOwner() || store.isManager()) {
+                TextView role = label(store.isOwner() ? L("Owner", "मालिक") : L("Manager", "मैनेजर"), 11.5f, CYAN, true);
+                GradientDrawable rlBg = rounded(Color.parseColor("#132F4B"), 999);
+                rlBg.setStroke(dp(1), Color.parseColor("#1F5477"));
+                role.setBackground(rlBg);
+                role.setPadding(dp(12), dp(4), dp(12), dp(4));
+                LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rLp.leftMargin = dp(8);
+                role.setLayoutParams(rLp);
+                badges.addView(role);
+            }
+            c.addView(badges);
             l.addView(c);
         }
-        if (store.isManager() && !store.isOwner())
-            l.addView(rowButton("🛡", "Manager Panel", L("Support + Premium", "सपोर्ट + प्रीमियम"), this::showManagerPanel));
-        Button out = bigButton("🚪  " + Lang.t("sign_out"), CARD, RED);
-        out.setOnClickListener(v -> confirm(L("Sign out?", "साइन आउट?"),
-                L("You will need to sign in again.", "फिर से साइन इन करना होगा।"), () -> {
-            store.signOut();
-            afterAuthChanged();
-            speak(L("Signed out.", "साइन आउट हो गया।"));
-            showAuth();
-        }));
-        l.addView(out);
-        Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
+        space(l, 14);
+        l.addView(label(Lang.t("preferences"), 11.5f, CYAN, true));
+        int safeLang = Math.max(0, Math.min(Lang.NAMES.length - 1, Lang.current));
+        l.addView(rowButtonIcon("globe", CYAN, Color.parseColor("#112C45"),
+                Lang.t("language"), Lang.NAMES[safeLang] + " · " + Lang.t("desc_language"),
+                () -> showLanguagePicker(this::showAccount)));
+        if (store.isManager() && !store.isOwner()) {
+            l.addView(rowButtonIcon("shield", GOLD, Color.parseColor("#332709"),
+                    L("Manager Panel", "मैनेजर पैनल"),
+                    L("Support & Premium", "सपोर्ट और प्रीमियम"), this::showManagerPanel));
+        }
+        space(l, 14);
+        l.addView(label(Lang.t("session"), 11.5f, CYAN, true));
+        l.addView(rowButtonIcon("logout", RED, Color.parseColor("#3B161B"),
+                Lang.t("sign_out"), Lang.t("desc_sign_out"),
+                () -> confirm(L("Sign out?", "साइन आउट?"),
+                        L("You will need to sign in again.", "फिर से साइन इन करना होगा।"), () -> {
+                    store.signOut();
+                    afterAuthChanged();
+                    speak(L("Signed out.", "साइन आउट हो गया।"));
+                    showAuth();
+                })));
+        space(l, 8);
+        Button back = bigButtonIcon("arrow_left", Lang.t("back"), CARD, TEXT);
         back.setOnClickListener(v -> showHome());
         l.addView(back);
         setScreen(l, true);
@@ -3657,7 +3817,7 @@ public class MainActivity extends Activity {
         top.setGravity(Gravity.CENTER_VERTICAL);
         FrameLayout menuWrap = new FrameLayout(this);
         menuWrap.setLayoutParams(new LinearLayout.LayoutParams(dp(56), dp(56)));
-        menuWrap.addView(roundTopButton("☰", L("Menu", "मेनू"),
+        menuWrap.addView(iconCircleButton("menu", L("Menu", "मेनू"), 52, CARD2, TEXT,
                 () -> { if (!recording && !checking) showDrawer(); }));
         View dot = new View(this);
         GradientDrawable dotBg = new GradientDrawable();
@@ -3699,7 +3859,7 @@ public class MainActivity extends Activity {
         more.setOrientation(LinearLayout.VERTICAL);
         more.setVisibility(View.GONE);
         studioMorePanel = more;
-        View moreTopBtn = roundTopButton("•••", L("More controls", "और कंट्रोल"), () -> {
+        View moreTopBtn = iconCircleButton("sliders", L("More controls", "और कंट्रोल"), 52, CARD2, TEXT, () -> {
             if (recording || checking) return;
             boolean show = more.getVisibility() != View.VISIBLE;
             more.setVisibility(show ? View.VISIBLE : View.GONE);
@@ -6024,7 +6184,7 @@ public class MainActivity extends Activity {
                     });
                 }
                 int wBudget = (int) Math.max(800, Math.min(5800, deadlineMs - System.currentTimeMillis()));
-                String wText = wReady ? WhisperEar.transcribe(take, line, wBudget) : null;
+                String wText = wReady ? WhisperEar.transcribeBest(take, line, dict, wBudget) : null;
                 if (cancelFlag.get() || processingCancelled || epoch != accountEpoch) return;
                 if (wText != null && !wText.trim().isEmpty()) {
                     TextUtil.Match m = TextUtil.matchDict(line, wText, dict);
@@ -6079,7 +6239,8 @@ public class MainActivity extends Activity {
                                     + "Preview your take, check again, or retake.");
                     return;
                 }
-                lastHeard = fHeard;
+                final String fDisplayHeard = TextUtil.toReadableHeard(fHeard, line);
+                lastHeard = fDisplayHeard;
                 if (fServerScore >= 0) {
                     lastMatchPct = fServerScore;
                     lastScoreSource = fScoreSrc;
@@ -6116,10 +6277,10 @@ public class MainActivity extends Activity {
                     lastFeedback = TextUtil.feedback(line, fHeard, dict);
                     playSfx("error");
                     showTakeOptions("FAIL", L(
-                            "Line did not match. Heard: " + fHeard + " · "
+                            "Line did not match. Heard: " + fDisplayHeard + " · "
                                     + fBest.matched + " / " + fBest.total
                                     + " words matched.",
-                            "लाइन नहीं मिली। सुना: " + fHeard + " · "
+                            "लाइन नहीं मिली। सुना: " + fDisplayHeard + " · "
                                     + fBest.matched + " / " + fBest.total
                                     + " शब्द मिले।"));
                 }
@@ -7594,46 +7755,27 @@ public class MainActivity extends Activity {
     // ---------------- tools ----------------
     private void showTools() {
         LinearLayout l = column();
-        l.addView(label("🧰 " + Lang.t("tools"), 24, TEXT, true));
+        l.addView(label(Lang.t("tools"), 24, TEXT, true));
+        l.addView(label(Lang.t("desc_tools"), 13, MUTED, false));
         space(l, 8);
-        l.addView(rowButton("⏱", Lang.t("duration"), L("30/45/60/90 second plan", "30/45/60/90 सेकंड प्लान"), this::showDurationPlanner));
-        l.addView(rowButton("🎯", Lang.t("practice"), L("Practice without saving", "बिना सेव किए प्रैक्टिस"), this::showPractice));
-        l.addView(rowButton("🗣", Lang.t("hard_words"), L("Difficult word trainer", "मुश्किल शब्द ट्रेनर"), this::showHardWords));
-        l.addView(rowButton("🏠", Lang.t("room_check"), L("Check room noise", "कमरे का शोर जाँचो"), this::showRoomCheck));
-        l.addView(rowButton("📁", Lang.t("projects"), L("Save & open projects", "प्रोजेक्ट सेव / खोलो"), this::showProjects));
-        l.addView(rowButton("📈", Lang.t("progress"), L("Your recording progress", "मेरी तरक्की"), this::showProgress));
-        l.addView(rowButton("🎬", Lang.t("director"), "डायरेक्टर रिपोर्ट", () -> {
-            if (script.isEmpty()) { speak("पहले स्क्रिप्ट लॉक करो, फिर रिपोर्ट मिलेगी।"); return; }
-            showDirectorReport(false);
-        }));
-        l.addView(rowButton("🎙", Lang.t("voice_notes"), "छोटे वॉइस नोट", this::showVoiceNotes));
-        l.addView(rowButton("🌊", Lang.t("flow_coach"),
-                L("Chapters and delivery plan", "अध्याय और डिलीवरी प्लान"), this::showFlowCoach));
-        l.addView(rowButton("🩹", Lang.t("blooper_fix"),
-                L("Retake the weakest line", "सबसे कमज़ोर लाइन फिर बोलो"), this::blooperFix));
-        l.addView(rowButton("⚡", Lang.t("fast_flow"),
-                L("One tap, straight recording", "एक टैप, सीधे रिकॉर्डिंग"), this::fastFlow));
-        l.addView(rowButton("⭐", Lang.t("best_take"),
-                L("Take scores, pick retake", "रिकॉर्डिंग स्कोर, फिर बोलो चुनो"), this::showBestTake));
-        l.addView(rowButton("🔥", Lang.t("heatmap"),
-                L("Where mistakes happened", "गलती कहाँ हुई"), this::showHeatmap));
-        l.addView(rowButton("🤖", L("AI Assistant", "एआई असिस्टेंट"),
-                L("Hooks, titles, script help", "हुक, टाइटल, स्क्रिप्ट मदद"), this::showAssistant));
-        l.addView(rowButton("✨", Lang.t("gemini_setup"),
-                geminiReady() ? L("Key saved", "कुंजी सेव है") : L("Add free key", "फ्री कुंजी डालो"),
-                () -> showGeminiSetup(this::showTools)));
-        l.addView(rowButton("🎧", L("Voice check", "आवाज़ जाँच"),
-                L("Microphone and listening check", "माइक और सुनने की जाँच"),
-                () -> showMicDiagnostics(this::showTools)));
-        l.addView(rowButton("🌐", L("Server test", "सर्वर टेस्ट"),
-                L("Check server connection", "सर्वर जुड़ा है या नहीं जाँचो"),
-                this::showServerTest));
-        l.addView(rowButton("🧪", Lang.t("glitch"), "ऐप खुद जाँच करेगा", this::showGlitchTest));
-        Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
+        l.addView(rowButtonIcon("target", Color.parseColor("#34D399"), Color.parseColor("#0B3A2C"),
+                Lang.t("practice"), Lang.t("desc_practice"), this::showPractice));
+        l.addView(rowButtonIcon("activity", CYAN, Color.parseColor("#112C45"),
+                Lang.t("room_check"), Lang.t("desc_room_check"), this::showRoomCheck));
+        l.addView(rowButtonIcon("volume", Color.parseColor("#A78BFA"), Color.parseColor("#211A3D"),
+                Lang.t("hard_words"), Lang.t("desc_hard_words"), this::showHardWords));
+        l.addView(rowButtonIcon("clock", Color.parseColor("#60A5FA"), Color.parseColor("#142B4F"),
+                Lang.t("duration"), Lang.t("desc_duration"), this::showDurationPlanner));
+        l.addView(rowButtonIcon("folder", GOLD, Color.parseColor("#332709"),
+                Lang.t("projects"), Lang.t("desc_projects"), this::showProjects));
+        l.addView(rowButtonIcon("trending", Color.parseColor("#FB923C"), Color.parseColor("#3A2112"),
+                Lang.t("progress"), Lang.t("desc_progress"), this::showProgress));
+        space(l, 8);
+        Button back = bigButtonIcon("arrow_left", Lang.t("back"), CARD, TEXT);
         back.setOnClickListener(v -> showHome());
         l.addView(back);
         setScreen(l, true);
-        guide("tools", "ये टूल्स हैं। समय प्लानर, प्रैक्टिस, मुश्किल शब्द, कमरे की जाँच, सब यहाँ है।");
+        guide("tools", Lang.t("tools") + ". " + Lang.t("desc_tools"));
     }
 
     private void showServerTest() {
@@ -7830,41 +7972,49 @@ public class MainActivity extends Activity {
 
     private void showDurationPlanner() {
         LinearLayout l = column();
-        l.addView(label("⏱ " + Lang.t("duration"), 24, TEXT, true));
+        l.addView(label(Lang.t("duration"), 24, TEXT, true));
+        l.addView(label(Lang.t("desc_duration"), 13.5f, MUTED, false));
         space(l, 8);
-        l.addView(label("कितने सेकंड की वीडियो है? उतने शब्द चाहिए।", 15.5f, MUTED, false));
         for (int sec : new int[]{30, 45, 60, 90}) {
             int words = (int) Math.round(sec * 190.0 / 60.0);
             LinearLayout c = cardBox();
-            c.addView(label(sec + " सेकंड  →  लगभग " + words + " शब्द", 18, TEXT, true));
-            Button hear = compactButton("🔊 " + L("Listen", "सुनो"));
-            hear.setOnClickListener(v -> speakUser(sec + " सेकंड के लिए लगभग " + words + " शब्द चाहिए।"));
+            c.addView(label(sec + "s  →  ~" + words + " " + Lang.t("words"), 17.5f, TEXT, true));
+            Button hear = compactButton(Lang.t("hear"));
+            hear.setOnClickListener(v -> speakUser(L(
+                    sec + " seconds needs about " + words + " words.",
+                    sec + " सेकंड के लिए लगभग " + words + " शब्द चाहिए।")));
             c.addView(hear);
             l.addView(c);
         }
         if (!script.isEmpty()) {
             space(l, 8);
-            l.addView(label("तुम्हारी स्क्रिप्ट: " + TextUtil.wordCount(script) + " शब्द, लगभग "
-                    + TextUtil.estSeconds(script) + " सेकंड।", 16, CYAN, true));
+            l.addView(label(L("Your script: " + TextUtil.wordCount(script) + " words, about "
+                            + TextUtil.estSeconds(script) + " seconds.",
+                    "तुम्हारी स्क्रिप्ट: " + TextUtil.wordCount(script) + " शब्द, लगभग "
+                            + TextUtil.estSeconds(script) + " सेकंड।"), 15.5f, CYAN, true));
         }
-        Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
+        Button back = bigButtonIcon("arrow_left", Lang.t("back"), CARD, TEXT);
         back.setOnClickListener(v -> showTools());
         l.addView(back);
         setScreen(l, true);
     }
     private void showPractice() {
         LinearLayout l = column();
-        l.addView(label("🎯 " + Lang.t("practice"), 24, TEXT, true));
+        l.addView(label(Lang.t("practice"), 24, TEXT, true));
+        l.addView(label(Lang.t("desc_practice"), 13.5f, MUTED, false));
         space(l, 8);
-        l.addView(label("एक लाइन लिखो और प्रैक्टिस करो। ये सेव नहीं होगी।", 15.5f, MUTED, false));
-        EditText input = inputField("प्रैक्टिस लाइन लिखो…", false, true);
+        EditText input = inputField(L("Write a practice line…", "प्रैक्टिस लाइन लिखो…"), false, true);
         input.setMinLines(2);
         if (!lines.isEmpty()) input.setText(lines.get(Math.min(current, lines.size() - 1)));
         l.addView(input);
-        Button start = bigButton("🎙  प्रैक्टिस शुरू करो", CYAN, DARK_ON_CYAN);
+        Button start = bigButtonIcon("mic", L("Start practice", "प्रैक्टिस शुरू करो"), CYAN, DARK_ON_CYAN);
         start.setOnClickListener(v -> {
             String s = input.getText().toString().trim();
-            if (TextUtil.wordCount(s) < 2) { speak("पहले लाइन लिखो।"); return; }
+            if (TextUtil.wordCount(s) < 2) {
+                toast(L("Enter at least 2 words first.", "पहले कम से कम 2 शब्द लिखो।"));
+                speak(L("Enter a line first.", "पहले लाइन लिखो।"));
+                return;
+            }
             Runnable launchPractice = () -> {
                 clearPendingTakeAndVerdict();
                 script = s;
@@ -7890,75 +8040,88 @@ public class MainActivity extends Activity {
             }
         });
         l.addView(start);
-        Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
+        Button back = bigButtonIcon("arrow_left", Lang.t("back"), CARD, TEXT);
         back.setOnClickListener(v -> showTools());
         l.addView(back);
         setScreen(l, true);
     }
     private void showHardWords() {
         LinearLayout l = column();
-        l.addView(label("🗣 " + Lang.t("hard_words"), 24, TEXT, true));
+        l.addView(label(Lang.t("hard_words"), 24, TEXT, true));
+        l.addView(label(Lang.t("desc_hard_words"), 13.5f, MUTED, false));
         space(l, 8);
         List<String> hard = script.isEmpty() ? new ArrayList<>() : TextUtil.hardWords(script);
         if (hard.isEmpty()) {
-            l.addView(label("पहले स्क्रिप्ट लॉक करो, मुश्किल शब्द यहाँ आएंगे।", 16, MUTED, false));
+            LinearLayout empty = cardBox();
+            empty.addView(label(L("Lock a script first to practice its tricky words here.",
+                    "पहले स्क्रिप्ट लॉक करो, मुश्किल शब्द यहाँ आएंगे।"), 15, MUTED, false));
+            l.addView(empty);
         }
         for (String w : hard) {
             LinearLayout c = cardBox();
-            c.addView(labelRaw(w, 20, TEXT, true));
+            c.addView(labelRaw(w, 19, TEXT, true));
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
-            Button hear = smallButton("🔊 सुनो");
+            Button hear = smallButton(Lang.t("hear"));
             hear.setOnClickListener(v -> speakRaw(w));
-            Button slow = smallButton("🐢 धीरे सुनो");
+            Button slow = smallButton(Lang.t("slow_listen"));
             slow.setOnClickListener(v -> speakRaw(w, 0.6f));
             row.addView(hear); row.addView(slow);
             c.addView(row);
             l.addView(c);
         }
-        Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
+        Button back = bigButtonIcon("arrow_left", Lang.t("back"), CARD, TEXT);
         back.setOnClickListener(v -> showTools());
         l.addView(back);
         setScreen(l, true);
-        guide("hard", "ये मुश्किल शब्द हैं। सुनो, धीरे सुनो, फिर बोलकर प्रैक्टिस करो।");
+        guide("hard", L("Practice tricky words slowly before recording.",
+                "ये मुश्किल शब्द हैं। धीरे सुनो, फिर बोलकर प्रैक्टिस करो।"));
     }
     private void showRoomCheck() {
         LinearLayout l = column();
-        l.addView(label("🏠 " + Lang.t("room_check"), 24, TEXT, true));
+        l.addView(label(Lang.t("room_check"), 24, TEXT, true));
+        l.addView(label(Lang.t("desc_room_check"), 13.5f, MUTED, false));
         space(l, 8);
-        TextView result = label("बटन दबाओ, तीन सेकंड चुप रहो। ऐप कमरे का शोर नापेगा।",
-                16, MUTED, false);
-        l.addView(result);
-        Button start = bigButton("🎙  जाँच शुरू करो", CYAN, DARK_ON_CYAN);
+        LinearLayout resCard = cardBox();
+        TextView result = label(L("Tap Start and stay silent for 3 seconds to measure room noise.",
+                "बटन दबाओ, तीन सेकंड चुप रहो। ऐप कमरे का शोर नापेगा।"),
+                15, MUTED, false);
+        resCard.addView(result);
+        l.addView(resCard);
+        Button start = bigButtonIcon("mic", L("Start check", "जाँच शुरू करो"), CYAN, DARK_ON_CYAN);
         start.setOnClickListener(v -> {
             if (!hasMicPermission()) {
                 pendingMicAction = this::showRoomCheck;
-                speak("माइक की इजाज़त चाहिए।");
+                speak(L("Microphone permission is required.", "माइक की इजाज़त चाहिए।"));
                 requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 101);
                 return;
             }
             start.setEnabled(false);
             stopSpeaking();
-            speak("तीन सेकंड चुप रहो।");
-            result.setText(Lang.ui("🔴 नाप रहा है… चुप रहो।"));
+            speak(L("Stay silent for 3 seconds.", "तीन सेकंड चुप रहो।"));
+            result.setText(L("Measuring room noise… stay quiet.", "नाप रहा है… चुप रहो।"));
             new Thread(() -> {
-                try { Thread.sleep(1600); } catch (Exception ignored) {}
+                try { Thread.sleep(900); } catch (Exception ignored) {}
                 byte[] pcm = recordRawSeconds(3);
                 double[] db = new double[1];
                 int score = Dsp.roomScore(pcm, db);
-                String advice = score >= 80 ? "कमरा बहुत शांत है। रिकॉर्डिंग बढ़िया होगी।"
-                        : score >= 55 ? "कमरा ठीक है। पंखा बंद कर सको तो और अच्छा।"
-                        : "कमरे में शोर ज़्यादा है। शांत जगह जाओ, पंखा बंद करो।";
+                String advice = score >= 80
+                        ? L("Very quiet room — great for recording.", "कमरा बहुत शांत है। रिकॉर्डिंग बढ़िया होगी।")
+                        : score >= 55
+                        ? L("Okay room — turning off a fan will make it cleaner.", "कमरा ठीक है। पंखा बंद कर सको तो और अच्छा।")
+                        : L("Room is noisy — move to a quieter spot or turn off fans.", "कमरे में शोर ज़्यादा है। शांत जगह जाओ, पंखा बंद करो।");
                 ui.post(() -> {
                     start.setEnabled(true);
-                    result.setText(Lang.ui("स्कोर: " + score + " / 100\nशोर: "
-                            + String.format(Locale.US, "%.0f", db[0]) + " dB\n" + advice));
-                    speak("कमरे का स्कोर " + score + " है। " + advice);
+                    result.setText(L("Score: ", "स्कोर: ") + score + " / 100\n"
+                            + L("Noise: ", "शोर: ") + String.format(Locale.US, "%.0f", db[0]) + " dB\n"
+                            + advice);
+                    result.setTextColor(score >= 80 ? Color.parseColor("#34D399") : score >= 55 ? GOLD : RED);
+                    speak(L("Room score " + score + ". ", "कमरे का स्कोर " + score + " है। ") + advice);
                 });
             }).start();
         });
         l.addView(start);
-        Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
+        Button back = bigButtonIcon("arrow_left", Lang.t("back"), CARD, TEXT);
         back.setOnClickListener(v -> showTools());
         l.addView(back);
         setScreen(l, true);
@@ -7968,9 +8131,10 @@ public class MainActivity extends Activity {
     }
     private void showProjects() {
         LinearLayout l = column();
-        l.addView(label("📁 " + Lang.t("projects"), 24, TEXT, true));
+        l.addView(label(Lang.t("projects"), 24, TEXT, true));
+        l.addView(label(Lang.t("desc_projects"), 13.5f, MUTED, false));
         space(l, 8);
-        EditText search = inputField("🔍 " + Lang.t("search"), false, false);
+        EditText search = inputField(Lang.t("search"), false, false);
         l.addView(search);
         LinearLayout listBox = new LinearLayout(this);
         listBox.setOrientation(LinearLayout.VERTICAL);
@@ -7980,8 +8144,11 @@ public class MainActivity extends Activity {
             String q = search.getText().toString().trim().toLowerCase();
             JSONArray a = store.projects();
             if (a.length() == 0) {
-                listBox.addView(label("अभी कोई प्रोजेक्ट नहीं है। स्क्रिप्ट लॉक करते ही प्रोजेक्ट बनता है।",
-                        16, MUTED, false));
+                LinearLayout empty = cardBox();
+                empty.addView(label(L("No saved projects yet. Locking a script creates one automatically.",
+                        "अभी कोई प्रोजेक्ट नहीं है। स्क्रिप्ट लॉक करते ही प्रोजेक्ट बनता है।"),
+                        15, MUTED, false));
+                listBox.addView(empty);
                 return;
             }
             SimpleDateFormat df = new SimpleDateFormat("dd MMM, hh:mm a", Locale.US);
@@ -7994,23 +8161,24 @@ public class MainActivity extends Activity {
                 if (!q.isEmpty() && !title.toLowerCase().contains(q)
                         && !scr.toLowerCase().contains(q)) continue;
                 LinearLayout c = cardBox();
-                c.addView(labelRaw(title, 17, TEXT, true));
-                c.addView(label(df.format(new Date(o.optLong("at"))) + "  •  "
-                        + TextUtil.wordCount(scr) + " words", 13.5f, MUTED, false));
+                c.addView(labelRaw(title, 16.5f, TEXT, true));
+                c.addView(label(df.format(new Date(o.optLong("at"))) + "  ·  "
+                        + TextUtil.wordCount(scr) + " " + Lang.t("words"), 12.5f, MUTED, false));
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
-                Button open = smallButton("📂 खोलो");
+                Button open = smallButton(Lang.t("load"));
                 open.setOnClickListener(v -> showAddScript(scr));
-                Button dup = smallButton("⧉ कॉपी");
+                Button dup = smallButton(L("Copy", "कॉपी"));
                 dup.setOnClickListener(v -> {
                     store.saveProject(title + " copy", scr);
-                    speak("कॉपी बन गई।");
+                    toast(L("Copied.", "कॉपी बन गई।"));
                     showProjects();
                 });
-                Button del = smallButton("🗑 हटाओ");
-                del.setOnClickListener(v -> confirm("प्रोजेक्ट हटाएँ?", "ये प्रोजेक्ट हट जाएगा।", () -> {
+                Button del = smallButton(Lang.t("delete"));
+                del.setOnClickListener(v -> confirm(L("Delete project?", "प्रोजेक्ट हटाएँ?"),
+                        L("This project will be removed.", "ये प्रोजेक्ट हट जाएगा।"), () -> {
                     store.deleteProject(idx);
-                    speak("हट गया।");
+                    toast(L("Deleted.", "हट गया।"));
                     showProjects();
                 }));
                 row.addView(open); row.addView(dup); row.addView(del);
@@ -8024,31 +8192,34 @@ public class MainActivity extends Activity {
             public void onTextChanged(CharSequence s, int a, int b, int c) {}
             public void afterTextChanged(Editable s) { render.run(); }
         });
-        Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
+        Button back = bigButtonIcon("arrow_left", Lang.t("back"), CARD, TEXT);
         back.setOnClickListener(v -> showTools());
         l.addView(back);
         setScreen(l, true);
     }
     private void showProgress() {
         LinearLayout l = column();
-        l.addView(label("📈 " + Lang.t("progress"), 24, TEXT, true));
+        l.addView(label(Lang.t("progress"), 24, TEXT, true));
+        l.addView(label(Lang.t("desc_progress"), 13.5f, MUTED, false));
         space(l, 10);
         int linesDone = store.progLines();
         int first = store.progFirst();
         int pct = linesDone > 0 ? (int) Math.round(first * 100.0 / linesDone) : 0;
-        String rep = "✅ लाइनें पास: " + linesDone
-                + "\n🎯 पहली बार में पास: " + pct + "%"
-                + "\n🎧 वॉइस-ओवर तैयार: " + store.progVos()
-                + "\n🔥 लगातार दिन: " + store.progStreak();
+        String rep = L("Lines passed: ", "लाइनें पास: ") + linesDone
+                + "\n" + L("Passed on first try: ", "पहली बार में पास: ") + pct + "%"
+                + "\n" + L("Voice-overs completed: ", "वॉइस-ओवर तैयार: ") + store.progVos()
+                + "\n" + L("Daily streak: ", "लगातार दिन: ") + store.progStreak();
         LinearLayout c = cardBox();
-        c.addView(label(rep, 18, TEXT, false));
+        c.addView(label(rep, 17, TEXT, false));
         l.addView(c);
-        Button listen = bigButton("🔊  सुनो", CARD2, TEXT);
-        listen.setOnClickListener(v -> speak("तुम्हारी तरक्की। " + linesDone
-                + " लाइनें पास हुईं। पहली बार में " + pct + " प्रतिशत सही। "
-                + store.progVos() + " वॉइस ओवर तैयार हुए।"));
+        Button listen = bigButtonIcon("volume", Lang.t("hear"), CARD2, TEXT);
+        listen.setOnClickListener(v -> speakUser(L(
+                "Your progress: " + linesDone + " lines passed, " + pct
+                        + " percent on the first try, " + store.progVos() + " voice-overs ready.",
+                "तुम्हारी तरक्की। " + linesDone + " लाइनें पास हुईं। पहली बार में "
+                        + pct + " प्रतिशत सही। " + store.progVos() + " वॉइस ओवर तैयार हुए।")));
         l.addView(listen);
-        Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
+        Button back = bigButtonIcon("arrow_left", Lang.t("back"), CARD, TEXT);
         back.setOnClickListener(v -> showTools());
         l.addView(back);
         setScreen(l, true);
@@ -9875,36 +10046,35 @@ public class MainActivity extends Activity {
     // ---------------- settings (clean professional groups) ----------------
     private void showSettings() {
         LinearLayout l = column();
-        l.addView(label("⚙ " + Lang.t("settings"), 24, TEXT, true));
-        space(l, 10);
+        l.addView(label(Lang.t("settings"), 24, TEXT, true));
+        space(l, 8);
 
-        String micSummary = (holdMode() ? L("Hold mode", "होल्ड मोड") : L("Tap mode", "टैप मोड"))
-                + " · " + (prefs.getBoolean("quiet_mode", false) ? L("Quiet ON", "शांत चालू") : L("Auto-check", "ऑटो जाँच"));
-        l.addView(rowButton("🎙", L("Mic & Recording", "माइक और रिकॉर्डिंग"),
-                micSummary, this::showMicSettings));
+        l.addView(rowButtonIcon("mic", CYAN, Color.parseColor("#112C45"),
+                L("Mic & Recording", "माइक और रिकॉर्डिंग"),
+                Lang.t("desc_mic_settings"), this::showMicSettings));
 
-        int safeLangIdx = Math.max(0, Math.min(Lang.NAMES.length - 1, Lang.current));
-        String voiceSummary = Lang.NAMES[safeLangIdx]
-                + " · " + (prefs.getBoolean("ui_sounds", false) ? L("Clicks ON", "क्लिक चालू") : L("Silent UI", "साइलेंट"));
-        l.addView(rowButton("🔊", L("Voice, Text & Language", "आवाज़, टेक्स्ट और भाषा"),
-                voiceSummary, this::showVoiceLanguageSettings));
+        l.addView(rowButtonIcon("volume", Color.parseColor("#34D399"), Color.parseColor("#0B3A2C"),
+                L("Voice, Text & Language", "आवाज़, टेक्स्ट और भाषा"),
+                Lang.t("desc_voice_settings"), this::showVoiceLanguageSettings));
 
-        l.addView(rowButton("🎓", L("Tutorial & Help", "ट्यूटोरियल और मदद"),
-                L("Replay guide, How it works, Support", "गाइड फिर देखें, मदद, सुझाव"),
-                this::showHelpSettings));
+        l.addView(rowButtonIcon("help", Color.parseColor("#A78BFA"), Color.parseColor("#211A3D"),
+                L("Tutorial & Help", "ट्यूटोरियल और मदद"),
+                Lang.t("desc_help_settings"), this::showHelpSettings));
 
-        l.addView(rowButton("👤", Lang.t("account"),
-                store.sessionEmail(), this::showAccount));
+        l.addView(rowButtonIcon("user", Color.parseColor("#60A5FA"), Color.parseColor("#142B4F"),
+                Lang.t("account"), Lang.t("desc_account"), this::showAccount));
 
         if (store.isOwner())
-            l.addView(rowButton("👑", Lang.t("owner_control"),
+            l.addView(rowButtonIcon("crown", GOLD, Color.parseColor("#332709"),
+                    Lang.t("owner_control"),
                     L("Admin controls", "एडमिन कंट्रोल"), this::showOwnerGate));
         if (store.isManager() && !store.isOwner())
-            l.addView(rowButton("🛡", L("Manager Panel", "मैनेजर पैनल"),
+            l.addView(rowButtonIcon("shield", GOLD, Color.parseColor("#332709"),
+                    L("Manager Panel", "मैनेजर पैनल"),
                     L("Support & Premium", "सपोर्ट और प्रीमियम"), this::showManagerPanel));
 
-        space(l, 12);
-        TextView ver = label("Voice Over Flow · v1.0.4", 13, MUTED, false);
+        space(l, 14);
+        TextView ver = label("Voice Over Flow · " + Lang.t("version") + " " + APP_VERSION, 12.5f, MUTED, false);
         ver.setGravity(Gravity.CENTER);
         l.addView(ver);
 
@@ -10060,25 +10230,21 @@ public class MainActivity extends Activity {
 
     private void showHelpSettings() {
         LinearLayout l = column();
-        l.addView(label("🎓 " + L("Tutorial & Help", "ट्यूटोरियल और मदद"), 23, TEXT, true));
+        l.addView(label(L("Tutorial & Help", "ट्यूटोरियल और मदद"), 23, TEXT, true));
         space(l, 8);
 
-        l.addView(rowButton("👆", L("Replay App Tutorial", "ऐप ट्यूटोरियल फिर देखें"),
+        l.addView(rowButtonIcon("compass", CYAN, Color.parseColor("#112C45"),
+                L("Replay App Tutorial", "ऐप ट्यूटोरियल फिर देखें"),
                 L("Interactive pointer walkthrough", "उंगली वाला स्टेप-बाय-स्टेप गाइड"),
                 this::replayAllTours));
-        l.addView(rowButton("❓", Lang.t("how"),
-                L("Quick recording guide", "रिकॉर्डिंग का आसान तरीका"),
+        l.addView(rowButtonIcon("help", Color.parseColor("#34D399"), Color.parseColor("#0B3A2C"),
+                Lang.t("how"), Lang.t("desc_how"),
                 this::showHowItWorks));
-        l.addView(rowButton("💬", L("Support & Feedback", "मदद और सुझाव"),
-                L("Ask a question or report a bug", "सवाल पूछें या बग बताएं"),
-                this::showSupport));
-        l.addView(rowButton("🔒", Lang.t("privacy"),
-                L("How your voice & data stay safe", "तुम्हारी आवाज़ और डेटा कैसे सुरक्षित रहते हैं"),
-                () -> showPrivacy(this::showHelpSettings)));
-        l.addView(rowButton("ℹ", Lang.t("about"),
-                "Version 1.0.4 · Social Whisper", this::showAbout));
+        l.addView(rowButtonIcon("info", Color.parseColor("#93C5FD"), Color.parseColor("#172A4D"),
+                Lang.t("about"), Lang.t("version") + " " + APP_VERSION + " · Social Whisper",
+                this::showAbout));
 
-        Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
+        Button back = bigButtonIcon("arrow_left", Lang.t("back"), CARD, TEXT);
         back.setOnClickListener(v -> showSettings());
         l.addView(back);
         setScreen(l, true);

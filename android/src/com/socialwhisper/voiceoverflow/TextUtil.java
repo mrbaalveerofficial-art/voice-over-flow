@@ -190,11 +190,15 @@ public final class TextUtil {
             case "studio": case "studiyo": case "istudiyo": return "studio";
             case "namaste": case "namste": return "namaste";
             case "dosto": case "doston": case "dostoon": return "dosto";
-            case "clown": case "claun": case "klaun": case "klon": case "klawn": return "klon";
-            case "audience": case "odiyans": case "odiyens": case "aadiyans": case "adiyans": case "audiens": return "odiyans";
+            case "clown": case "claun": case "klaun": case "klon": case "klawn": case "klaon": return "klon";
+            case "audience": case "odiyans": case "odiyens": case "aadiyans": case "adiyans": case "audiens": case "adins": return "odiyans";
             case "cheez": case "chiz": case "chij": case "cheese": case "cheej": return "chij";
             case "pata": case "pta": case "ptaa": return "pata";
             case "zombozo": case "jombojo": case "zombojo": case "zonbozo": case "jombozo": return "jombojo";
+            case "ye": case "yh": case "yah": return "ye";
+            case "ham": case "hm": case "hum": return "ham";
+            case "tum": case "tm": return "tum";
+            case "nmst": case "nmste": return "namaste";
             default: break;
         }
         String r = romanFold(raw);
@@ -204,7 +208,7 @@ public final class TextUtil {
             case "oggy": case "ogi": case "oji": return "ogi";
             case "sabskraib": return "sabskraib";
             case "chainal": return "chainal";
-            case "yeh": return "ye";
+            case "yeh": case "ye": case "yh": case "yah": return "ye";
             case "mein": case "main": return "men";
             case "gayi": case "gai": case "gyi": return "gai";
             case "hosh": case "hos": return "hos";
@@ -217,24 +221,60 @@ public final class TextUtil {
             case "bhi": case "bi": return "bhi";
             case "gaya": case "gya": return "gaya";
             case "raha": case "rha": return "raha";
-            case "kar": case "kr": return "kar";
-            case "wideo": case "widio": return "widio";
+            case "kar": case "kr": case "kro": return "kar";
+            case "wideo": case "widio": case "widiyo": case "widion": return "widio";
             case "wais": case "wois": case "woise": return "wais";
             case "owar": case "ower": return "owar";
             case "flo": return "flo";
             case "ap": case "aip": case "aep": return "ap";
             case "rikording": case "rekording": return "rikording";
             case "studio": case "studiyo": return "studio";
-            case "namaste": case "namste": return "namaste";
+            case "namaste": case "namste": case "nmst": case "nmste": return "namaste";
             case "dosto": case "doston": return "dosto";
-            case "klon": case "klonh": return "klon";
-            case "odiyans": case "odiyens": case "odiens": case "adiyans": return "odiyans";
+            case "klon": case "klonh": case "klaon": return "klon";
+            case "odiyans": case "odiyens": case "odiens": case "adiyans": case "adins": return "odiyans";
             case "chij": case "chis": return "chij";
             case "jombojo": case "jonbojo": return "jombojo";
-            case "apan": case "apne": return "apne";
+            case "apan": case "apne": case "apni": return "apne";
             case "achcha": case "accha": case "acha": return "acha";
+            case "ham": case "hm": return "ham";
+            case "tum": case "tm": return "tum";
             default: return r;
         }
+    }
+
+    /** Readable display transcript: when Whisper returns phonetic Urdu script for a
+     *  non-Urdu line, show clean Romanized phonetics so Hindi/English readers can read it. */
+    public static String toReadableHeard(String heard, String expectedLine) {
+        if (heard == null || heard.trim().isEmpty()) return "";
+        boolean expectedUrdu = false;
+        if (expectedLine != null) {
+            for (char c : expectedLine.toCharArray()) {
+                if (c >= '\u0600' && c <= '\u06FF') { expectedUrdu = true; break; }
+            }
+        }
+        boolean heardUrdu = false;
+        for (char c : heard.toCharArray()) {
+            if (c >= '\u0600' && c <= '\u06FF') { heardUrdu = true; break; }
+        }
+        if (!expectedUrdu && heardUrdu) {
+            StringBuilder sb = new StringBuilder();
+            for (String raw : heard.trim().split("\\s+")) {
+                String clean = stripDisplayPunct(raw);
+                if (clean.isEmpty()) continue;
+                boolean tokenUrdu = false;
+                for (char ch : clean.toCharArray()) {
+                    if (ch >= '\u0600' && ch <= '\u06FF') { tokenUrdu = true; break; }
+                }
+                String rom = tokenUrdu ? urduToRoman(clean) : clean.toLowerCase(java.util.Locale.ROOT);
+                rom = rom.replaceAll("[^a-zA-Z0-9#]", "");
+                if (rom.isEmpty()) continue;
+                if (sb.length() > 0) sb.append(' ');
+                sb.append(rom);
+            }
+            return sb.length() > 0 ? sb.toString() : heard.trim();
+        }
+        return heard.trim();
     }
 
     /** Numbers: digit, Hindi word and English word all -> same key

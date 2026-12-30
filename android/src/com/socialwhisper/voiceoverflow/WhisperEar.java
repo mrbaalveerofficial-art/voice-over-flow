@@ -434,6 +434,54 @@ public final class WhisperEar {
     }
 
     public static String transcribe(File wav, String expectedLine, int maxMs) {
+        String lang = TextUtil.whisperLanguage(expectedLine);
+        if ("hi".equals(lang)) {
+            // Verified against bundled ggml-base-q5_1.bin: lang="hi" frequently translates Hindi
+            // into English or emits Cyrillic/garbled Latin, while lang="ur" transcribes spoken
+            // Hindi phonetically word-for-word with zero translation (~0.5-0.9s on CPU).
+            return transcribeWithLang(wav, "ur", maxMs);
+        }
+        return transcribeWithLang(wav, lang, maxMs);
+    }
+
+    /** Decode with phonetic-Urdu first for Hindi/Hinglish; if it doesn't pass and budget
+     *  remains, try lang="hi" once and return whichever transcript matches better. */
+    public static String transcribeBest(File wav, String expectedLine,
+                                        java.util.Map<String, java.util.List<String>> dict,
+                                        int maxMs) {
+        String baseLang = TextUtil.whisperLanguage(expectedLine);
+        if (!"hi".equals(baseLang)) {
+            return transcribeWithLang(wav, baseLang, maxMs);
+        }
+        long t0 = System.currentTimeMillis();
+        String urText = transcribeWithLang(wav, "ur", maxMs);
+        if (urText != null && !urText.isEmpty()) {
+            TextUtil.Match urMatch = TextUtil.matchDict(expectedLine, urText, dict);
+            if (urMatch.pass) return urText;
+            long rem = maxMs - (System.currentTimeMillis() - t0);
+            if (rem < 1100) return urText;
+            String hiText = transcribeWithLang(wav, "hi", (int) rem);
+            if (hiText == null || hiText.isEmpty()) {
+                lastTranscript = urText;
+                lastLanguage = "ur";
+                return urText;
+            }
+            TextUtil.Match hiMatch = TextUtil.matchDict(expectedLine, hiText, dict);
+            if (hiMatch.percent > urMatch.percent || (hiMatch.pass && !urMatch.pass)) {
+                return hiText;
+            }
+            lastTranscript = urText;
+            lastLanguage = "ur";
+            return urText;
+        }
+        long rem = maxMs - (System.currentTimeMillis() - t0);
+        if (rem >= 900) {
+            return transcribeWithLang(wav, "hi", (int) rem);
+        }
+        return urText;
+    }
+
+    public static String transcribeWithLang(File wav, String lang, int maxMs) {
         synchronized (LOCK) {
             if (ctx == 0) {
                 lastDiag = "not run: model not ready (" + error + ")";
@@ -448,11 +496,11 @@ public final class WhisperEar {
                 byte[] pcm16k = AudioUtil.readPcm16kMono(wav);
                 byte[] asr = AudioUtil.prepareForAsr(pcm16k);
                 float[] f = AudioUtil.pcm16ToFloat(asr);
-                String lang = TextUtil.whisperLanguage(expectedLine);
+                String safeLang = (lang == null || lang.isEmpty()) ? "ur" : lang;
                 lastSamples = f.length;
                 lastDurationSec = f.length / 16000.0;
                 lastPeak = AudioUtil.peakFloat(f);
-                lastLanguage = lang;
+                lastLanguage = safeLang;
                 lastModelUsed = activeModel;
                 lastTakePath = wav.getAbsolutePath();
                 int threads = Math.max(2, Math.min(8,
@@ -466,13 +514,13 @@ public final class WhisperEar {
                     lastDurationSec = f.length / 16000.0;
                 }
                 int budgetMs = Math.max(800, Math.min(6200, maxMs));
-                String text = nativeTranscribeFast(ctx, f, threads, lang, budgetMs);
+                String text = nativeTranscribeFast(ctx, f, threads, safeLang, budgetMs);
                 long ms = System.currentTimeMillis() - t0;
                 lastElapsedMs = ms;
                 lastTranscript = text == null ? "" : text.trim();
                 lastDiag = String.format(Locale.US,
                         "whisper-%s lang=%s %d samples %.1fs peak=%.2f %d threads %dms (cap %dms) -> \"%s\"",
-                        activeModel, lang, f.length, lastDurationSec,
+                        activeModel, safeLang, f.length, lastDurationSec,
                         lastPeak, threads, ms, budgetMs, lastTranscript);
                 return lastTranscript;
             } catch (Throwable t) {
