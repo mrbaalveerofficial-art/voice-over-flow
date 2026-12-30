@@ -631,6 +631,29 @@ public final class TextUtil {
         return sim<0.55?0:sim;
     }
 
+    // ---------- Remote hot-fix config (bounded, offline-safe defaults) ----------
+    private static volatile double remotePassThreshold = 0.50;
+    private static volatile double remoteNoEndPassThreshold = 0.68;
+    private static volatile double remoteFillerPenalty = 0.35;
+    private static volatile Map<String, List<String>> remoteAliases = java.util.Collections.emptyMap();
+
+    public static void setRemoteMatchingConfig(double passWithEnd, double passNoEnd,
+                                               double fillerPenalty,
+                                               Map<String, List<String>> extraAliases) {
+        if (Double.isFinite(passWithEnd))
+            remotePassThreshold = Math.max(0.35, Math.min(0.75, passWithEnd));
+        if (Double.isFinite(passNoEnd))
+            remoteNoEndPassThreshold = Math.max(0.50, Math.min(0.90, passNoEnd));
+        if (Double.isFinite(fillerPenalty))
+            remoteFillerPenalty = Math.max(0.0, Math.min(1.0, fillerPenalty));
+        if (extraAliases != null)
+            remoteAliases = new java.util.HashMap<>(extraAliases);
+    }
+    public static double passThreshold() { return remotePassThreshold; }
+    public static double noEndPassThreshold() { return remoteNoEndPassThreshold; }
+    public static double fillerPenalty() { return remoteFillerPenalty; }
+    public static int remoteAliasCount() { return remoteAliases.size(); }
+
     /** Bilal v29: fuzzy majority match, >50% + end reached = correct. Both sides
      *  normalized to Roman first (Devanagari/Urdu/Roman/Hinglish). */
     public static Match match(String line, String heard) {
@@ -661,7 +684,7 @@ public final class TextUtil {
         double score=dp[0][0];
         m.matched=Math.min(n,(int)Math.round(score));
         // Don't unfairly fail an accurate line if Whisper hallucinates 1-2 extra filler words.
-        double denom=n + Math.max(0, g - n) * 0.35;
+        double denom=n + Math.max(0, g - n) * remoteFillerPenalty;
         m.similarity=Math.min(1.0, score/Math.max(1.0, denom));
         m.percent=(int)Math.round(m.similarity*100);
         int tailFrom = Math.max(0, got.size() - (want.size() >= 7 ? 5 : 4));
@@ -681,9 +704,9 @@ public final class TextUtil {
                 }
             }
         }
-        // Accurate majority rule: >=50% + line end reached, OR >=68% overall so one clipped
-        // final particle never falsely rejects a clean take. Half-lines (<=50% without end) still fail.
-        m.pass = (m.similarity >= 0.50 && m.endReached) || m.similarity >= 0.68;
+        // Remote-tunable majority rule (defaults: >=0.50 with end reached, or >=0.68 overall).
+        m.pass = (m.similarity >= remotePassThreshold && m.endReached)
+                || m.similarity >= remoteNoEndPassThreshold;
         return m;
     }
 
@@ -693,7 +716,24 @@ public final class TextUtil {
         public List<String> missedWords=new ArrayList<>();
     }
     private static String applyDict(String heard, Map<String,List<String>> dict){
-        if(dict==null||dict.isEmpty()||heard==null||heard.trim().isEmpty()) return heard==null?"":heard;
+        if(heard==null||heard.trim().isEmpty()) return heard==null?"":heard;
+        Map<String,List<String>> rAliases = remoteAliases;
+        if((dict==null||dict.isEmpty()) && (rAliases==null||rAliases.isEmpty())) return heard;
+        Map<String,List<String>> merged = new java.util.HashMap<>();
+        if(rAliases!=null && !rAliases.isEmpty()) merged.putAll(rAliases);
+        if(dict!=null && !dict.isEmpty()) {
+            for(Map.Entry<String,List<String>> e:dict.entrySet()){
+                if(e.getKey()==null||e.getValue()==null) continue;
+                List<String> list = merged.get(e.getKey());
+                if(list==null){ merged.put(e.getKey(), new ArrayList<>(e.getValue())); }
+                else {
+                    List<String> copy = new ArrayList<>(list);
+                    copy.addAll(e.getValue());
+                    merged.put(e.getKey(), copy);
+                }
+            }
+        }
+        dict = merged;
         List<String> got=normalizeWords(heard);
         if(got.isEmpty()) return heard;
         List<String[]> patterns=new ArrayList<>();

@@ -162,20 +162,80 @@ async function handleLockCheck(request, env) {
     server_time: new Date().toISOString() });
 }
 
-function handleAppConfig(request, env) {
+async function handleAppConfig(request, env) {
   const url = new URL(request.url);
+  let live = {};
+  try {
+    const raw = await kvGet(env, 'live_config');
+    if (raw) live = JSON.parse(raw) || {};
+  } catch (e) { live = {}; }
+  const extraAliases = (live.extra_aliases && typeof live.extra_aliases === 'object')
+    ? live.extra_aliases : {};
+  const disabledFeatures = Array.isArray(live.disabled_features)
+    ? live.disabled_features.filter(x => typeof x === 'string') : [];
   return json({
     ok: true,
-    maintenance: env.APP_MAINTENANCE === '1',
-    ads: env.APP_ADS !== '0',
-    message: env.APP_MESSAGE || '',
-    latest_version: env.APP_LATEST_VERSION || '1.0',
-    premium_message: env.APP_PREMIUM_MESSAGE || '',
-    ads_publisher: env.ADS_PUBLISHER || '',
+    maintenance: live.maintenance !== undefined ? !!live.maintenance : (env.APP_MAINTENANCE === '1'),
+    ads: live.ads !== undefined ? !!live.ads : (env.APP_ADS !== '0'),
+    message: typeof live.message === 'string' ? live.message : (env.APP_MESSAGE || ''),
+    latest_version: typeof live.latest_version === 'string' ? live.latest_version : (env.APP_LATEST_VERSION || '1.0'),
+    min_version: typeof live.min_version === 'string' ? live.min_version : (env.APP_MIN_VERSION || '1.0'),
+    premium_message: typeof live.premium_message === 'string' ? live.premium_message : (env.APP_PREMIUM_MESSAGE || ''),
+    ads_publisher: typeof live.ads_publisher === 'string' ? live.ads_publisher : (env.ADS_PUBLISHER || ''),
     assistant_route: 'gemini-user-key-or-own-agent',
+    // Live hot-fix rules (applied safely without APK update; strictly bounded on device)
+    whisper_hindi_mode: (live.whisper_hindi_mode === 'hi' || live.whisper_hindi_mode === 'ur' || live.whisper_hindi_mode === 'auto')
+      ? live.whisper_hindi_mode : (env.WHISPER_HINDI_MODE || 'ur'),
+    pass_threshold: typeof live.pass_threshold === 'number' ? live.pass_threshold : 0.50,
+    no_end_pass_threshold: typeof live.no_end_pass_threshold === 'number' ? live.no_end_pass_threshold : 0.68,
+    filler_penalty: typeof live.filler_penalty === 'number' ? live.filler_penalty : 0.35,
+    silence_stop_ms: typeof live.silence_stop_ms === 'number' ? live.silence_stop_ms : 1900,
+    noise_mult: typeof live.noise_mult === 'number' ? live.noise_mult : 1.0,
+    extra_aliases: extraAliases,
+    disabled_features: disabledFeatures,
+    config_revision: typeof live.config_revision === 'number' ? live.config_revision : 1,
     your_version: url.searchParams.get('version') || '',
     server_time: new Date().toISOString(),
   });
+}
+async function handleAdminConfigUpdate(request, env) {
+  if (!env.OWNER_ADMIN_TOKEN || env.OWNER_ADMIN_TOKEN.length < 16) {
+    return json({ error: 'admin_not_configured' }, 503);
+  }
+  const auth = request.headers.get('Authorization') || '';
+  if (auth !== 'Bearer ' + env.OWNER_ADMIN_TOKEN) {
+    return json({ error: 'unauthorized' }, 401);
+  }
+  let body = {};
+  try { body = await request.json(); } catch (e) { return json({ error: 'invalid_json' }, 400); }
+  let cur = {};
+  try { const raw = await kvGet(env, 'live_config'); if (raw) cur = JSON.parse(raw) || {}; } catch (e) {}
+  const next = { ...cur };
+  if (typeof body.maintenance === 'boolean') next.maintenance = body.maintenance;
+  if (typeof body.ads === 'boolean') next.ads = body.ads;
+  if (typeof body.message === 'string') next.message = body.message.slice(0, 300);
+  if (typeof body.latest_version === 'string') next.latest_version = body.latest_version.slice(0, 16);
+  if (typeof body.min_version === 'string') next.min_version = body.min_version.slice(0, 16);
+  if (body.whisper_hindi_mode === 'ur' || body.whisper_hindi_mode === 'hi' || body.whisper_hindi_mode === 'auto')
+    next.whisper_hindi_mode = body.whisper_hindi_mode;
+  if (typeof body.pass_threshold === 'number')
+    next.pass_threshold = Math.max(0.35, Math.min(0.75, body.pass_threshold));
+  if (typeof body.no_end_pass_threshold === 'number')
+    next.no_end_pass_threshold = Math.max(0.50, Math.min(0.90, body.no_end_pass_threshold));
+  if (typeof body.filler_penalty === 'number')
+    next.filler_penalty = Math.max(0.0, Math.min(1.0, body.filler_penalty));
+  if (typeof body.silence_stop_ms === 'number')
+    next.silence_stop_ms = Math.max(1000, Math.min(5000, Math.round(body.silence_stop_ms)));
+  if (typeof body.noise_mult === 'number')
+    next.noise_mult = Math.max(0.6, Math.min(1.8, body.noise_mult));
+  if (body.extra_aliases && typeof body.extra_aliases === 'object' && !Array.isArray(body.extra_aliases))
+    next.extra_aliases = body.extra_aliases;
+  if (Array.isArray(body.disabled_features))
+    next.disabled_features = body.disabled_features.filter(x => typeof x === 'string').slice(0, 32);
+  next.config_revision = (typeof cur.config_revision === 'number' ? cur.config_revision : 1) + 1;
+  next.updated_at = new Date().toISOString();
+  const backend = await kvPut(env, 'live_config', JSON.stringify(next), 31536000);
+  return json({ ok: true, durable: backend === 'kv', config: next });
 }
 function handleVersionCheck(request, env) {
   const url = new URL(request.url);
@@ -322,6 +382,11 @@ export default {
       if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
       if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
       return handleSupportSubmit(request, env);
+    }
+    if (url.pathname === '/api/admin/config') {
+      if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+      if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
+      return handleAdminConfigUpdate(request, env);
     }
     return env.ASSETS.fetch(request);
   },

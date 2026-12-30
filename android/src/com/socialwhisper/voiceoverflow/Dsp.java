@@ -249,6 +249,96 @@ public final class Dsp {
         return rep;
     }
 
+    private static volatile double remoteNoiseMult = 1.0;
+    private static volatile int remoteSilenceStopMs = 1900;
+    public static void setRemoteAudioConfig(double noiseMult, int silenceStopMs) {
+        if (Double.isFinite(noiseMult))
+            remoteNoiseMult = Math.max(0.6, Math.min(1.8, noiseMult));
+        if (silenceStopMs >= 1000 && silenceStopMs <= 5000)
+            remoteSilenceStopMs = silenceStopMs;
+    }
+    public static double remoteNoiseMult() { return remoteNoiseMult; }
+    public static int remoteSilenceStopMs() { return remoteSilenceStopMs; }
+
+    /** Real-time adaptive noise-floor & hysteresis silence detector for live auto-stop.
+     *  Handles noisy fan/AC rooms AND soft-spoken quiet mics without fixed RMS thresholds. */
+    public static final class AdaptiveSilenceDetector {
+        private final boolean quietMode;
+        private final long silenceWaitMs;
+        private boolean calibrated = false;
+        private double noiseFloor = -1;
+        private int voicedStreak = 0;
+        private int silentStreak = 0;
+        private boolean speechHeard = false;
+        private long lastVoiceAt = 0;
+        private final long warmupEndAt;
+        private final double[] initBuf = new double[8];
+        private int initCount = 0;
+
+        public AdaptiveSilenceDetector(boolean quietMode, long startAtMs) {
+            this.quietMode = quietMode;
+            this.silenceWaitMs = quietMode
+                    ? Math.min(4500L, remoteSilenceStopMs + 500L)
+                    : remoteSilenceStopMs;
+            this.lastVoiceAt = startAtMs;
+            this.warmupEndAt = startAtMs + 350L;
+        }
+        public boolean speechHeard() { return speechHeard; }
+        public double noiseFloor() { return noiseFloor < 0 ? 0 : noiseFloor; }
+        public double enterThreshold() {
+            double base = noiseFloor < 0 ? (quietMode ? 110 : 200) : noiseFloor;
+            double mult = quietMode ? 1.85 : 2.15;
+            double margin = quietMode ? 50.0 : 80.0;
+            return Math.max(quietMode ? 95.0 : 160.0, Math.min(4500.0, base * mult + margin));
+        }
+        public double exitThreshold() {
+            return enterThreshold() * 0.78;
+        }
+        /** Feed one buffer's RMS (0..32768 scale) and current time; returns true when auto-stop should fire. */
+        public boolean update(double rms, long nowMs, long elapsedMs) {
+            if (!Double.isFinite(rms) || rms < 0) rms = 0;
+            if (!calibrated) {
+                if (initCount < initBuf.length) initBuf[initCount++] = rms;
+                if (nowMs >= warmupEndAt || initCount >= initBuf.length) {
+                    double[] cp = Arrays.copyOf(initBuf, initCount);
+                    Arrays.sort(cp);
+                    // Lower quartile avoids locking onto voice if user started speaking immediately
+                    double q = cp[Math.max(0, cp.length / 4)];
+                    noiseFloor = Math.min(q, quietMode ? 650.0 : 950.0);
+                    calibrated = true;
+                } else {
+                    noiseFloor = Math.min(rms, quietMode ? 180.0 : 320.0);
+                    return false;
+                }
+            }
+            double enter = enterThreshold();
+            double exit = exitThreshold();
+            boolean isVoiced = speechHeard ? (rms >= exit) : (rms >= enter);
+            if (isVoiced) {
+                voicedStreak++;
+                silentStreak = 0;
+                // Require ~2 consecutive voiced frames so a mic bump/click doesn't arm auto-stop
+                if (!speechHeard && voicedStreak >= 2) {
+                    speechHeard = true;
+                }
+                if (speechHeard) {
+                    lastVoiceAt = nowMs;
+                }
+            } else {
+                voicedStreak = 0;
+                silentStreak++;
+                // Track downward quickly & gentle upward drift on steady ambient room noise
+                double alpha = rms < noiseFloor ? 0.14 : 0.03;
+                noiseFloor = noiseFloor * (1.0 - alpha) + rms * alpha;
+                if (speechHeard && rms > exit * 0.85 && silentStreak < 3) {
+                    // Brief micro-dip inside a word keeps timer alive
+                    return false;
+                }
+            }
+            return speechHeard && elapsedMs > 1400L && (nowMs - lastVoiceAt) >= silenceWaitMs;
+        }
+    }
+
     static float[] processEnhanceOnly(float[] x, double noiseRms, int noiseMode, Report rep){
         x=removeDc(x);
         if(noiseMode>0){
@@ -257,8 +347,8 @@ public final class Dsp {
         if(rep!=null) rep.clicks+=countClicks(x);
         x=repairClicks(x);
         if(noiseMode>0){
+            // Single clean decision-directed Wiener/spectral pass (avoids robotic double-subtraction)
             x=spectralReduce(x, noiseMode);
-            if(noiseMode==2) x=spectralReduce(x, 1);
             x=gateResidual(x, noiseRms);
         }
         x=bassShelf(x);
@@ -338,21 +428,20 @@ public final class Dsp {
         rep.pcm=toPcm(sr.audio); rep.applied="Sidon server enhance + VAD silence";
         return rep;
     }
-    /** Soft continuous gate on residual noise between words (post-spectral). */
+    /** Smooth downward expander on post-spectral residual noise between words. */
     static float[] gateResidual(float[] x,double noiseRms){
         double postNoiseDb=quietFrameDb(x,0.10);
-        double postNoise=Math.min(noiseRms, Math.pow(10, postNoiseDb/20));
-        int frame=SR/100; double thresh=Math.max(postNoise*2.2,0.004);
+        double postNoise=Math.pow(10, postNoiseDb/20);
+        int frame=SR/100; double thresh=Math.max(postNoise*2.4,0.003);
         float[] out=new float[x.length]; double gain=1;
         for(int i=0;i<x.length;i+=frame){
             int end=Math.min(x.length,i+frame); double s2=0;
             for(int j=i;j<end;j++) s2+=x[j]*x[j];
             double rms=Math.sqrt(s2/Math.max(1,end-i));
-            // Smooth continuous curve at thresh (no -4.4 dB jump)
             double ratio=rms/Math.max(1e-6,thresh);
-            double target=ratio>=1.0?1.0:Math.max(0.18, ratio*ratio);
+            double target=ratio>=1.0?1.0:Math.max(0.08, Math.pow(ratio, 2.5));
             for(int j=i;j<end;j++){
-                double coeff=target>gain?0.05:0.008; // fast open, gentle release
+                double coeff=target>gain?0.08:0.006; // crisp open, silky release
                 gain+=(target-gain)*coeff;
                 out[j]=(float)(x[j]*gain);
             }
@@ -420,8 +509,8 @@ public final class Dsp {
     /** Spectral-ish gate fallback for short buffers (<64 ms). */
     static float[] noiseReduce(float[] x,double noiseRms,int mode){
         int frame=SR/100;
-        double floor = mode==2? 0.08 : 0.25;
-        double thresh = Math.max(noiseRms*(mode==2?2.2:1.6), 0.004);
+        double floor = mode==2? 0.04 : 0.16;
+        double thresh = Math.max(noiseRms*(mode==2?2.4:1.8), 0.004);
         float[] out=new float[x.length];
         double gain=1;
         for(int i=0;i<x.length;i+=frame){
@@ -431,7 +520,7 @@ public final class Dsp {
             double ratio=rms/Math.max(1e-6,thresh);
             double target=ratio>=1.0?1.0:Math.max(floor, ratio*ratio);
             for(int j=i;j<end;j++){
-                double coeff=target>gain?0.05:0.01;
+                double coeff=target>gain?0.08:0.008;
                 gain += (target-gain)*coeff;
                 out[j]=(float)(x[j]*gain);
             }
@@ -509,48 +598,67 @@ public final class Dsp {
     }
     static final class SilenceResult{ float[] audio; double cutSec; }
     public static final double VAD_THRESHOLD = 0.4;
-    public static final int VAD_MIN_SILENCE_MS = 700;
-    public static final int VAD_PAD_MS = 250;
+    public static final int VAD_MIN_SILENCE_MS = 550;
+    public static final int VAD_PAD_MS = 160;
+    /** Two-threshold hysteresis VAD + morphological click/dip smoothing.
+     *  Tight cuts >=550ms pauses (160ms pad); Natural cuts >=1000ms pauses (260ms pad). */
     static SilenceResult cutSilence(float[] x,double noiseRms,int silenceMode){
         SilenceResult r=new SilenceResult();
         if(x.length==0){ r.audio=x; r.cutSec=0; return r; }
         int frame=SR*32/1000; // 32ms frame
         int frames=Math.max(1,(x.length+frame-1)/frame);
         double[] rms=new double[frames];
+        double[] zcrs=new double[frames];
         for(int f=0;f<frames;f++){
-            int st=f*frame,en=Math.min(x.length,st+frame); double s2=0;
-            for(int j=st;j<en;j++)s2+=x[j]*x[j];
+            int st=f*frame,en=Math.min(x.length,st+frame); double s2=0; int zc=0;
+            for(int j=st;j<en;j++){
+                s2+=x[j]*x[j];
+                if(j>st && (x[j]>=0)!=(x[j-1]>=0)) zc++;
+            }
             rms[f]=Math.sqrt(s2/Math.max(1,en-st));
+            zcrs[f]=(double)zc/Math.max(1,en-st-1);
         }
         double[] sorted=rms.clone(); Arrays.sort(sorted);
-        double voice=sorted[Math.min(frames-1,(int)(frames*0.85))];
-        double noise=Math.min(Math.max(noiseRms,sorted[Math.min(frames-1,frames/10)]),
-                Math.max(1e-5, voice*0.25));
-        double absQuietFloor = silenceMode==1 ? Math.max(noise*2.8, 0.012) : Math.max(noise*2.5, 0.008);
+        double p10=sorted[Math.min(frames-1, frames/10)];
+        double voice=sorted[Math.min(frames-1,(int)(frames*0.92))];
+        if(voice<0.004){ r.audio=x; r.cutSec=0; return r; } // entirely silent clip
+        double noise=Math.min(Math.max(noiseRms, p10), voice*0.30);
+        // SNR-aware dual threshold (enter > exit = hysteresis keeps word tails intact)
+        double frac = silenceMode==1 ? 0.22 : 0.16;
+        double enterThresh=Math.max(Math.max(noise*2.7, 0.004), noise+(voice-noise)*frac);
+        enterThresh=Math.min(enterThresh, voice*0.45);
+        double exitThresh=enterThresh*0.65;
         boolean[] speech=new boolean[frames];
+        boolean inSpeech=false;
         for(int f=0;f<frames;f++){
-            int st=f*frame,en=Math.min(x.length,st+frame); int zc=0;
-            for(int j=st+1;j<en;j++) if((x[j]>=0)!=(x[j-1]>=0)) zc++;
-            double zcr=(double)zc/Math.max(1,en-st-1);
-            double level=(rms[f]-noise)/Math.max(1e-6,voice-noise);
-            double prob=1.0/(1.0+Math.exp(-8*(level-0.18)));
-            if(zcr>0.48&&rms[f]<noise*3.5) prob*=0.35;
-            speech[f]=prob>=VAD_THRESHOLD
-                    || rms[f]>=Math.max(noise*2.5, voice*0.18)
-                    || (voice>0.03 && rms[f]>=absQuietFloor && noise<0.015);
+            double thr=inSpeech?exitThresh:enterThresh;
+            boolean hissOnly=(zcrs[f]>0.52 && rms[f]<enterThresh*1.45);
+            boolean active=(rms[f]>=thr) && !hissOnly;
+            speech[f]=active;
+            inSpeech=active;
         }
-        // Respect silenceMode: Tight cuts >=700ms runs (200ms pad), Natural cuts >=1500ms runs (300ms pad).
-        int padMs = silenceMode==1 ? 200 : Math.max(VAD_PAD_MS, 300);
-        int minSilMs = silenceMode==1 ? VAD_MIN_SILENCE_MS : Math.max(VAD_MIN_SILENCE_MS, 1500);
+        // Morphological smoothing: drop 1-frame noise clicks inside silence; bridge 1-2 frame consonant dips
+        boolean[] smooth=speech.clone();
+        for(int f=1;f<frames-1;f++){
+            if(!speech[f-1] && speech[f] && !speech[f+1]) smooth[f]=false;
+            if(speech[f-1] && !speech[f] && speech[f+1]) smooth[f]=true;
+        }
+        for(int f=1;f<frames-2;f++){
+            if(smooth[f-1] && !smooth[f] && !smooth[f+1] && smooth[f+2]){
+                smooth[f]=true; smooth[f+1]=true;
+            }
+        }
+        int padMs = silenceMode==1 ? VAD_PAD_MS : 260;
+        int minSilMs = silenceMode==1 ? VAD_MIN_SILENCE_MS : 1000;
         int padFrames=(int)Math.round(padMs/32.0);
         int minSilFrames=(int)Math.ceil(minSilMs/32.0);
         boolean[] keep=new boolean[frames];
         Arrays.fill(keep,true);
         int f=0;
         while(f<frames){
-            if(speech[f]){f++;continue;}
+            if(smooth[f]){f++;continue;}
             int runStart=f;
-            while(f<frames&&!speech[f])f++;
+            while(f<frames&&!smooth[f])f++;
             int runLen=f-runStart;
             if(runLen>=minSilFrames){
                 int keepFrom=runStart+padFrames, keepTo=f-padFrames;
@@ -610,7 +718,7 @@ public final class Dsp {
     }
 
 
-    // ---------- Adobe-Podcast-style analyse + spectral enhance ----------
+    // ---------- Studio-grade analyse + decision-directed Wiener spectral enhance ----------
     static double quietFrameDb(float[] x){ return quietFrameDb(x, 0.15); }
     static double quietFrameDb(float[] x,double pct){
         int frame=SR/50; List<Double> rms=new ArrayList<>();
@@ -642,8 +750,9 @@ public final class Dsp {
         }
         return y;
     }
-    /** Memory-safe spectral subtraction with exact Hermitian symmetry,
-     *  periodic Hann window, padded edges, and non-zero noise profiling. */
+    /** Decision-directed Wiener spectral suppression with voice-safe noise profiling:
+     *  never mistakes quiet speech for noise on continuous takes (uses per-bin 15th-percentile
+     *  minimum statistics fallback when fewer than 3 true quiet frames exist). */
     static float[] spectralReduce(float[] x,int mode){
         int N=512, hop=256;
         if(x.length<N*2) return noiseReduce(x,0.01,mode);
@@ -653,7 +762,6 @@ public final class Dsp {
         int frames=1+(padLen-N+hop-1)/hop;
         int workLen=(frames-1)*hop+N;
         double[] re=new double[N], im=new double[N];
-        // Pass 1: find quietest 15% non-silent frame RMS threshold (no giant 2D matrix!)
         float[] frameRms=new float[frames];
         int nonZero=0;
         for(int f=0;f<frames;f++){
@@ -673,13 +781,14 @@ public final class Dsp {
         float[] sorted=new float[nonZero]; int siIdx=0;
         for(float r:frameRms) if(r>1e-5f) sorted[siIdx++]=r;
         Arrays.sort(sorted);
-        int qCount=Math.max(1,(int)(nonZero*0.15));
-        float thresh=sorted[qCount-1];
-        // Pass 2: accumulate noise spectrum only from quiet frames
-        double[] noise=new double[N/2+1];
+        float p15=sorted[Math.max(0,(int)(nonZero*0.15)-1)];
+        float p85=sorted[Math.min(nonZero-1,(int)(nonZero*0.85))];
+        // Strict voice-safe ceiling so quiet vowels never contaminate the noise profile
+        float quietCeiling=Math.min(p15, p85*0.28f);
+        double[] noisePow=new double[N/2+1];
         int usedNoise=0;
         for(int f=0;f<frames;f++){
-            if(frameRms[f]<=1e-5f || frameRms[f]>thresh) continue;
+            if(frameRms[f]<=1e-5f || frameRms[f]>quietCeiling) continue;
             int base=f*hop-hop;
             for(int i=0;i<N;i++){
                 int idx=base+i;
@@ -687,15 +796,44 @@ public final class Dsp {
                 re[i]=v*win[i]; im[i]=0;
             }
             fft(re,im,false);
-            for(int k=0;k<=N/2;k++) noise[k]+=Math.hypot(re[k],im[k]);
+            for(int k=0;k<=N/2;k++) noisePow[k]+=(re[k]*re[k]+im[k]*im[k]);
             usedNoise++;
         }
-        if(usedNoise>0) for(int k=0;k<=N/2;k++) noise[k]/=usedNoise;
-        double alpha=mode==2?1.6:1.0, floor=mode==2?0.08:0.22;
+        if(usedNoise>=3){
+            for(int k=0;k<=N/2;k++) noisePow[k]/=usedNoise;
+        } else {
+            // If there is almost no amplitude modulation (sustained vowel or pure test tone),
+            // per-bin 12th-percentile subtraction would subtract the tone itself.
+            if(p15>p85*0.60f) return x;
+            // Fallback for non-stop speech: per-bin 12th-percentile power estimate (capped at 128 frames sampled)
+            int stride=Math.max(1, frames/128);
+            int sampled=(frames+stride-1)/stride;
+            double[][] binPow=new double[N/2+1][sampled];
+            int si=0;
+            for(int f=0;f<frames && si<sampled;f+=stride,si++){
+                int base=f*hop-hop;
+                for(int i=0;i<N;i++){
+                    int idx=base+i;
+                    double v=(idx>=0 && idx<x.length)?x[idx]:0.0;
+                    re[i]=v*win[i]; im[i]=0;
+                }
+                fft(re,im,false);
+                for(int k=0;k<=N/2;k++) binPow[k][si]=(re[k]*re[k]+im[k]*im[k]);
+            }
+            int pick=Math.max(0, (int)(si*0.12)-1);
+            for(int k=0;k<=N/2;k++){
+                Arrays.sort(binPow[k], 0, si);
+                noisePow[k]=binPow[k][pick];
+            }
+        }
+        // Single clean decision-directed Wiener pass with remote-tunable strength
+        double overSub=(mode==2?2.2:1.25)*remoteNoiseMult;
+        double floor=mode==2?0.05:0.15;
         float[] out=new float[workLen]; float[] norm=new float[workLen];
-        double[] prevGain=new double[N/2+1]; Arrays.fill(prevGain,1.0);
+        double[] prevCleanPow=new double[N/2+1];
         double[] binGain=new double[N/2+1];
         double[] smoothGain=new double[N/2+1];
+        double ddAlpha=0.82; // Decision-directed smoothing kills musical noise artifacts
         for(int f=0;f<frames;f++){
             int base=f*hop-hop;
             for(int i=0;i<N;i++){
@@ -704,19 +842,25 @@ public final class Dsp {
                 re[i]=v*win[i]; im[i]=0;
             }
             fft(re,im,false);
-            // Compute positive-half gains ONLY, then mirror identically for Hermitian symmetry!
             for(int k=0;k<=N/2;k++){
-                double mag=Math.hypot(re[k],im[k]);
-                double g=mag>1e-9? Math.max(floor,1-alpha*noise[k]/mag):floor;
-                if(mag>noise[k]*6) g=Math.max(g,0.85);
-                binGain[k]=0.55*prevGain[k]+0.45*g;
-                prevGain[k]=binGain[k];
+                double pow=re[k]*re[k]+im[k]*im[k];
+                double np=Math.max(1e-12, noisePow[k]*overSub);
+                double postSnr=pow/np;
+                double instPriori=Math.max(0.0, postSnr-1.0);
+                double prevTerm=f==0?instPriori:(prevCleanPow[k]/np);
+                double priori=ddAlpha*prevTerm+(1.0-ddAlpha)*instPriori;
+                double g=priori/(1.0+priori);
+                // Protect strong harmonic voice peaks cleanly
+                if(postSnr>16.0) g=Math.max(g, 0.94);
+                g=Math.max(floor, Math.min(1.0, g));
+                binGain[k]=g;
+                prevCleanPow[k]=pow*g*g;
             }
-            // Light 3-bin frequency smoothing reduces musical noise artifacts
+            // 3-bin frequency smoothing keeps formants natural
             for(int k=0;k<=N/2;k++){
                 double gL=k>0?binGain[k-1]:binGain[k];
                 double gR=k<N/2?binGain[k+1]:binGain[k];
-                smoothGain[k]=0.2*gL+0.6*binGain[k]+0.2*gR;
+                smoothGain[k]=0.18*gL+0.64*binGain[k]+0.18*gR;
             }
             for(int k=0;k<=N/2;k++){
                 double g=smoothGain[k];

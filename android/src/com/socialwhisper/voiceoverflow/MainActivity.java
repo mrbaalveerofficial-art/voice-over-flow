@@ -117,7 +117,7 @@ public class MainActivity extends Activity {
     static final String ASSISTANT_ROUTE_ENDPOINT = "https://voiceoverflow.pages.dev/api/assistant-route";
     // Founder signing cert (public hash) for tamper self-check.
     static final String EXPECTED_CERT_SHA256 =
-            "aa58c9914f2b850118d29b60466b29cbcd64cec5bff3afcf085c17650580b56e";
+            "1cfbe35989d72c76dc77d8ed564b651dc86c241aa37da9292634f280a4aa5f23";
     static final String VERSION_CHECK_ENDPOINT = "https://voiceoverflow.pages.dev/api/version-check";
     static final String APP_VERSION = "1.0";
     static final String APP_DEEP_LINK_SCHEME = "com.socialwhisper.voiceoverflow";
@@ -157,6 +157,11 @@ public class MainActivity extends Activity {
     private String currentTab = "home";
     private FrameLayout screenRoot = null;
     private ScrollView screenScroll = null;
+    private boolean preserveScrollOnce = false;
+    private int savedScrollY = 0;
+    private boolean reopenStudioMoreOnce = false;
+    private int remoteConfigRevision = 1;
+    private final Set<String> remoteDisabledFeatures = new HashSet<>();
     private View drawerScrim = null;
     private View drawerPanel = null;
     private Runnable backAction = null;
@@ -921,28 +926,91 @@ public class MainActivity extends Activity {
         return iv;
     }
     // ---------- server config / version / support (v7.0) ----------
+    private void applyRemoteConfigJson(JSONObject r) {
+        if (r == null) return;
+        serverMaintenance = r.optBoolean("maintenance", serverMaintenance);
+        serverAds = r.optBoolean("ads", serverAds);
+        serverMessage = r.optString("message", "");
+        String hiMode = r.optString("whisper_hindi_mode", "ur");
+        WhisperEar.setRemoteHindiMode(hiMode);
+        double passThr = r.optDouble("pass_threshold", 0.50);
+        double noEndThr = r.optDouble("no_end_pass_threshold", 0.68);
+        double fillerPen = r.optDouble("filler_penalty", 0.35);
+        Map<String, List<String>> aliases = new HashMap<>();
+        JSONObject aObj = r.optJSONObject("extra_aliases");
+        if (aObj != null) {
+            java.util.Iterator<String> it = aObj.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                JSONArray arr = aObj.optJSONArray(k);
+                if (arr == null) continue;
+                List<String> vals = new ArrayList<>();
+                for (int i = 0; i < arr.length() && i < 20; i++) {
+                    String v = arr.optString(i, "").trim();
+                    if (!v.isEmpty()) vals.add(v);
+                }
+                if (!vals.isEmpty()) aliases.put(k, vals);
+            }
+        }
+        TextUtil.setRemoteMatchingConfig(passThr, noEndThr, fillerPen, aliases);
+        double noiseMult = r.optDouble("noise_mult", 1.0);
+        int silMs = r.optInt("silence_stop_ms", 1900);
+        Dsp.setRemoteAudioConfig(noiseMult, silMs);
+        remoteConfigRevision = r.optInt("config_revision", remoteConfigRevision);
+        synchronized (remoteDisabledFeatures) {
+            remoteDisabledFeatures.clear();
+            JSONArray df = r.optJSONArray("disabled_features");
+            if (df != null) {
+                for (int i = 0; i < df.length(); i++) {
+                    String f = df.optString(i, "").trim();
+                    if (!f.isEmpty()) remoteDisabledFeatures.add(f);
+                }
+            }
+        }
+    }
+    private boolean isFeatureDisabled(String key) {
+        synchronized (remoteDisabledFeatures) { return remoteDisabledFeatures.contains(key); }
+    }
+    private void loadCachedRemoteConfig() {
+        try {
+            String raw = prefs.getString("cached_remote_config", "");
+            if (raw != null && !raw.isEmpty()) applyRemoteConfigJson(new JSONObject(raw));
+        } catch (Exception ignored) {}
+    }
     private void fetchAppConfig() {
+        fetchAppConfig(false);
+    }
+    private void fetchAppConfig(boolean force) {
         securitySelfCheck();
-        if (configFetched) return; configFetched = true;
+        loadCachedRemoteConfig();
+        if (configFetched && !force) return;
+        configFetched = true;
         new Thread(() -> {
             try {
                 HttpURLConnection c = (HttpURLConnection) new URL(
                         APP_CONFIG_ENDPOINT + "?version=" + APP_VERSION).openConnection();
                 c.setConnectTimeout(6000); c.setReadTimeout(6000);
                 JSONObject r = readJson(c);
-                serverMaintenance = r.optBoolean("maintenance", false);
-                serverAds = r.optBoolean("ads", true);
-                serverMessage = r.optString("message", "");
+                if (r == null) return;
+                if (r.optBoolean("ok", true)) {
+                    prefs.edit().putString("cached_remote_config", r.toString()).apply();
+                    applyRemoteConfigJson(r);
+                }
                 String latest = r.optString("latest_version", APP_VERSION);
                 ui.post(() -> {
                     if (serverMaintenance && store != null && !store.isOwner()
                             && !store.sessionEmail().isEmpty()) showMaintenance();
-                    else if (!latest.equals(APP_VERSION))
+                    else if (!latest.equals(APP_VERSION) && !force)
                         toast(L("New version " + latest + " is available",
                                 "नया वर्ज़न " + latest + " आ गया है"));
-                    if (!serverMessage.isEmpty()) toast(serverMessage);
+                    if (!serverMessage.isEmpty() && !force) toast(serverMessage);
+                    if (force) toast(L("Live rules updated (rev " + remoteConfigRevision + ")",
+                            "लाइव नियम अपडेट हो गए (rev " + remoteConfigRevision + ")"));
                 });
-            } catch (Exception ignored) { /* offline-safe defaults stay */ }
+            } catch (Exception ignored) {
+                if (force) ui.post(() -> toast(L("Offline — using cached rules",
+                        "ऑफ़लाइन — पुराने सेव नियम चल रहे हैं")));
+            }
             // premium status + ads config + assistant routing from server
             try {
                 JSONObject req = new JSONObject();
@@ -1691,13 +1759,40 @@ public class MainActivity extends Activity {
             v.setPadding(0, top, 0, bot);
             return insets.consumeSystemWindowInsets();
         });
+        final boolean keepScroll = preserveScrollOnce;
+        final int targetY = savedScrollY;
+        preserveScrollOnce = false;
         screenRoot = frame;
         setContentView(frame);
         frame.requestApplyInsets();
-        // smooth native screen transition
-        content.setAlpha(0f); content.setTranslationY(dp(12));
-        content.animate().alpha(1f).translationY(0f).setDuration(220)
-                .setInterpolator(new DecelerateInterpolator()).start();
+        if (keepScroll && screenScroll != null) {
+            final ScrollView sv = screenScroll;
+            final android.view.ViewTreeObserver.OnGlobalLayoutListener[] holder = new android.view.ViewTreeObserver.OnGlobalLayoutListener[1];
+            holder[0] = () -> {
+                try {
+                    sv.scrollTo(0, targetY);
+                    if (sv.getViewTreeObserver().isAlive())
+                        sv.getViewTreeObserver().removeOnGlobalLayoutListener(holder[0]);
+                } catch (Exception ignored) {}
+            };
+            sv.getViewTreeObserver().addOnGlobalLayoutListener(holder[0]);
+            sv.post(() -> sv.scrollTo(0, targetY));
+        } else {
+            // smooth native screen transition
+            content.setAlpha(0f); content.setTranslationY(dp(12));
+            content.animate().alpha(1f).translationY(0f).setDuration(220)
+                    .setInterpolator(new DecelerateInterpolator()).start();
+        }
+    }
+    /** Re-render current screen after toggling an option WITHOUT jumping back to the top. */
+    private void refreshInPlace(Runnable render) {
+        savedScrollY = screenScroll != null ? screenScroll.getScrollY() : 0;
+        preserveScrollOnce = true;
+        render.run();
+    }
+    private void refreshStudioMoreInPlace() {
+        reopenStudioMoreOnce = true;
+        refreshInPlace(this::showStudio);
     }
     private View tabBar() {
         LinearLayout wrap = new LinearLayout(this);
@@ -3857,7 +3952,9 @@ public class MainActivity extends Activity {
         // More panel is built below; ... toggles it
         final LinearLayout more = new LinearLayout(this);
         more.setOrientation(LinearLayout.VERTICAL);
-        more.setVisibility(View.GONE);
+        final boolean startMoreOpen = reopenStudioMoreOnce;
+        reopenStudioMoreOnce = false;
+        more.setVisibility(startMoreOpen ? View.VISIBLE : View.GONE);
         studioMorePanel = more;
         View moreTopBtn = iconCircleButton("sliders", L("More controls", "और कंट्रोल"), 52, CARD2, TEXT, () -> {
             if (recording || checking) return;
@@ -4683,28 +4780,28 @@ public class MainActivity extends Activity {
                     boolean wantPreview = !shouldPreview();
                     prefs.edit().putBoolean("preview_keep", wantPreview)
                             .putBoolean("fast_flow", !wantPreview).apply();
-                    showStudio();
+                    refreshStudioMoreInPlace();
                 }));
         boolean autoStopNow = prefs.getBoolean("auto_stop_silence", true);
         more.addView(studioToggleRow("🤫", Lang.t("auto_stop"),
                 autoStopNow ? Lang.t("on") : Lang.t("off"),
                 autoStopNow, () -> {
                     prefs.edit().putBoolean("auto_stop_silence", !autoStopNow).apply();
-                    showStudio();
+                    refreshStudioMoreInPlace();
                 }));
         boolean quietNow = prefs.getBoolean("quiet_mode", false);
         more.addView(studioToggleRow("🔉", Lang.t("quiet_mode"),
                 quietNow ? Lang.t("on") : Lang.t("off"),
                 quietNow, () -> {
                     prefs.edit().putBoolean("quiet_mode", !quietNow).apply();
-                    showStudio();
+                    refreshStudioMoreInPlace();
                 }));
         boolean cdNow = prefs.getBoolean("countdown", false);
         more.addView(studioToggleRow("⏳", Lang.t("countdown"),
                 cdNow ? Lang.t("on") : Lang.t("off"),
                 cdNow, () -> {
                     prefs.edit().putBoolean("countdown", !cdNow).apply();
-                    showStudio();
+                    refreshStudioMoreInPlace();
                 }));
         String[] szLabels = {L("Normal", "सामान्य"), L("Big", "बड़ा"), L("Huge", "बहुत बड़ा")};
         int szIdx = Math.max(0, Math.min(2, prefs.getInt("line_text_size", 0)));
@@ -4712,7 +4809,7 @@ public class MainActivity extends Activity {
                 szLabels[szIdx], szIdx > 0, () -> {
                     int now = (szIdx + 1) % 3;
                     prefs.edit().putInt("line_text_size", now).apply();
-                    showStudio();
+                    refreshStudioMoreInPlace();
                 }));
 
         space(more, 14);
@@ -4722,7 +4819,7 @@ public class MainActivity extends Activity {
         more.addView(rowButton("✂", Lang.t("edit_lines"),
                 L("Change lines, recordings stay safe", "लाइनें बदलो, रिकॉर्डिंग सुरक्षित"),
                 this::showEditLines));
-        more.addView(lineLengthControl(this::showStudio));
+        more.addView(lineLengthControl(this::refreshStudioMoreInPlace));
         more.addView(rowButton("🔁", L("Re-split lines with this length",
                         "इस लंबाई से लाइनें फिर बाँटो"),
                 L("Recorded lines stay safe; only unrecorded part re-splits",
@@ -5278,8 +5375,7 @@ public class MainActivity extends Activity {
         recordThread = new Thread(() -> {
             byte[] buf = new byte[8192];
             boolean quiet = prefs.getBoolean("quiet_mode", false);
-            double voiceThreshold = quiet ? 110 : 220;
-            long silenceWaitMs = quiet ? 3400 : 2800; // avoid cutting natural mid-line breaths
+            Dsp.AdaptiveSilenceDetector silDet = new Dsp.AdaptiveSilenceDetector(quiet, recordStartedAt);
             int zeroReads = 0;
             while (recording) {
                 double rms = 0;
@@ -5339,9 +5435,10 @@ public class MainActivity extends Activity {
                 }
                 if (rms > lastMicPeak) lastMicPeak = rms;
                 long now = System.currentTimeMillis();
-                if (rms > voiceThreshold) { speechHeard = true; lastVoiceAt = now; }
-                final int level = (int) Math.min(100, rms / 60);
                 final long elapsed = now - recordStartedAt;
+                final boolean autoStopTrigger = silDet.update(rms, now, elapsed);
+                speechHeard = silDet.speechHeard();
+                final int level = (int) Math.min(100, rms / 60);
                 ui.post(() -> {
                     if (micMeter != null) micMeter.setProgress(level);
                     updateWaveBars(level);
@@ -5367,8 +5464,7 @@ public class MainActivity extends Activity {
                 if (captureForStudio
                         && (!holdMode() || holdLocked)
                         && prefs.getBoolean("auto_stop_silence", true)
-                        && speechHeard && elapsed > 1800
-                        && now - lastVoiceAt > silenceWaitMs) {
+                        && autoStopTrigger) {
                     ui.post(() -> { if (recording) stopAndCheck(); });
                     break;
                 }
@@ -10099,7 +10195,7 @@ public class MainActivity extends Activity {
                     boolean now = !holdMode();
                     prefs.edit().putBoolean("mic_hold", now).apply();
                     speak(now ? L("Hold mode.", "होल्ड मोड।") : L("Tap mode.", "टैप मोड।"));
-                    showMicSettings();
+                    refreshInPlace(this::showMicSettings);
                 }));
 
         boolean previewNow = shouldPreview();
@@ -10110,7 +10206,7 @@ public class MainActivity extends Activity {
                     boolean wantPreview = !shouldPreview();
                     prefs.edit().putBoolean("preview_keep", wantPreview)
                             .putBoolean("fast_flow", !wantPreview).apply();
-                    showMicSettings();
+                    refreshInPlace(this::showMicSettings);
                 }));
 
         boolean autoStop = prefs.getBoolean("auto_stop_silence", true);
@@ -10118,7 +10214,7 @@ public class MainActivity extends Activity {
                 autoStop ? L("ON (Tap mode)", "चालू (टैप मोड)") : L("OFF — manual stop", "बंद — खुद रोकें"),
                 () -> {
                     prefs.edit().putBoolean("auto_stop_silence", !autoStop).apply();
-                    showMicSettings();
+                    refreshInPlace(this::showMicSettings);
                 }));
 
         boolean quiet = prefs.getBoolean("quiet_mode", false);
@@ -10126,7 +10222,7 @@ public class MainActivity extends Activity {
                 quiet ? L("ON — hears softer voices", "चालू — धीमी आवाज़ सुनेगा") : L("OFF", "बंद"),
                 () -> {
                     prefs.edit().putBoolean("quiet_mode", !quiet).apply();
-                    showMicSettings();
+                    refreshInPlace(this::showMicSettings);
                 }));
 
         boolean cd = prefs.getBoolean("countdown", false);
@@ -10134,7 +10230,7 @@ public class MainActivity extends Activity {
                 cd ? L("ON — 3, 2, 1 before recording", "चालू — रिकॉर्ड से पहले 3, 2, 1") : L("OFF — instant start", "बंद — तुरंत रिकॉर्ड"),
                 () -> {
                     prefs.edit().putBoolean("countdown", !cd).apply();
-                    showMicSettings();
+                    refreshInPlace(this::showMicSettings);
                 }));
 
         space(l, 8);
@@ -10155,7 +10251,7 @@ public class MainActivity extends Activity {
                     boolean now = !rescue;
                     prefs.edit().putBoolean("smart_rescue", now).apply();
                     if (now && !geminiReady()) geminiSetupGuidance();
-                    showMicSettings();
+                    refreshInPlace(this::showMicSettings);
                 }));
 
         l.addView(rowButton("✨", Lang.t("gemini_setup"),
@@ -10184,7 +10280,7 @@ public class MainActivity extends Activity {
                             "चालू — स्क्रीन, बटन, पास और फेल बोलकर बताएगा")
                         : L("OFF — completely silent except Listen buttons",
                             "बंद — पूरी तरह शांत (सिर्फ़ सुनो बटन चलेंगे)"),
-                () -> { setTalkBackMode(!talkBackMode()); showVoiceLanguageSettings(); }));
+                () -> { setTalkBackMode(!talkBackMode()); refreshInPlace(this::showVoiceLanguageSettings); }));
 
         boolean sfxOn = prefs.getBoolean("ui_sounds", false);
         l.addView(rowButton(sfxOn ? "🔔" : "🔕", L("Button tap sounds", "बटन टैप आवाज़"),
@@ -10195,7 +10291,7 @@ public class MainActivity extends Activity {
                     boolean now = !sfxOn;
                     prefs.edit().putBoolean("ui_sounds", now).apply();
                     if (!now) releaseSfxPlayer();
-                    showVoiceLanguageSettings();
+                    refreshInPlace(this::showVoiceLanguageSettings);
                 }));
 
         String[] sizes = {L("Normal", "सामान्य"), L("Big", "बड़ा"), L("Huge", "बहुत बड़ा")};
@@ -10205,7 +10301,7 @@ public class MainActivity extends Activity {
                 () -> {
                     int now = (Math.max(0, Math.min(2, prefs.getInt("line_text_size", 0))) + 1) % 3;
                     prefs.edit().putInt("line_text_size", now).apply();
-                    showVoiceLanguageSettings();
+                    refreshInPlace(this::showVoiceLanguageSettings);
                 }));
 
         space(l, 12);
@@ -10375,7 +10471,7 @@ public class MainActivity extends Activity {
             store.setMaintenance(!store.maintenance());
             speak(store.maintenance() ? "मेंटेनेंस चालू। दूसरे यूज़र को ऐप बंद दिखेगा।"
                     : "मेंटेनेंस बंद। ऐप सबके लिए खुला है।");
-            showOwnerControl();
+            refreshInPlace(this::showOwnerControl);
         });
         l.addView(maint);
         Button signups = bigButton(store.signupsOn()
@@ -10384,7 +10480,7 @@ public class MainActivity extends Activity {
         signups.setOnClickListener(v -> {
             store.setSignupsOn(!store.signupsOn());
             speak(store.signupsOn() ? "नए अकाउंट चालू।" : "नए अकाउंट बंद।");
-            showOwnerControl();
+            refreshInPlace(this::showOwnerControl);
         });
         l.addView(signups);
         l.addView(rowButton("💬", "Support Inbox", "सपोर्ट मैसेज",
@@ -10404,6 +10500,15 @@ public class MainActivity extends Activity {
                         : "Own Studio ON · Adobe not connected yet",
                 this::showEnhanceProvider));
         l.addView(rowButton("📜", "Audit Log", "किसने क्या बदला", this::showAuditLog));
+        l.addView(rowButtonIcon("refresh", CYAN, Color.parseColor("#112C45"),
+                L("Refresh live hot-fix rules", "लाइव हॉट-फिक्स नियम अपडेट करें"),
+                L("Rev " + remoteConfigRevision + " · Hindi=" + WhisperEar.remoteHindiMode()
+                        + " · Pass=" + (int) Math.round(TextUtil.passThreshold() * 100) + "% · Aliases="
+                        + TextUtil.remoteAliasCount(),
+                    "Rev " + remoteConfigRevision + " · मोड=" + WhisperEar.remoteHindiMode()
+                        + " · पास=" + (int) Math.round(TextUtil.passThreshold() * 100) + "% · उपनाम="
+                        + TextUtil.remoteAliasCount()),
+                () -> { fetchAppConfig(true); refreshInPlace(this::showOwnerControl); }));
         l.addView(rowButton("📖", "Owner Guide", "बोलकर गाइड + लॉन्च चेकलिस्ट", this::showOwnerGuide));
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
         back.setOnClickListener(v -> showSettings());

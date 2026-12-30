@@ -433,19 +433,25 @@ public final class WhisperEar {
         return transcribe(wav, expectedLine, 5800);
     }
 
+    private static volatile String remoteHindiMode = "ur"; // "ur" (default phonetic), "hi", or "auto"
+    public static void setRemoteHindiMode(String mode) {
+        if ("hi".equals(mode) || "ur".equals(mode) || "auto".equals(mode)) {
+            remoteHindiMode = mode;
+        }
+    }
+    public static String remoteHindiMode() { return remoteHindiMode; }
+
     public static String transcribe(File wav, String expectedLine, int maxMs) {
         String lang = TextUtil.whisperLanguage(expectedLine);
         if ("hi".equals(lang)) {
-            // Verified against bundled ggml-base-q5_1.bin: lang="hi" frequently translates Hindi
-            // into English or emits Cyrillic/garbled Latin, while lang="ur" transcribes spoken
-            // Hindi phonetically word-for-word with zero translation (~0.5-0.9s on CPU).
-            return transcribeWithLang(wav, "ur", maxMs);
+            String first = "hi".equals(remoteHindiMode) ? "hi" : "ur";
+            return transcribeWithLang(wav, first, maxMs);
         }
         return transcribeWithLang(wav, lang, maxMs);
     }
 
-    /** Decode with phonetic-Urdu first for Hindi/Hinglish; if it doesn't pass and budget
-     *  remains, try lang="hi" once and return whichever transcript matches better. */
+    /** Decode with phonetic-Urdu first for Hindi/Hinglish (or remote override); if it doesn't pass
+     *  and budget remains, try the alternate language once and return whichever matches better. */
     public static String transcribeBest(File wav, String expectedLine,
                                         java.util.Map<String, java.util.List<String>> dict,
                                         int maxMs) {
@@ -453,32 +459,34 @@ public final class WhisperEar {
         if (!"hi".equals(baseLang)) {
             return transcribeWithLang(wav, baseLang, maxMs);
         }
+        String firstLang = "hi".equals(remoteHindiMode) ? "hi" : "ur";
+        String altLang = "ur".equals(firstLang) ? "hi" : "ur";
         long t0 = System.currentTimeMillis();
-        String urText = transcribeWithLang(wav, "ur", maxMs);
-        if (urText != null && !urText.isEmpty()) {
-            TextUtil.Match urMatch = TextUtil.matchDict(expectedLine, urText, dict);
-            if (urMatch.pass) return urText;
+        String firstText = transcribeWithLang(wav, firstLang, maxMs);
+        if (firstText != null && !firstText.isEmpty()) {
+            TextUtil.Match firstMatch = TextUtil.matchDict(expectedLine, firstText, dict);
+            if (firstMatch.pass) return firstText;
             long rem = maxMs - (System.currentTimeMillis() - t0);
-            if (rem < 1100) return urText;
-            String hiText = transcribeWithLang(wav, "hi", (int) rem);
-            if (hiText == null || hiText.isEmpty()) {
-                lastTranscript = urText;
-                lastLanguage = "ur";
-                return urText;
+            if (rem < 1100) return firstText;
+            String altText = transcribeWithLang(wav, altLang, (int) rem);
+            if (altText == null || altText.isEmpty()) {
+                lastTranscript = firstText;
+                lastLanguage = firstLang;
+                return firstText;
             }
-            TextUtil.Match hiMatch = TextUtil.matchDict(expectedLine, hiText, dict);
-            if (hiMatch.percent > urMatch.percent || (hiMatch.pass && !urMatch.pass)) {
-                return hiText;
+            TextUtil.Match altMatch = TextUtil.matchDict(expectedLine, altText, dict);
+            if (altMatch.percent > firstMatch.percent || (altMatch.pass && !firstMatch.pass)) {
+                return altText;
             }
-            lastTranscript = urText;
-            lastLanguage = "ur";
-            return urText;
+            lastTranscript = firstText;
+            lastLanguage = firstLang;
+            return firstText;
         }
         long rem = maxMs - (System.currentTimeMillis() - t0);
         if (rem >= 900) {
-            return transcribeWithLang(wav, "hi", (int) rem);
+            return transcribeWithLang(wav, altLang, (int) rem);
         }
-        return urText;
+        return firstText;
     }
 
     public static String transcribeWithLang(File wav, String lang, int maxMs) {
