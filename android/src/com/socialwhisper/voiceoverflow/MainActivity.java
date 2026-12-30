@@ -119,7 +119,7 @@ public class MainActivity extends Activity {
     static final String EXPECTED_CERT_SHA256 =
             "aa58c9914f2b850118d29b60466b29cbcd64cec5bff3afcf085c17650580b56e";
     static final String VERSION_CHECK_ENDPOINT = "https://voiceoverflow.pages.dev/api/version-check";
-    static final String APP_VERSION = "1.0.2";
+    static final String APP_VERSION = "1.0.3";
     static final String APP_DEEP_LINK_SCHEME = "com.socialwhisper.voiceoverflow";
     // Old mobile-client reversed scheme, kept only as a deep-link fallback.
     static final String OLD_REDIRECT_SCHEME =
@@ -248,6 +248,8 @@ public class MainActivity extends Activity {
     private volatile boolean autoCheckRunning = false;
     private boolean autoCheckPendingPerm = false;
     private boolean autoCheckRequestedPerm = false;
+    private boolean authSignUpMode = false;
+    private boolean googleAuthAttempted = false;
     private Runnable calibrationReturn = null;
     private FrameLayout tourOverlay = null;
     private String tourActivePrefKey = null;
@@ -1014,7 +1016,12 @@ public class MainActivity extends Activity {
         }
     }
     private void playSfx(String name) {
-        if (recording) return; // never into a take
+        if (recording || checking || finalizingTake) return; // never beep near a take
+        if (name == null || "start".equals(name) || "stop".equals(name) || "lock".equals(name)
+                || "count1".equals(name) || "count2".equals(name) || "count3".equals(name)) {
+            return; // mic tap, lock, countdown & stop are strictly silent
+        }
+        if (!prefs.getBoolean("ui_sounds", false)) return; // silent UI by default
         try {
             releaseSfxPlayer(); // one at a time: rapid taps cannot pile up players
             AssetFileDescriptor afd = getAssets().openFd("sfx/" + name + ".wav");
@@ -1039,9 +1046,10 @@ public class MainActivity extends Activity {
     private void showErrorScreen(String err) {
         LinearLayout l = column();
         l.addView(logo(90)); space(l, 14);
-        l.addView(label("कुछ गड़बड़ हुई / Something went wrong", 22, TEXT, true));
+        l.addView(label(L("Something went wrong", "कुछ गड़बड़ हुई"), 22, TEXT, true));
         space(l, 8);
-        l.addView(label("ऐप बंद नहीं होगा। वापस जाकर फिर से कोशिश करो।", 16, MUTED, false));
+        l.addView(label(L("The app stayed safe. Go back and try again.",
+                "ऐप बंद नहीं होगा। वापस जाकर फिर से कोशिश करो।"), 16, MUTED, false));
         Button home = bigButton("🏠  " + Lang.t("home"), CYAN, DARK_ON_CYAN);
         home.setOnClickListener(v -> routeAfterSplash());
         l.addView(home);
@@ -1170,12 +1178,12 @@ public class MainActivity extends Activity {
         return trimmed.substring(0, end).toUpperCase(Locale.ROOT);
     }
 
-    /** Crisp 4-color Google "G" vector icon drawn directly on Canvas. */
+    /** Official 4-color Google "G" vector icon scaled cleanly from standard 24x24 geometry. */
     private static class GoogleLogoView extends View {
         private final android.graphics.Paint paint =
                 new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-        private final android.graphics.RectF oval = new android.graphics.RectF();
-        private final android.graphics.Path clipPath = new android.graphics.Path();
+        private final android.graphics.Path path = new android.graphics.Path();
+        private final android.graphics.Matrix matrix = new android.graphics.Matrix();
         GoogleLogoView(android.content.Context ctx) { super(ctx); }
         @Override
         protected void onDraw(android.graphics.Canvas c) {
@@ -1183,69 +1191,109 @@ public class MainActivity extends Activity {
             float w = getWidth(), h = getHeight();
             float s = Math.min(w, h);
             if (s <= 2f) return;
-            float cx = w * 0.5f, cy = h * 0.5f;
-            float outerR = s * 0.46f;
-            float sw = s * 0.195f;
-            float r = outerR - sw * 0.5f;
-            oval.set(cx - r, cy - r, cx + r, cy + r);
-
-            c.save();
-            clipPath.reset();
-            clipPath.addCircle(cx, cy, outerR, android.graphics.Path.Direction.CW);
-            c.clipPath(clipPath);
-
-            paint.setStyle(android.graphics.Paint.Style.STROKE);
-            paint.setStrokeWidth(sw);
-            paint.setStrokeCap(android.graphics.Paint.Cap.BUTT);
-
-            // Google official palette: Red, Yellow, Green, Blue (2° overlap hides seams)
-            paint.setColor(Color.parseColor("#EA4335"));
-            c.drawArc(oval, 222f, 95f, false, paint);
-            paint.setColor(Color.parseColor("#FBBC05"));
-            c.drawArc(oval, 134f, 90f, false, paint);
-            paint.setColor(Color.parseColor("#34A853"));
-            c.drawArc(oval, 42f, 94f, false, paint);
-            paint.setColor(Color.parseColor("#4285F4"));
-            c.drawArc(oval, -8f, 52f, false, paint);
-
-            // Horizontal crossbar inside clipped outer circle
+            float scale = s / 24f;
+            float dx = (w - s) * 0.5f;
+            float dy = (h - s) * 0.5f;
+            matrix.reset();
+            matrix.setScale(scale, scale);
+            matrix.postTranslate(dx, dy);
             paint.setStyle(android.graphics.Paint.Style.FILL);
+
+            // Blue segment (#4285F4)
+            path.reset();
+            path.moveTo(22.56f, 12.25f);
+            path.cubicTo(22.56f, 11.47f, 22.49f, 10.72f, 22.36f, 10.00f);
+            path.lineTo(12.00f, 10.00f);
+            path.lineTo(12.00f, 14.26f);
+            path.lineTo(17.92f, 14.26f);
+            path.cubicTo(17.66f, 15.63f, 16.88f, 16.79f, 15.71f, 17.57f);
+            path.lineTo(15.71f, 20.34f);
+            path.lineTo(19.28f, 20.34f);
+            path.cubicTo(21.36f, 18.42f, 22.56f, 15.60f, 22.56f, 12.25f);
+            path.close();
+            path.transform(matrix);
             paint.setColor(Color.parseColor("#4285F4"));
-            c.drawRect(cx - s * 0.01f, cy - sw * 0.5f, cx + outerR + 1f, cy + sw * 0.5f, paint);
-            c.restore();
+            c.drawPath(path, paint);
+
+            // Green segment (#34A853)
+            path.reset();
+            path.moveTo(12.00f, 23.00f);
+            path.cubicTo(14.97f, 23.00f, 17.46f, 22.02f, 19.28f, 20.34f);
+            path.lineTo(15.71f, 17.57f);
+            path.cubicTo(14.73f, 18.23f, 13.48f, 18.63f, 12.00f, 18.63f);
+            path.cubicTo(9.14f, 18.63f, 6.71f, 16.70f, 5.84f, 14.10f);
+            path.lineTo(2.18f, 14.10f);
+            path.lineTo(2.18f, 16.94f);
+            path.cubicTo(3.99f, 20.53f, 7.70f, 23.00f, 12.00f, 23.00f);
+            path.close();
+            path.transform(matrix);
+            paint.setColor(Color.parseColor("#34A853"));
+            c.drawPath(path, paint);
+
+            // Yellow segment (#FBBC05)
+            path.reset();
+            path.moveTo(5.84f, 14.09f);
+            path.cubicTo(5.62f, 13.43f, 5.49f, 12.73f, 5.49f, 12.00f);
+            path.cubicTo(5.49f, 11.27f, 5.62f, 10.57f, 5.84f, 9.91f);
+            path.lineTo(5.84f, 7.07f);
+            path.lineTo(2.18f, 7.07f);
+            path.cubicTo(1.43f, 8.55f, 1.00f, 10.22f, 1.00f, 12.00f);
+            path.cubicTo(1.00f, 13.78f, 1.43f, 15.45f, 2.18f, 16.93f);
+            path.lineTo(5.84f, 14.09f);
+            path.close();
+            path.transform(matrix);
+            paint.setColor(Color.parseColor("#FBBC05"));
+            c.drawPath(path, paint);
+
+            // Red segment (#EA4335)
+            path.reset();
+            path.moveTo(12.00f, 5.38f);
+            path.cubicTo(13.62f, 5.38f, 15.06f, 5.94f, 16.21f, 7.02f);
+            path.lineTo(19.36f, 3.87f);
+            path.cubicTo(17.45f, 2.09f, 14.97f, 1.00f, 12.00f, 1.00f);
+            path.cubicTo(7.70f, 1.00f, 3.99f, 3.47f, 2.18f, 7.07f);
+            path.lineTo(5.84f, 9.91f);
+            path.cubicTo(6.71f, 7.31f, 9.14f, 5.38f, 12.00f, 5.38f);
+            path.close();
+            path.transform(matrix);
+            paint.setColor(Color.parseColor("#EA4335"));
+            c.drawPath(path, paint);
         }
     }
 
-    /** Official-style white pill button with crisp 4-color Google "G" badge. */
+    /** Official-style Google Sign-In button matching standard Android guidelines. */
     private View createGoogleSignInButton() {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER);
         row.setClickable(true);
         row.setFocusable(true);
-        row.setPadding(dp(20), dp(15), dp(20), dp(15));
+        row.setSoundEffectsEnabled(false);
+        row.setMinimumHeight(dp(52));
+        row.setPadding(dp(20), dp(12), dp(20), dp(12));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(Color.WHITE);
-        bg.setCornerRadius(dp(16));
+        bg.setCornerRadius(dp(12));
         bg.setStroke(dp(1), Color.parseColor("#DADCE0"));
         GradientDrawable mask = new GradientDrawable();
         mask.setColor(Color.WHITE);
-        mask.setCornerRadius(dp(16));
+        mask.setCornerRadius(dp(12));
         row.setBackground(new RippleDrawable(
-                ColorStateList.valueOf(Color.argb(40, 66, 133, 244)), bg, mask));
-        row.setElevation(dp(3));
+                ColorStateList.valueOf(Color.argb(32, 66, 133, 244)), bg, mask));
+        row.setElevation(dp(2));
 
         GoogleLogoView gIcon = new GoogleLogoView(this);
-        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(dp(26), dp(26));
+        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(dp(22), dp(22));
         glp.rightMargin = dp(12);
         row.addView(gIcon, glp);
 
-        TextView txt = labelRaw(Lang.t("continue_google"), 18, Color.parseColor("#1F2937"), true);
+        TextView txt = labelRaw(Lang.t("continue_google"), 16, Color.parseColor("#1F1F1F"), true);
+        txt.setIncludeFontPadding(false);
         row.addView(txt);
 
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rlp.setMargins(0, dp(4), 0, dp(6));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52));
+        rlp.setMargins(0, dp(2), 0, dp(2));
         row.setLayoutParams(rlp);
         attachClickFeedback(row, Lang.t("continue_google"));
         return row;
@@ -1334,17 +1382,22 @@ public class MainActivity extends Activity {
 
     private void replayAllTours() {
         devicePrefs().edit()
-                .remove("tour_home_v32")
-                .remove("tour_script_v32")
-                .remove("tour_studio_v32")
+                .remove("tours_skipped_all_v33")
+                .remove("tour_auth_v33")
+                .remove("tour_home_v33")
+                .remove("tour_script_v33")
+                .remove("tour_studio_v33")
                 .apply();
         toast(L("Tutorial reset — starting from Home!", "ट्यूटोरियल फिर से शुरू हो रहा है!"));
         showHome();
     }
 
-    /** Show interactive spotlight walkthrough once per screen. Returns true if launched. */
+    /** Show compact interactive spotlight walkthrough once per screen.
+     *  Skip disables ALL future tours (re-enabled on Clear Data, Reinstall, or Replay).
+     *  Tapping anywhere on the screen advances to the next step (no bulky Next button). */
     private boolean maybeStartTour(String prefKey, List<TourStep> rawSteps) {
         if (screenRoot == null || rawSteps == null || rawSteps.isEmpty()) return false;
+        if (devicePrefs().getBoolean("tours_skipped_all_v33", false)) return false;
         if (devicePrefs().getBoolean(prefKey, false)) return false;
         final List<TourStep> steps = new ArrayList<>();
         for (TourStep s : rawSteps) if (s != null && s.target != null) steps.add(s);
@@ -1358,78 +1411,77 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         overlay.setClickable(true);
         overlay.setFocusable(true);
+        overlay.setSoundEffectsEnabled(false);
         overlay.setElevation(dp(24));
 
-        final SpotlightOverlayView spotlight = new SpotlightOverlayView(this, dp(16));
+        final SpotlightOverlayView spotlight = new SpotlightOverlayView(this, dp(14));
         overlay.addView(spotlight, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Bouncing pointer click indicator
+        // Bouncing pointer finger indicator
         final TextView pointer = labelRaw("👆", 34, Color.WHITE, true);
         pointer.setGravity(Gravity.CENTER);
         pointer.setElevation(dp(28));
         FrameLayout.LayoutParams ptrLp = new FrameLayout.LayoutParams(dp(48), dp(48));
         overlay.addView(pointer, ptrLp);
 
-        // Sleek floating tutorial card
+        // Compact sleek tooltip card (tap anywhere on card or overlay to advance)
         final LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(rounded(Color.parseColor("#132247"), 20));
         GradientDrawable cardBg = new GradientDrawable();
         cardBg.setColor(Color.parseColor("#132247"));
-        cardBg.setCornerRadius(dp(20));
-        cardBg.setStroke(dp(2), Color.parseColor("#22D3EE"));
+        cardBg.setCornerRadius(dp(16));
+        cardBg.setStroke(dp(1), Color.parseColor("#22D3EE"));
         card.setBackground(cardBg);
-        card.setPadding(dp(18), dp(16), dp(18), dp(16));
+        card.setPadding(dp(16), dp(12), dp(16), dp(12));
         card.setElevation(dp(30));
+        card.setClickable(true);
+        card.setSoundEffectsEnabled(false);
 
         final LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        final TextView stepBadge = labelRaw("", 12.5f, CYAN, true);
+        final TextView stepBadge = labelRaw("", 12f, CYAN, true);
         stepBadge.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        final Button skipBtn = smallButton(L("Skip", "छोड़ें"));
-        skipBtn.setTextSize(12.5f);
-        skipBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
-        skipBtn.setBackground(rounded(CARD2, 999));
-        skipBtn.setTextColor(MUTED);
-        skipBtn.setOnClickListener(v -> dismissTour(true));
+
+        final TextView listenIcon = labelRaw("🔊", 16f, Color.WHITE, false);
+        listenIcon.setGravity(Gravity.CENTER);
+        listenIcon.setBackground(rounded(Color.parseColor("#4F46E5"), 999));
+        listenIcon.setPadding(dp(10), dp(4), dp(10), dp(4));
+        listenIcon.setSoundEffectsEnabled(false);
+        LinearLayout.LayoutParams liLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        liLp.rightMargin = dp(10);
+        listenIcon.setLayoutParams(liLp);
+
+        final TextView skipBtn = labelRaw(Lang.ui(L("Skip", "छोड़ें")), 12.5f, MUTED, true);
+        skipBtn.setPadding(dp(10), dp(4), dp(6), dp(4));
+        skipBtn.setSoundEffectsEnabled(false);
+        skipBtn.setOnClickListener(v -> {
+            // Skipping once turns off ALL remaining tours until Replay / Clear Data / Reinstall
+            devicePrefs().edit().putBoolean("tours_skipped_all_v33", true).apply();
+            dismissTour(true);
+        });
         head.addView(stepBadge);
+        head.addView(listenIcon);
         head.addView(skipBtn);
         card.addView(head);
-        space(card, 8);
-
-        final TextView titleTv = labelRaw("", 19f, TEXT, true);
-        card.addView(titleTv);
         space(card, 6);
-        final TextView descTv = labelRaw("", 14.5f, Color.parseColor("#E2E8F0"), false);
-        descTv.setLineSpacing(dp(3), 1f);
+
+        final TextView titleTv = labelRaw("", 17f, TEXT, true);
+        card.addView(titleTv);
+        space(card, 4);
+        final TextView descTv = labelRaw("", 13.5f, Color.parseColor("#E2E8F0"), false);
+        descTv.setLineSpacing(dp(2), 1f);
         card.addView(descTv);
-        space(card, 8);
-        final TextView tipTv = labelRaw("", 13.5f, GOLD, true);
-        tipTv.setBackground(rounded(Color.parseColor("#1F2937"), 10));
-        tipTv.setPadding(dp(10), dp(8), dp(10), dp(8));
+        final TextView tipTv = labelRaw("", 12.5f, GOLD, false);
+        tipTv.setPadding(0, dp(5), 0, 0);
         card.addView(tipTv);
-        space(card, 12);
 
-        final LinearLayout actions = new LinearLayout(this);
-        actions.setOrientation(LinearLayout.HORIZONTAL);
-        final Button listenBtn = smallButton("🔊 " + L("Listen", "सुनें"));
-        listenBtn.setBackground(rounded(Color.parseColor("#6D28D9"), 12));
-        listenBtn.setTextColor(Color.WHITE);
-        listenBtn.setTextSize(14f);
-        LinearLayout.LayoutParams listenLp = new LinearLayout.LayoutParams(0, dp(46), 1f);
-        listenLp.rightMargin = dp(8);
-        listenBtn.setLayoutParams(listenLp);
-
-        final Button nextBtn = smallButton(L("Next →", "आगे →"));
-        nextBtn.setBackground(rounded(CYAN, 12));
-        nextBtn.setTextColor(DARK_ON_CYAN);
-        nextBtn.setTextSize(14.5f);
-        nextBtn.setLayoutParams(new LinearLayout.LayoutParams(0, dp(46), 1.25f));
-        actions.addView(listenBtn);
-        actions.addView(nextBtn);
-        card.addView(actions);
+        final TextView tapHint = labelRaw("", 11.5f, Color.parseColor("#7DD3FC"), true);
+        tapHint.setGravity(Gravity.END);
+        tapHint.setPadding(0, dp(8), 0, 0);
+        card.addView(tapHint);
 
         FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1439,35 +1491,43 @@ public class MainActivity extends Activity {
 
         final int[] idx = {0};
         final Runnable[] renderStep = new Runnable[1];
+        final Runnable advance = () -> {
+            if (isFinishing() || isDestroyed() || tourOverlay != overlay) return;
+            stopSpeaking();
+            if (idx[0] >= steps.size() - 1) {
+                dismissTour(true);
+            } else {
+                idx[0]++;
+                renderStep[0].run();
+            }
+        };
+        overlay.setOnClickListener(v -> advance.run());
+        card.setOnClickListener(v -> advance.run());
+
         renderStep[0] = () -> {
             if (isFinishing() || isDestroyed() || tourOverlay != overlay) return;
             cancelTourAnims();
             final TourStep st = steps.get(idx[0]);
             final boolean isLast = idx[0] == steps.size() - 1;
-            stepBadge.setText(L("TUTORIAL  •  STEP ", "ट्यूटोरियल  •  स्टेप ")
-                    + (idx[0] + 1) + " / " + steps.size());
+            stepBadge.setText((idx[0] + 1) + " / " + steps.size());
             titleTv.setText(Lang.ui(st.title));
             descTv.setText(Lang.ui(st.desc));
-            tipTv.setText(Lang.ui("💡 " + st.tip));
-            tipTv.setVisibility(st.tip == null || st.tip.isEmpty() ? View.GONE : View.VISIBLE);
-            nextBtn.setText(Lang.ui(isLast ? L("Got it! ✓", "समझ गया ✓") : L("Next →", "आगे →")));
+            if (st.tip == null || st.tip.isEmpty()) {
+                tipTv.setVisibility(View.GONE);
+            } else {
+                tipTv.setText(Lang.ui("💡 " + st.tip));
+                tipTv.setVisibility(View.VISIBLE);
+            }
+            tapHint.setText(Lang.ui(isLast
+                    ? L("Tap anywhere to finish", "ख़त्म करने के लिए कहीं भी दबाएं")
+                    : L("Tap anywhere to continue", "आगे बढ़ने के लिए कहीं भी दबाएं")));
 
             final String speakBody = st.title + ". " + st.desc
                     + (st.tip == null || st.tip.isEmpty() ? "" : " " + st.tip);
-            listenBtn.setOnClickListener(v -> speakUser(speakBody));
+            listenIcon.setOnClickListener(v -> speakUser(speakBody));
             if (talkBackMode()) ui.postDelayed(() -> {
                 if (tourOverlay == overlay) speakUser(speakBody);
-            }, 300);
-
-            nextBtn.setOnClickListener(v -> {
-                stopSpeaking();
-                if (isLast) {
-                    dismissTour(true);
-                } else {
-                    idx[0]++;
-                    renderStep[0].run();
-                }
-            });
+            }, 280);
 
             // Auto-scroll target into view inside screenScroll before measuring screen bounds
             if (screenScroll != null) {
@@ -1501,8 +1561,8 @@ public class MainActivity extends Activity {
                 bottom = Math.min(ovH - dp(4), bottom);
                 spotlight.setHole(new android.graphics.RectF(left, top, right, bottom));
 
-                // Place card in opposite half so it never covers target button
-                boolean targetInTopHalf = ((top + bottom) * 0.5f) < (ovH * 0.48f);
+                // Place compact card in opposite half so it never covers target control
+                boolean targetInTopHalf = ((top + bottom) * 0.5f) < (ovH * 0.50f);
                 FrameLayout.LayoutParams clp = (FrameLayout.LayoutParams) card.getLayoutParams();
                 if (targetInTopHalf) {
                     clp.gravity = Gravity.BOTTOM;
@@ -1515,7 +1575,6 @@ public class MainActivity extends Activity {
                 }
                 card.setLayoutParams(clp);
 
-                // Place bouncing pointer right next to the highlighted control
                 float ptrX = Math.max(dp(8), Math.min(ovW - dp(56), (left + right) * 0.5f - dp(24)));
                 float ptrY = targetInTopHalf
                         ? Math.min(ovH - dp(72), bottom + dp(4))
@@ -1525,8 +1584,8 @@ public class MainActivity extends Activity {
                 pointer.setY(ptrY);
 
                 ObjectAnimator bounce = ObjectAnimator.ofFloat(pointer, "translationY",
-                        targetInTopHalf ? dp(10) : -dp(10), 0f);
-                bounce.setDuration(620);
+                        targetInTopHalf ? dp(9) : -dp(9), 0f);
+                bounce.setDuration(600);
                 bounce.setRepeatMode(ValueAnimator.REVERSE);
                 bounce.setRepeatCount(ValueAnimator.INFINITE);
                 bounce.start();
@@ -1540,15 +1599,14 @@ public class MainActivity extends Activity {
                 pulse.start();
                 tourAnims.add(pulse);
             };
-            ui.postDelayed(positionNow, 260);
+            ui.postDelayed(positionNow, 220);
         };
 
-        // Wait briefly for screen entrance animation to settle before anchoring first step
         tourOverlay = overlay;
         screenRoot.addView(overlay);
         ui.postDelayed(() -> {
             if (tourOverlay == overlay) renderStep[0].run();
-        }, 320);
+        }, 280);
         return true;
     }
 
@@ -1819,8 +1877,7 @@ public class MainActivity extends Activity {
     }
     private void routeAfterSplash() {
         if (store.sessionEmail().isEmpty()) {
-            if (!prefs.getBoolean("onboarded", false)) showOnboarding();
-            else showAuth();
+            showAuth();
             return;
         }
         if ((store.maintenance() || serverMaintenance) && !store.isOwner()) { showMaintenance(); return; }
@@ -1847,132 +1904,221 @@ public class MainActivity extends Activity {
                 "ऐप अभी ठीक हो रहा है। थोड़ी देर बाद फिर से खोलो।"));
     }
 
-    // ---------------- onboarding ----------------
+    // ---------------- onboarding (kept for fallback/deep links) ----------------
     private void showOnboarding() {
-        LinearLayout l = column();
-        l.addView(logo(104)); space(l, 12);
-        TextView t = label("Voice Over Flow", 27, TEXT, true);
-        t.setGravity(Gravity.CENTER); l.addView(t);
-        TextView pub = label("Social Whisper", 14, CYAN, false);
-        pub.setGravity(Gravity.CENTER); l.addView(pub);
-        space(l, 12);
-        String[][] steps = {
-            {"1", L("Paste your script", "अपनी स्क्रिप्ट डालो"),
-                L("Auto-split into easy speaking lines", "आसान बोलने लायक लाइनों में खुद बंटेगी")},
-            {"2", L("Speak each line", "हर लाइन बोलो"),
-                L("Offline ear checks in under 6.5 seconds", "ऑफ़लाइन कान 6.5 सेकंड में तेज़ जाँच करेगा")},
-            {"3", L("Get clean audio", "साफ़ ऑडियो पाओ"),
-                L("Auto silence-cut, noise clean & ready to share", "खाली जगह कटी, शोर साफ़ और शेयर के लिए तैयार")},
-        };
-        for (String[] st : steps) {
-            LinearLayout sc = cardBox();
-            sc.addView(label(st[0] + "  ·  " + st[1], 17, CYAN, true));
-            sc.addView(label(st[2], 14, MUTED, false));
-            l.addView(sc);
-        }
-        space(l, 6);
-        l.addView(label("🎙  " + L(
-                "Microphone permission is only for recording your voice. First open runs an automatic check for you.",
-                "माइक की इजाज़त सिर्फ़ तुम्हारी आवाज़ रिकॉर्ड करने के लिए है। पहली बार खुलते ही ऐप खुद जाँच कर लेगा।"),
-                13.5f, MUTED, false));
-        space(l, 8);
-        Button start = bigButton("▶  " + L("Get Started", "शुरू करो"), CYAN, DARK_ON_CYAN);
-        start.setOnClickListener(v -> {
-            prefs.edit().putBoolean("onboarded", true).apply();
-            showAuth();
-        });
-        l.addView(start);
-        int safeLangIdx = Math.max(0, Math.min(Lang.NAMES.length - 1, Lang.current));
-        Button lang = bigButton("🌐  " + Lang.t("language") + ": " + Lang.NAMES[safeLangIdx], CARD, TEXT);
-        lang.setOnClickListener(v -> showLanguagePicker(this::showOnboarding));
-        l.addView(lang);
-        setContentView(scroll(l));
-        guide("onboard", L("Welcome to Voice Over Flow. Paste a script, record line by line, "
-                + "and download clean audio. Tap Get Started to begin.",
-                "वॉइस ओवर फ्लो में स्वागत है। स्क्रिप्ट डालो, लाइन बाय लाइन बोलो, "
-                + "तैयार आवाज़ लो। शुरू करने के लिए शुरू करो वाला बटन दबाओ।"));
+        prefs.edit().putBoolean("onboarded", true).apply();
+        showAuth();
     }
 
-    // ---------------- auth gate ----------------
+    // ---------------- clean professional auth gate ----------------
     private void showAuth() {
+        releaseTransientResources();
+        drawerScrim = null; drawerPanel = null;
+
         LinearLayout l = column();
-        l.addView(logo(70)); space(l, 6);
-        TextView t = label("Voice Over Flow", 25, TEXT, true);
+        l.setGravity(Gravity.CENTER_HORIZONTAL);
+        l.setPadding(dp(24), dp(36), dp(24), dp(24));
+        l.addView(logo(68));
+        space(l, 12);
+        TextView t = label("Voice Over Flow", 26, TEXT, true);
         t.setGravity(Gravity.CENTER); l.addView(t);
-        TextView pub = label("Social Whisper", 13.5f, CYAN, false);
+        TextView pub = label(authSignUpMode
+                ? L("Create your account", "नया अकाउंट बनाएं")
+                : L("Sign in to continue", "जारी रखने के लिए साइन इन करें"), 14.5f, MUTED, false);
         pub.setGravity(Gravity.CENTER); l.addView(pub);
-        space(l, 6);
-        TextView priv = label("🎙 " + L("Microphone permission is only used to record your voice.",
-                "माइक की इजाज़त सिर्फ़ आवाज़ रिकॉर्ड करने के लिए है।"), 13.5f, MUTED, false);
-        priv.setGravity(Gravity.CENTER); l.addView(priv);
-        space(l, 14);
+        space(l, 26);
 
         View google = createGoogleSignInButton();
         google.setOnClickListener(v -> startGoogleSignIn());
         l.addView(google);
-        // Fallback: paste the returned address if browser return fails
-        EditText pasteBack = inputField(L("Paste returned Google address here (only if needed)",
-                "वापस आया गूगल पता यहाँ पेस्ट करो (सिर्फ़ ज़रूरत पर)"), false, false);
-        pasteBack.setTextSize(13.5f);
-        l.addView(pasteBack);
-        Button pasteGo = bigButton(L("Use pasted address", "पेस्ट किया पता इस्तेमाल करो"), CARD, MUTED);
-        pasteGo.setTextSize(14.5f);
-        pasteGo.setOnClickListener(v -> handlePastedRedirect(pasteBack.getText().toString()));
-        l.addView(pasteGo);
+        space(l, 18);
 
-        space(l, 10);
-        TextView or = label(L("— or continue with email —", "— या ईमेल से —"), 14, MUTED, false);
-        or.setGravity(Gravity.CENTER); l.addView(or);
+        // Clean hairline divider: — or —
+        LinearLayout divRow = new LinearLayout(this);
+        divRow.setOrientation(LinearLayout.HORIZONTAL);
+        divRow.setGravity(Gravity.CENTER_VERTICAL);
+        View dLeft = new View(this);
+        dLeft.setBackgroundColor(Color.parseColor("#2A395F"));
+        divRow.addView(dLeft, new LinearLayout.LayoutParams(0, dp(1), 1f));
+        TextView orTxt = label("  " + L("or", "या") + "  ", 13, MUTED, false);
+        divRow.addView(orTxt);
+        View dRight = new View(this);
+        dRight.setBackgroundColor(Color.parseColor("#2A395F"));
+        divRow.addView(dRight, new LinearLayout.LayoutParams(0, dp(1), 1f));
+        l.addView(divRow);
+        space(l, 14);
 
-        EditText nameIn = inputField(Lang.t("name") + L(" (new account)", " (नया अकाउंट)"), false, false);
+        // Strictly TWO inputs: Email & Password (NO Name field on login or signup)
+        LinearLayout credBox = new LinearLayout(this);
+        credBox.setOrientation(LinearLayout.VERTICAL);
+
         EditText emailIn = inputField(Lang.t("email"), false, false);
         emailIn.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
-        EditText passIn = inputField(Lang.t("password"), true, false);
-        l.addView(nameIn); l.addView(emailIn); l.addView(passIn);
+        emailIn.setSingleLine(true);
+        emailIn.setTextSize(15.5f);
+        emailIn.setPadding(dp(16), dp(14), dp(16), dp(14));
+        credBox.addView(emailIn);
 
-        Button signIn = bigButton("▶  " + Lang.t("sign_in"), CYAN, DARK_ON_CYAN);
-        signIn.setOnClickListener(v -> {
-            String err = store.signInEmail(emailIn.getText().toString(), passIn.getText().toString());
-            if (err != null) { speakEssential(err); toast(err); return; }
+        LinearLayout passWrap = new LinearLayout(this);
+        passWrap.setOrientation(LinearLayout.HORIZONTAL);
+        passWrap.setGravity(Gravity.CENTER_VERTICAL);
+        passWrap.setBackground(rounded(CARD, 14));
+        LinearLayout.LayoutParams pwLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pwLp.topMargin = dp(10);
+        passWrap.setLayoutParams(pwLp);
+
+        EditText passIn = new EditText(this);
+        passIn.setHint(Lang.ui(Lang.t("password")));
+        passIn.setHintTextColor(MUTED);
+        passIn.setTextColor(TEXT);
+        passIn.setTextSize(15.5f);
+        passIn.setTypeface(sans(false));
+        passIn.setBackgroundColor(Color.TRANSPARENT);
+        passIn.setPadding(dp(16), dp(14), dp(8), dp(14));
+        passIn.setSingleLine(true);
+        passIn.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        passWrap.addView(passIn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final boolean[] showPass = {false};
+        TextView eye = labelRaw("👁", 17, MUTED, false);
+        eye.setPadding(dp(12), dp(10), dp(16), dp(10));
+        eye.setSoundEffectsEnabled(false);
+        eye.setOnClickListener(v -> {
+            showPass[0] = !showPass[0];
+            passIn.setInputType(InputType.TYPE_CLASS_TEXT | (showPass[0]
+                    ? InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                    : InputType.TYPE_TEXT_VARIATION_PASSWORD));
+            passIn.setTypeface(sans(false));
+            passIn.setSelection(passIn.getText().length());
+            eye.setAlpha(showPass[0] ? 1f : 0.6f);
+        });
+        eye.setAlpha(0.6f);
+        passWrap.addView(eye);
+        credBox.addView(passWrap);
+        l.addView(credBox);
+
+        space(l, 8);
+        Button primaryBtn = bigButton(authSignUpMode ? Lang.t("sign_up") : Lang.t("sign_in"),
+                CYAN, DARK_ON_CYAN);
+        primaryBtn.setTextSize(16.5f);
+        primaryBtn.setPadding(dp(16), dp(14), dp(16), dp(14));
+        primaryBtn.setOnClickListener(v -> {
+            String em = emailIn.getText().toString();
+            String pw = passIn.getText().toString();
+            String err = authSignUpMode ? store.signUpEmail("", em, pw) : store.signInEmail(em, pw);
+            if (err != null) {
+                String clean = Lang.ui(err);
+                speakEssential(clean);
+                toast(clean);
+                return;
+            }
+            prefs.edit().putBoolean("onboarded", true).apply();
             afterAuthChanged();
-            speak(L("Signed in as " + store.sessionEmail() + ". Welcome!",
-                    "साइन इन हो गया। अकाउंट है " + store.sessionEmail() + "। स्वागत है।"));
+            speak(authSignUpMode
+                    ? L("Account created. Welcome!", "अकाउंट बन गया। स्वागत है।")
+                    : L("Signed in. Welcome back!", "साइन इन हो गया। स्वागत है।"));
             routeAfterSplash();
         });
-        l.addView(signIn);
-        Button signUp = bigButton("✚  " + Lang.t("sign_up"), CARD2, TEXT);
-        signUp.setOnClickListener(v -> {
-            String err = store.signUpEmail(nameIn.getText().toString(),
-                    emailIn.getText().toString(), passIn.getText().toString());
-            if (err != null) { speakEssential(err); toast(err); return; }
-            afterAuthChanged();
-            speak(L("Account created for " + store.sessionEmail() + ". Welcome!",
-                    "अकाउंट बन गया। अकाउंट है " + store.sessionEmail() + "। स्वागत है।"));
-            routeAfterSplash();
-        });
-        l.addView(signUp);
+        l.addView(primaryBtn);
 
-        // language below the sign-in (collapsed, not pushing sign-in off screen)
+        // Compact professional inline toggle: New here? Sign up / Have an account? Sign in
+        TextView toggleMode = label(authSignUpMode
+                ? L("Already have an account? Sign in", "पहले से अकाउंट है? साइन इन")
+                : L("New here? Sign up", "नए यूज़र हैं? साइन अप"), 13.5f, CYAN, true);
+        toggleMode.setGravity(Gravity.CENTER);
+        toggleMode.setPadding(dp(12), dp(14), dp(12), dp(10));
+        toggleMode.setSoundEffectsEnabled(false);
+        toggleMode.setOnClickListener(v -> {
+            authSignUpMode = !authSignUpMode;
+            showAuth();
+        });
+        l.addView(toggleMode);
+
+        // Subtle spacer + compact single-line footer links
+        View flex = new View(this);
+        l.addView(flex, new LinearLayout.LayoutParams(1, dp(24)));
+
+        LinearLayout footer = new LinearLayout(this);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.CENTER);
+
         int safeLangIdx = Math.max(0, Math.min(Lang.NAMES.length - 1, Lang.current));
-        Button lang = bigButton("🌐  " + Lang.t("language") + ": " + Lang.NAMES[safeLangIdx], CARD, TEXT);
-        lang.setOnClickListener(v -> showLanguagePicker(this::showAuth));
-        l.addView(lang);
-        Button privacy = bigButton("🔒  " + Lang.t("privacy"), CARD, MUTED);
-        privacy.setOnClickListener(v -> showPrivacy(this::showAuth));
-        l.addView(privacy);
-        setContentView(scroll(l));
-        guide("auth", L("Sign in first using Google or email and password. "
-                + "To create a new account, enter your name, email, and password, then tap Sign up.",
-                "पहले साइन इन करो। गूगल वाले बटन से, या ईमेल और पासवर्ड से। "
-                + "नया अकाउंट बनाना हो तो नाम, ईमेल, पासवर्ड लिखकर अकाउंट बनाओ दबाओ।"));
+        TextView langLink = labelRaw("🌐 " + Lang.NAMES[safeLangIdx], 13f, MUTED, false);
+        langLink.setPadding(dp(10), dp(8), dp(10), dp(8));
+        langLink.setSoundEffectsEnabled(false);
+        langLink.setOnClickListener(v -> showLanguagePicker(this::showAuth));
+        footer.addView(langLink);
+
+        footer.addView(labelRaw("·", 13f, Color.parseColor("#475569"), false));
+
+        TextView privLink = label(Lang.t("privacy"), 13f, MUTED, false);
+        privLink.setPadding(dp(10), dp(8), dp(10), dp(8));
+        privLink.setSoundEffectsEnabled(false);
+        privLink.setOnClickListener(v -> showPrivacy(this::showAuth));
+        footer.addView(privLink);
+
+        if (googleAuthAttempted) {
+            footer.addView(labelRaw("·", 13f, Color.parseColor("#475569"), false));
+            TextView pasteLink = label(L("Paste link", "लिंक पेस्ट करें"), 13f, CYAN, false);
+            pasteLink.setPadding(dp(10), dp(8), dp(10), dp(8));
+            pasteLink.setSoundEffectsEnabled(false);
+            pasteLink.setOnClickListener(v -> {
+                EditText urlIn = inputField(L("Paste returned Google link", "वापस आया गूगल लिंक पेस्ट करें"), false, false);
+                new AlertDialog.Builder(this)
+                        .setTitle(Lang.ui(L("Finish Google sign-in", "गूगल साइन इन पूरा करें")))
+                        .setView(urlIn)
+                        .setPositiveButton(Lang.ui(L("Continue", "आगे बढ़ें")), (d, w) ->
+                                handlePastedRedirect(urlIn.getText().toString()))
+                        .setNegativeButton(Lang.ui(Lang.t("cancel")), null)
+                        .show();
+            });
+            footer.addView(pasteLink);
+        }
+        l.addView(footer);
+
+        FrameLayout frame = new FrameLayout(this);
+        frame.setBackgroundColor(BG);
+        frame.addView(scroll(l));
+        screenRoot = frame;
+        setContentView(frame);
+
+        // Pre-login one-time spotlight tutorial (Skip hides ALL future tours; tap anywhere advances)
+        if (!maybeStartTour("tour_auth_v33", Arrays.asList(
+                new TourStep(google,
+                        L("Quick Google Sign-in", "आसान गूगल साइन इन"),
+                        L("One tap to sign in with your Google account — fastest way to start.",
+                                "एक टैप में अपने गूगल अकाउंट से साइन इन करें।"),
+                        null),
+                new TourStep(credBox,
+                        L("Or use Email & Password", "या ईमेल और पासवर्ड"),
+                        L("Enter your email and password directly. No extra name needed.",
+                                "सीधे अपना ईमेल और पासवर्ड लिखें। नाम डालने की ज़रूरत नहीं।"),
+                        null),
+                new TourStep(toggleMode,
+                        L("Sign in or Sign up", "साइन इन या साइन अप"),
+                        L("Tap here to switch between signing in and creating a new account.",
+                                "पुराना अकाउंट हो तो साइन इन, नया बनाना हो तो यहाँ से साइन अप चुनें।"),
+                        null),
+                new TourStep(langLink,
+                        L("Choose your language", "अपनी भाषा चुनें"),
+                        L("Starts in English — switch to Hindi or 13 other languages anytime.",
+                                "ऐप इंग्लिश में खुलता है — यहाँ से कभी भी हिंदी या दूसरी भाषा चुनें।"),
+                        null)
+        ))) {
+            guide("auth", L("Sign in with Google, or enter your email and password.",
+                    "गूगल से साइन इन करें, या ईमेल और पासवर्ड डालें।"));
+        }
     }
 
     // ---------------- Google OAuth PKCE ----------------
     private void startGoogleSignIn() {
+        googleAuthAttempted = true;
         if (GOOGLE_WEB_CLIENT_ID == null || GOOGLE_WEB_CLIENT_ID.isEmpty()
                 || GOOGLE_WEB_CLIENT_ID.startsWith("__")) {
-            speak("गूगल साइन इन का सेटअप पूरा हो रहा है। अभी ईमेल से अकाउंट बना लो।");
-            toast("Google setup finishing — email sign-up works");
+            speakEssential(L("Google sign-in is being set up. Use email and password for now.",
+                    "गूगल साइन इन का सेटअप पूरा हो रहा है। अभी ईमेल से अकाउंट बना लो।"));
+            toast(L("Use email sign-up for now", "अभी ईमेल से अकाउंट बनाओ"));
             return;
         }
         try {
@@ -1990,12 +2136,14 @@ public class MainActivity extends Activity {
                     .putString("oauth_state", state).apply();
             String url = buildGoogleAuthUrl(challenge, state);
             oauthFinishing = false;
-            speak(L("Google is opening. Choose your Google account. After sign-in, come back to this app and it will finish by itself.",
-                    "गूगल खुल रहा है। अपना गूगल अकाउंट चुनो। साइन इन के बाद इस ऐप में वापस आना, बाकी अपने आप हो जाएगा।"));
+            speak(L("Opening Google. Choose your account and return to the app.",
+                    "गूगल खुल रहा है। अपना अकाउंट चुनकर ऐप में वापस आएं।"));
             startOAuthPolling(state);
             startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
         } catch (Exception e) {
-            speak("गूगल नहीं खुला। ईमेल से साइन इन करो।");
+            speakEssential(L("Could not open Google. Please use email and password.",
+                    "गूगल नहीं खुला। ईमेल और पासवर्ड से साइन इन करें।"));
+            toast(L("Could not open Google", "गूगल नहीं खुला"));
         }
     }
     // Poll the server for the callback result every 3s, up to 5 minutes.
@@ -2305,68 +2453,60 @@ public class MainActivity extends Activity {
             space(l, 10);
         }
 
-        Button add = bigButton("🎙   " + Lang.t("add_script")
-                + "\n" + L("Paste script & start recording", "स्क्रिप्ट डालो और रिकॉर्ड करो"),
-                CYAN, DARK_ON_CYAN);
+        Button add = bigButton("🎙   " + Lang.t("add_script"), CYAN, DARK_ON_CYAN);
         add.setTextSize(20);
-        add.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        add.setGravity(Gravity.CENTER);
         add.setOnClickListener(v -> showAddScript(prefs.getString("draft", "")));
         l.addView(add);
 
         View prevBtn = rowButton("🗂", Lang.t("previous"),
-                L("Saved scripts & finished voice-overs", "पिछली स्क्रिप्ट और आवाज़"), this::showPrevious);
+                L("Saved scripts & voice-overs", "पिछली स्क्रिप्ट और आवाज़"), this::showPrevious);
         l.addView(prevBtn);
         View aiBtn = rowButton("🤖", L("AI Assistant", "एआई असिस्टेंट"),
-                L("Hooks, titles, line help — speak or type", "हुक, टाइटल, लाइन मदद — बोलो या लिखो"),
+                L("Hooks, titles & script help", "हुक, टाइटल और स्क्रिप्ट मदद"),
                 this::showAssistant);
         l.addView(aiBtn);
-        l.addView(rowButton("✨",
-                geminiReady() ? L("Gemini AI ON", "जेमिनी एआई चालू है") : L("Gemini AI Setup (optional)", "जेमिनी एआई सेटअप (वैकल्पिक)"),
-                geminiReady() ? L("Key saved on this phone", "कुंजी इस फोन में सेव है") : L("Optional free key for smart rescue", "स्मार्ट रेस्क्यू के लिए वैकल्पिक फ्री कुंजी"),
-                () -> showGeminiSetup(this::showHome)));
         View toolsBtn = rowButton("🧰", Lang.t("tools"),
-                L("All tools, diagnostics & mic check", "सारे टूल्स, सर्वर और जाँच"), this::showTools);
+                L("Practice, room check & more", "प्रैक्टिस, रूम चेक और टूल्स"), this::showTools);
         l.addView(toolsBtn);
         if (store.isManager() && !store.isOwner())
-            l.addView(rowButton("🛡", "Manager Panel", L("Support replies + Premium", "सपोर्ट जवाब + प्रीमियम"), this::showManagerPanel));
+            l.addView(rowButton("🛡", L("Manager Panel", "मैनेजर पैनल"),
+                    L("Support & Premium", "सपोर्ट और प्रीमियम"), this::showManagerPanel));
         View adHome = adSlotView();
         if (adHome != null) l.addView(adHome);
 
         setScreen(l, true);
-        if (!maybeStartTour("tour_home_v32", Arrays.asList(
+        if (!maybeStartTour("tour_home_v33", Arrays.asList(
                 new TourStep(menu,
-                        L("Menu, Language & Tutorial", "मेनू, भाषा और ट्यूटोरियल"),
-                        L("Open settings, switch to Hindi or 13 other languages, turn on TalkBack voice, or replay this tutorial anytime.",
-                                "यहाँ से सेटिंग, भाषा बदलना, बोलकर बताए मोड और ट्यूटोरियल फिर से खोल सकते हो।"),
-                        L("Pro tip: Switch app language to Hindi anytime inside Settings → Language.",
-                                "प्रो टिप: सेटिंग → भाषा से कभी भी इंग्लिश या हिंदी चुन सकते हो।")),
+                        L("Menu & Settings", "मेनू और सेटिंग"),
+                        L("Change language, mic settings, voice guide, or replay this tutorial.",
+                                "यहाँ से भाषा, माइक सेटिंग, आवाज़ गाइड या ट्यूटोरियल खोल सकते हो।"),
+                        L("Settings → Voice, Text & Language switches English ↔ Hindi anytime.",
+                                "सेटिंग → आवाज़ और भाषा से कभी भी इंग्लिश ↔ हिंदी बदल सकते हो।")),
                 new TourStep(add,
-                        L("Start a new voice-over", "नई वॉइस-ओवर शुरू करो"),
-                        L("Tap here to paste your script. The app splits it into easy lines and launches Studio right away.",
-                                "यहाँ स्क्रिप्ट पेस्ट करो। ऐप आसान लाइनों में बाँटकर तुरंत रिकॉर्डिंग स्टूडियो खोल देगा।"),
-                        L("Pro tip: Your mic & ear are already auto-tested — just paste and speak!",
-                                "प्रो टिप: माइक और कान पहले ही खुद जाँच चुके हैं — बस स्क्रिप्ट डालो और बोलो!")),
+                        L("Start a voice-over", "नई वॉइस-ओवर शुरू करो"),
+                        L("Paste your script here. It splits into easy lines and opens Studio immediately.",
+                                "यहाँ स्क्रिप्ट पेस्ट करो। ऐप आसान लाइनों में बाँटकर तुरंत स्टूडियो खोल देगा।"),
+                        L("Auto-check has already tuned your mic & ear.",
+                                "ऑटो जाँच पहले ही माइक और कान तैयार कर चुकी है।")),
                 new TourStep(prevBtn,
-                        L("Previous scripts & exports", "पिछली स्क्रिप्ट और आवाज़"),
-                        L("Find past scripts, continue unfinished sessions, listen back, or download your final audio again.",
-                                "पुरानी स्क्रिप्ट, अधूरी रिकॉर्डिंग और तैयार आवाज़ यहाँ फिर से सुन या डाउनलोड कर सकते हो।"),
-                        L("Pro tip: Clean audio files stay saved safely inside your account.",
-                                "प्रो टिप: तुम्हारी सारी साफ़ रिकॉर्डिंग अकाउंट में सुरक्षित रहती हैं।")),
+                        L("Saved scripts & audio", "पिछली स्क्रिप्ट और आवाज़"),
+                        L("Resume unfinished sessions or re-download finished voice-overs.",
+                                "अधूरी रिकॉर्डिंग जारी रखो या तैयार आवाज़ फिर से डाउनलोड करो।"),
+                        null),
                 new TourStep(aiBtn,
                         L("AI Assistant", "एआई असिस्टेंट"),
-                        L("Need a stronger hook, video title, or smoother wording? Ask by typing or speaking.",
-                                "दमदार हुक, टाइटल या आसान लाइन चाहिए? बोलकर या लिखकर मदद लो।"),
-                        L("Pro tip: Record the first 3 seconds with high energy to keep viewers watching.",
-                                "प्रो टिप: वीडियो के पहले 3 सेकंड जोश और साफ़ आवाज़ में बोलो।")),
+                        L("Get hooks, titles, or smoother lines by typing or speaking.",
+                                "बोलकर या लिखकर दमदार हुक, टाइटल या आसान लाइन पाओ।"),
+                        null),
                 new TourStep(toolsBtn,
-                        L("Tools & Auto Checks", "टूल्स और ऑटो जाँच"),
-                        L("Run mic diagnostics, practice mode, dictionary tweaks, and export helpers from here.",
-                                "यहाँ से माइक जाँच, प्रैक्टिस मोड, डिक्शनरी और बाकी टूल्स चलाओ।"),
-                        L("Pro tip: Run Auto Check again anytime if you plug in a new headset or Bluetooth mic.",
-                                "प्रो टिप: नया हेडसेट या ब्लूटूथ माइक लगाने पर एक बार ऑटो जाँच फिर चला लो।"))
+                        L("Tools", "टूल्स"),
+                        L("Practice mode, room noise check, hard-word trainer, and more.",
+                                "प्रैक्टिस मोड, कमरे का शोर जाँच और बाकी टूल्स यहाँ मिलेंगे।"),
+                        null)
         ))) {
-            guide("home", L("Welcome to Voice Over Flow. Tap Add script at the top to begin.",
-                    "वॉइस ओवर फ्लो में स्वागत है। स्क्रिप्ट डालने के लिए सबसे ऊपर वाले बड़े बटन को दबाओ।"));
+            guide("home", L("Welcome to Voice Over Flow. Tap Add script to begin.",
+                    "वॉइस ओवर फ्लो में स्वागत है। शुरू करने के लिए स्क्रिप्ट डालो दबाओ।"));
         }
     }
 
@@ -2410,26 +2550,20 @@ public class MainActivity extends Activity {
         TextView em = labelRaw(user != null ? user.optString("email") : "", 13.5f, MUTED, false);
         em.setGravity(Gravity.CENTER); panel.addView(em);
         if (store.isOwner()) {
-            TextView own = label(L("👑 Founder / Owner", "👑 फाउंडर / मालिक"), 13.5f, GOLD, true);
+            TextView own = label(L("👑 Owner", "👑 मालिक"), 13.5f, GOLD, true);
             own.setGravity(Gravity.CENTER); panel.addView(own);
         }
         space(panel, 14);
         Object[][] items = {
             {"🤖", L("AI Assistant", "एआई असिस्टेंट"), (Runnable) this::showAssistant},
+            {"⚙", Lang.t("settings"), (Runnable) this::showSettings},
+            {"👤", Lang.t("account"), (Runnable) this::showAccount},
+            {"🗣", L("Voice guide: ", "बोलकर बताए: ")
+                    + (talkBackMode() ? Lang.t("on") : Lang.t("off")),
+                (Runnable) () -> { setTalkBackMode(!talkBackMode()); showHome(); }},
             {"💬", L("Support & Feedback", "मदद और सुझाव"), (Runnable) this::showSupport},
             {"❓", Lang.t("how"), (Runnable) this::showHowItWorks},
             {"ℹ", Lang.t("about"), (Runnable) this::showAbout},
-            {"🔊", Lang.t("voice_guide"), (Runnable) () -> speakUser(L(
-                    "Paste your script, lock it, listen to each line, tap the mic and speak. "
-                            + "Good takes move forward; missed words let you retake or auto-learn. "
-                            + "At the end, download your clean voice-over.",
-                    "स्क्रिप्ट डालो, लॉक करो, लाइन सुनो, माइक दबाकर बोलो। सही बोलने पर नेक्स्ट, गलत पर फिर से बोलो। आख़िर में तैयार आवाज़ डाउनलोड करो।"))},
-            {"✨", Lang.t("gemini_setup"), (Runnable) () -> showGeminiSetup(this::showHome)},
-            {"👤", Lang.t("account"), (Runnable) this::showAccount},
-            {"🗣", L("Bolkar bataye / TalkBack: ","बोलकर बताए: ")
-                    + (talkBackMode() ? Lang.t("on") : Lang.t("off")),
-                (Runnable) () -> { setTalkBackMode(!talkBackMode()); showHome(); }},
-            {"⚙", Lang.t("settings"), (Runnable) this::showSettings},
         };
         ScrollView ps = new ScrollView(this);
         LinearLayout plist = new LinearLayout(this);
@@ -2530,7 +2664,7 @@ public class MainActivity extends Activity {
     private void showAbout() {
         LinearLayout l = column();
         l.addView(logo(100)); space(l, 12);
-        TextView t = label("Voice Over Flow\nVersion 1.0.2\nPublisher: Social Whisper", 19, TEXT, true);
+        TextView t = label("Voice Over Flow\nVersion 1.0.3\nPublisher: Social Whisper", 19, TEXT, true);
         t.setGravity(Gravity.CENTER); l.addView(t);
         space(l, 10);
         l.addView(label(L(
@@ -2548,8 +2682,8 @@ public class MainActivity extends Activity {
         back.setOnClickListener(v -> showHome());
         l.addView(back);
         setScreen(l, true);
-        guide("about", L("This is Voice Over Flow by Social Whisper, version 1.0.2.",
-                "ये वॉइस ओवर फ्लो है, सोशल विस्पर का ऐप, वर्ज़न 1.0.2।"));
+        guide("about", L("This is Voice Over Flow by Social Whisper, version 1.0.3.",
+                "ये वॉइस ओवर फ्लो है, सोशल विस्पर का ऐप, वर्ज़न 1.0.3।"));
     }
     private String privacyText() {
         if (Lang.isHindi()) return "प्राइवेसी पॉलिसी — Voice Over Flow\nप्रकाशक: Social Whisper\nलागू तारीख़: 26 दिसंबर 2026\n\n"
@@ -2843,7 +2977,7 @@ public class MainActivity extends Activity {
         back.setOnClickListener(v -> showHome());
         l.addView(back);
         setScreen(l, true);
-        if (!maybeStartTour("tour_script_v32", Arrays.asList(
+        if (!maybeStartTour("tour_script_v33", Arrays.asList(
                 new TourStep(scriptInput,
                         L("Paste or type your script", "यहाँ स्क्रिप्ट पेस्ट करो"),
                         L("Put your full voice-over script here. Drafts auto-save as you type.",
@@ -2873,38 +3007,40 @@ public class MainActivity extends Activity {
         l.addView(label("🔍 " + Lang.t("mistake_scan"), 24, TEXT, true));
         space(l, 10);
         if (mistakes.isEmpty()) {
-            l.addView(label("✅ कोई गलती नहीं मिली। स्क्रिप्ट तैयार है।", 17, GREEN, true));
-            speak("कोई गलती नहीं मिली। स्क्रिप्ट तैयार है।");
+            l.addView(label(L("✅ No issues found. Your script is ready.",
+                    "✅ कोई गलती नहीं मिली। स्क्रिप्ट तैयार है।"), 17, GREEN, true));
+            speak(L("No issues found. Your script is ready.", "कोई गलती नहीं मिली। स्क्रिप्ट तैयार है।"));
         } else {
             for (String m : mistakes) {
                 LinearLayout c = cardBox();
                 c.addView(label("⚠  " + m, 16, GOLD, false));
                 l.addView(c);
             }
-            speak("स्क्रिप्ट में " + mistakes.size() + " बातें मिलीं। सुनो, फिर ठीक करो या आगे बढ़ो।");
+            speak(L(mistakes.size() + " notes found in your script. Review them or continue.",
+                    "स्क्रिप्ट में " + mistakes.size() + " बातें मिलीं। सुनो, फिर ठीक करो या आगे बढ़ो।"));
         }
         if (s.matches("(?s).*\\d.*")) {
-            Button fix = bigButton("🔢  नंबर शब्दों में बदलो / Fix numbers", CYAN, DARK_ON_CYAN);
+            Button fix = bigButton("🔢  " + L("Fix numbers", "नंबर शब्दों में बदलो"), CYAN, DARK_ON_CYAN);
             fix.setOnClickListener(v -> {
                 String fixed = TextUtil.fixNumbers(s);
-                speak("नंबर शब्दों में बदल गए।");
+                speak(L("Numbers converted to words.", "नंबर शब्दों में बदल गए।"));
                 showAddScript(fixed);
             });
             l.addView(fix);
         }
-        Button clean = bigButton("🧹  Safe cleanup / सुरक्षित सफ़ाई", CARD2, TEXT);
+        Button clean = bigButton("🧹  " + L("Safe cleanup", "सुरक्षित सफ़ाई"), CARD2, TEXT);
         clean.setOnClickListener(v -> {
             prefs.edit().putString("undo_script", s).apply();
             showAddScript(TextUtil.safeCleanup(s));
-            speak("सफ़ाई हो गई। वापस चाहिए तो Undo दबाओ।");
+            speak(L("Cleaned up. Tap Undo to revert.", "सफ़ाई हो गई। वापस चाहिए तो अनडू दबाओ।"));
         });
         l.addView(clean);
         if (prefs.contains("undo_script")) {
-            Button undo = bigButton("↩  Undo / वापस लाओ", CARD, TEXT);
+            Button undo = bigButton("↩  " + L("Undo", "वापस लाओ"), CARD, TEXT);
             undo.setOnClickListener(v -> showAddScript(prefs.getString("undo_script", s)));
             l.addView(undo);
         }
-        Button lockAnyway = bigButton("🔒  फिर भी लॉक करो / Lock anyway", CARD2, TEXT);
+        Button lockAnyway = bigButton("🔒  " + L("Lock anyway", "फिर भी लॉक करो"), CARD2, TEXT);
         lockAnyway.setOnClickListener(v -> lockScript(s, null));
         l.addView(lockAnyway);
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
@@ -2919,36 +3055,37 @@ public class MainActivity extends Activity {
         LinearLayout l = column();
         l.addView(label("✂ " + Lang.t("choose_lines"), 23, TEXT, true));
         space(l, 6);
-        l.addView(label("जिस शब्द पर लाइन ख़त्म करनी है, उस पर टैप करो।\n"
-                + "बनी हुई लाइनें: " + chosen.size(), 15, MUTED, false));
+        l.addView(label(L("Tap the word where a line should end.\nLines created: " + chosen.size(),
+                "जिस शब्द पर लाइन ख़त्म करनी है, उस पर टैप करो।\nबनी हुई लाइनें: " + chosen.size()), 15, MUTED, false));
         space(l, 8);
         if (startWord >= words.length) {
-            l.addView(label("✅ सारी लाइनें बन गईं: " + chosen.size(), 17, GREEN, true));
+            l.addView(label(L("✅ All lines created: " + chosen.size(),
+                    "✅ सारी लाइनें बन गईं: " + chosen.size()), 17, GREEN, true));
             for (int i = 0; i < chosen.size(); i++) {
                 LinearLayout c = cardBox();
                 c.addView(labelRaw((i + 1) + ". " + chosen.get(i), 16, TEXT, false));
                 l.addView(c);
             }
-            Button use = bigButton("🔒  इन लाइनों से शुरू करो", CYAN, DARK_ON_CYAN);
+            Button use = bigButton("🔒  " + L("Start with these lines", "इन लाइनों से शुरू करो"), CYAN, DARK_ON_CYAN);
             use.setOnClickListener(v -> lockScript(s, chosen));
             l.addView(use);
             Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
             back.setOnClickListener(v -> showAddScript(s));
             l.addView(back);
             setScreen(l, true);
-            speak("सारी लाइनें बन गईं। शुरू करने वाला बटन दबाओ।");
+            speak(L("All lines are ready. Tap start.", "सारी लाइनें बन गईं। शुरू करने वाला बटन दबाओ।"));
             return;
         }
         // quick buttons 9/12/15 + all remaining
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         for (int q : new int[]{9, 12, 15}) {
-            Button b = smallButton(q + " शब्द");
+            Button b = smallButton(q + " " + L("words", "शब्द"));
             b.setOnClickListener(v -> chooseUpTo(s, chosen, startWord, Math.min(words.length, startWord + q)));
             row.addView(b);
         }
         l.addView(row);
-        Button all = bigButton("⏭  बाकी सारा एक लाइन / Take all remaining", CARD2, TEXT);
+        Button all = bigButton("⏭  " + L("Take all remaining", "बाकी सारा एक लाइन"), CARD2, TEXT);
         all.setOnClickListener(v -> chooseUpTo(s, chosen, startWord, words.length));
         l.addView(all);
         space(l, 10);
@@ -2967,7 +3104,7 @@ public class MainActivity extends Activity {
             chips.addView(chip);
         }
         if (!chosen.isEmpty()) {
-            Button undo = bigButton("↩  आख़िरी लाइन वापस / Undo", CARD, TEXT);
+            Button undo = bigButton("↩  " + L("Undo last line", "आख़िरी लाइन वापस"), CARD, TEXT);
             undo.setOnClickListener(v -> {
                 List<String> copy = new ArrayList<>(chosen);
                 String last = copy.remove(copy.size() - 1);
@@ -2980,7 +3117,8 @@ public class MainActivity extends Activity {
         back.setOnClickListener(v -> showAddScript(s));
         l.addView(back);
         setScreen(l, true);
-        guide("choose", "जिस शब्द पर लाइन ख़त्म करनी है उस पर टैप करो। या नौ, बारह, पंद्रह शब्द वाला बटन दबाओ।");
+        guide("choose", L("Tap the word where each line should end, or pick 9, 12, or 15 words.",
+                "जिस शब्द पर लाइन ख़त्म करनी है उस पर टैप करो। या नौ, बारह, पंद्रह शब्द वाला बटन दबाओ।"));
     }
     private void chooseUpTo(String s, List<String> chosen, int startWord, int endWord) {
         String[] words = s.trim().split("\\s+");
@@ -3426,6 +3564,7 @@ public class MainActivity extends Activity {
             b.setLayoutParams(blp);
             b.setTextSize(14);
             b.setPadding(0, 0, 0, 0);
+            b.setSoundEffectsEnabled(false);
         }
         holdBtn.setBackground(rounded(holdMode() ? CYAN : CARD2, 999));
         holdBtn.setTextColor(holdMode() ? DARK_ON_CYAN : TEXT);
@@ -3434,7 +3573,6 @@ public class MainActivity extends Activity {
         holdBtn.setOnClickListener(v -> {
             if (recording || checking) return;
             prefs.edit().putBoolean("mic_hold", true).apply();
-            playSfx("toggle");
             speak(L("Hold mode. Press and hold the mic, speak, release to check.",
                     "होल्ड मोड। माइक दबाकर रखो, बोलो, छोड़ो तो जाँच होगी।"));
             showStudio();
@@ -3442,7 +3580,6 @@ public class MainActivity extends Activity {
         tapBtn.setOnClickListener(v -> {
             if (recording || checking) return;
             prefs.edit().putBoolean("mic_hold", false).apply();
-            playSfx("toggle");
             speak(L("Tap mode. Tap the mic, speak, tap again to stop.",
                     "टैप मोड। माइक दबाओ, बोलो, फिर माइक दबाकर बंद करो।"));
             showStudio();
@@ -3518,6 +3655,7 @@ public class MainActivity extends Activity {
         micButton.setClickable(true);
         micButton.setFocusable(true);
         micButton.setLongClickable(false);
+        micButton.setSoundEffectsEnabled(false);
         FrameLayout.LayoutParams micLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(84));
         micLp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
@@ -3578,6 +3716,7 @@ public class MainActivity extends Activity {
                 switch (ev.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
                         stopSpeaking();
+                        releaseSfxPlayer();
                         holdDownY = ev.getRawY();
                         if (holdLocked && recording) {
                             holdLocked = false;
@@ -3594,7 +3733,6 @@ public class MainActivity extends Activity {
                             if (studioHint != null) studioHint.setText(L(
                                 "Locked — recording hands-free. Tap mic to stop.",
                                 "लॉक हो गया — हाथ हटाकर बोलो। माइक दबाकर बंद करो।"));
-                            playSfx("lock");
                         }
                         break;
                     case MotionEvent.ACTION_UP:
@@ -3636,6 +3774,7 @@ public class MainActivity extends Activity {
         } else {
             micButton.setOnClickListener(v -> {
                 stopSpeaking();
+                releaseSfxPlayer();
                 if (checking) return;
                 if (recording) stopAndCheck();
                 else startRecording();
@@ -3656,13 +3795,13 @@ public class MainActivity extends Activity {
         cancelButton.setAllCaps(false);
         cancelButton.setTextIsSelectable(false);
         cancelButton.setLongClickable(false);
+        cancelButton.setSoundEffectsEnabled(false);
         cancelButton.setPadding(0, 0, 0, 0);
         cancelButton.setElevation(dp(12));
         FrameLayout.LayoutParams cancelLp = new FrameLayout.LayoutParams(dp(60), dp(60));
         cancelLp.gravity = Gravity.TOP | Gravity.END;
         cancelButton.setLayoutParams(cancelLp);
         cancelButton.setVisibility(View.GONE);
-        attachClickFeedback(cancelButton, L("Cancel recording", "रिकॉर्डिंग रद्द करो"));
         cancelButton.setOnClickListener(v -> cancelRecording());
         micWrap.addView(cancelButton);
         pillRow.addView(micWrap);
@@ -4215,7 +4354,7 @@ public class MainActivity extends Activity {
         more.addView(rowButton("✂", Lang.t("edit_lines"), L("Change lines, recordings stay safe", "लाइनें बदलो, रिकॉर्डिंग सुरक्षित"), this::showEditLines));
         l.addView(more);
         setScreen(l, true);
-        if (!maybeStartTour("tour_studio_v32", Arrays.asList(
+        if (!maybeStartTour("tour_studio_v33", Arrays.asList(
                 new TourStep(holdBtn,
                         L("Hold vs Tap mode", "होल्ड या टैप मोड"),
                         L("Use Hold to press and speak — release to check. Use Tap to start once and tap again to finish.",
@@ -4353,7 +4492,7 @@ public class MainActivity extends Activity {
             inputs.add(e);
             l.addView(e);
         }
-        Button save = bigButton("💾  " + Lang.t("save") + " / सेव करो", CYAN, DARK_ON_CYAN);
+        Button save = bigButton("💾  " + Lang.t("save"), CYAN, DARK_ON_CYAN);
         save.setOnClickListener(v -> {
             List<String> newLines = new ArrayList<>();
             for (EditText e : inputs) {
@@ -4618,6 +4757,8 @@ public class MainActivity extends Activity {
         captureForStudio = true;
         inlineVerdict = null;
         stopPlayer();
+        stopSpeaking();
+        releaseSfxPlayer();
         if (verdictBox != null) verdictBox.setVisibility(View.GONE);
         beginRecordStream();
         recording = true;
@@ -5354,7 +5495,6 @@ public class MainActivity extends Activity {
         checking = true;
         armVerdictWatchdog(seq);
         setMicVisual(false);
-        playSfx("stop");
         final boolean needBgDecode = usingMediaRecorder;
         final File rawPcmImmediate = needBgDecode ? null : finishRecordingToFile(true);
         setMicCheckingVisual();
@@ -6039,7 +6179,7 @@ public class MainActivity extends Activity {
         LinearLayout l = column();
         l.setGravity(Gravity.CENTER);
         l.addView(logo(90)); space(l, 14);
-        TextView stage = label("🎧 Final enhance / आख़िरी सफ़ाई…", 20, TEXT, true);
+        TextView stage = label("🎧 " + L("Final enhance…", "आख़िरी सफ़ाई…"), 20, TEXT, true);
         stage.setGravity(Gravity.CENTER); l.addView(stage);
         space(l, 12);
         ProgressBar pb = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
@@ -6234,13 +6374,16 @@ public class MainActivity extends Activity {
     private void showFinal() {
         currentTab = "home";
         LinearLayout l = column();
-        l.addView(label("✅ " + Lang.t("ready") + " / तैयार है", 26, TEXT, true));
+        l.addView(label("✅ " + Lang.t("ready"), 26, TEXT, true));
         space(l, 6);
         File shownFile = showRaw ? rawFile() : finalFile();
         long ms = AudioUtil.durationMs(shownFile);
-        l.addView(label("तुम्हारी वॉइस-ओवर तैयार है। समय: " + fmtTime((int) ms)
+        l.addView(label(L("Your voice-over is ready. Length: " + fmtTime((int) ms)
+                + " (" + Math.round(ms / 1000.0) + " sec, "
+                + String.format(Locale.US, "%.1f", shownFile.length() / 1048576.0) + " MB)",
+                "तुम्हारी वॉइस-ओवर तैयार है। समय: " + fmtTime((int) ms)
                 + " (" + Math.round(ms / 1000.0) + " सेकंड, "
-                + String.format(Locale.US, "%.1f", shownFile.length() / 1048576.0) + " MB)"
+                + String.format(Locale.US, "%.1f", shownFile.length() / 1048576.0) + " MB)")
                 + (lastReport != null
                     ? "\n🔇 " + L("Noise " + Math.round(lastReport.noiseDb) + " → "
                                 + Math.round(lastReport.noiseAfterDb) + " dB",
@@ -6273,8 +6416,8 @@ public class MainActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         Button enhBtn = smallButton(showRaw
-                ? L("🎧 A/B: Enhanced", "🎧 A/B: साफ़ की हुई")
-                : L("🎧 A/B: Raw", "🎧 A/B: कच्ची"));
+                ? L("🎧 Enhanced", "🎧 साफ़ की हुई")
+                : L("🎧 Raw", "🎧 कच्ची"));
         enhBtn.setOnClickListener(v -> { stopPlayer(); showRaw = !showRaw; showFinal(); });
         Button speedBtn = smallButton("⏩ " + reviewSpeed + "x");
         speedBtn.setOnClickListener(v -> {
@@ -6288,7 +6431,7 @@ public class MainActivity extends Activity {
         l.addView(row);
         LinearLayout row2 = new LinearLayout(this);
         row2.setOrientation(LinearLayout.HORIZONTAL);
-        Button backupBtn = smallButton(L("💾 Backup save", "💾 बैकअप सेव"));
+        Button backupBtn = smallButton(L("💾 Backup", "💾 बैकअप"));
         backupBtn.setOnClickListener(v -> {
             try {
                 copyFile(finalFile(), lastFinalFile());
@@ -6323,7 +6466,7 @@ public class MainActivity extends Activity {
         }
         l.addView(row2);
 
-        Button download = bigButton("⬇  " + Lang.t("download") + " / डाउनलोड करो", CYAN, DARK_ON_CYAN);
+        Button download = bigButton("⬇  " + Lang.t("download"), CYAN, DARK_ON_CYAN);
         download.setOnClickListener(v -> downloadFinal(showRaw ? rawFile() : finalFile()));
         l.addView(download);
         // v20 in-app download % (notification % also shows on top)
@@ -6338,69 +6481,69 @@ public class MainActivity extends Activity {
         downloadProgressText.setGravity(Gravity.CENTER);
         downloadProgressText.setVisibility(downloading ? View.VISIBLE : View.GONE);
         l.addView(downloadProgressText);
-        Button share = bigButton("↗  " + Lang.t("share") + " / शेयर करो", CARD2, TEXT);
+        Button share = bigButton("↗  " + Lang.t("share"), CARD2, TEXT);
         share.setOnClickListener(v -> shareFile(showRaw ? rawFile() : finalFile()));
         l.addView(share);
-        l.addView(rowButton("📦", Lang.t("export"), "ऑडियो + कैप्शन + स्क्रिप्ट", this::exportPack));
-        l.addView(rowButton("📋", Lang.t("report") + " / Session Report", "इस सेशन की रिपोर्ट",
+        l.addView(rowButton("📦", Lang.t("export"), L("Audio + captions + script", "ऑडियो + कैप्शन + स्क्रिप्ट"), this::exportPack));
+        l.addView(rowButton("📋", Lang.t("report"), L("Session stats & take scores", "इस सेशन की रिपोर्ट"),
                 this::showSessionReport));
         View adFinal = adSlotView();
         if (adFinal != null) l.addView(adFinal);
 
         // enhance controls
         space(l, 14);
-        l.addView(label("🎚 Final Enhance / आख़िरी सफ़ाई", 19, TEXT, true));
+        l.addView(label("🎚 " + L("Final Enhance", "आख़िरी सफ़ाई"), 19, TEXT, true));
         Button auto = bigButton(dspOpt.autoBest
-                ? "🤖 Auto Best Settings: ON\nऐप खुद बेस्ट सेटिंग लगाएगा"
-                : "🤖 Auto Best Settings: OFF\nमैन्युअल सेटिंग चलेगी", CARD, TEXT);
+                ? L("🤖 Auto Best Settings: ON", "🤖 ऑटो बेस्ट सेटिंग: चालू")
+                : L("🤖 Auto Best Settings: OFF", "🤖 ऑटो बेस्ट सेटिंग: बंद"), CARD, TEXT);
         auto.setOnClickListener(v -> {
             dspOpt.autoBest = !dspOpt.autoBest;
             prefs.edit().putBoolean("auto_best", dspOpt.autoBest).apply();
-            speak(dspOpt.autoBest ? "ऑटो बेस्ट चालू। ऐप आवाज़ जाँचकर खुद सेटिंग लगाएगा।"
-                    : "ऑटो बंद। अब तुम्हारी मैन्युअल सेटिंग चलेगी।");
+            speak(dspOpt.autoBest ? L("Auto best enabled.", "ऑटो बेस्ट चालू। ऐप आवाज़ जाँचकर खुद सेटिंग लगाएगा।")
+                    : L("Manual enhance settings enabled.", "ऑटो बंद। अब तुम्हारी मैन्युअल सेटिंग चलेगी।"));
             showFinal();
         });
         l.addView(auto);
-        String[] noiseNames = {"OFF", "Light", "Powerful"};
-        Button noise = bigButton("🔇 Noise / शोर: " + noiseNames[dspOpt.noise], CARD, TEXT);
+        String[] noiseNames = {L("OFF", "बंद"), L("Light", "हल्का"), L("Powerful", "तेज़")};
+        Button noise = bigButton("🔇 " + L("Noise reduction: ", "शोर सफ़ाई: ") + noiseNames[dspOpt.noise], CARD, TEXT);
         noise.setOnClickListener(v -> {
             dspOpt.noise = (dspOpt.noise + 1) % 3;
             prefs.edit().putInt("noise_mode", dspOpt.noise).apply();
             if (dspOpt.noise == 0)
-                speak("शोर सफ़ाई बंद। आवाज़ में शोर रह सकता है। ऑटो चालू करना बेहतर है।");
-            else speak("शोर सफ़ाई " + noiseNames[dspOpt.noise] + "।");
+                speak(L("Noise reduction off.", "शोर सफ़ाई बंद।"));
+            else speak(L("Noise reduction " + noiseNames[dspOpt.noise] + ".", "शोर सफ़ाई " + noiseNames[dspOpt.noise] + "।"));
             showFinal();
         });
         l.addView(noise);
-        Button silence = bigButton("⏸ Silence / खाली जगह: "
-                + (dspOpt.silence == 0 ? "Natural" : "Tight"), CARD, TEXT);
+        Button silence = bigButton("⏸ " + L("Silence trim: ", "खाली जगह: ")
+                + (dspOpt.silence == 0 ? L("Natural", "नैचुरल") : L("Tight", "टाइट")), CARD, TEXT);
         silence.setOnClickListener(v -> {
             dspOpt.silence = dspOpt.silence == 0 ? 1 : 0;
             prefs.edit().putInt("silence_mode", dspOpt.silence).apply();
-            speak(dspOpt.silence == 0 ? "नैचुरल खाली जगह। साँस जैसी लगेगी।"
-                    : "टाइट खाली जगह। तेज़ लगेगा, पर ज़बरदस्ती नहीं।");
+            speak(dspOpt.silence == 0 ? L("Natural pauses.", "नैचुरल खाली जगह। साँस जैसी लगेगी।")
+                    : L("Tight pauses.", "टाइट खाली जगह।"));
             showFinal();
         });
         l.addView(silence);
         String[] joinNames = {"Natural", "Tight Shorts", "Cinematic", "Podcast"};
-        Button join = bigButton("🔗 Join style: " + joinNames[dspOpt.joinStyle], CARD, TEXT);
+        Button join = bigButton("🔗 " + L("Join style: ", "जोड़ने का स्टाइल: ") + joinNames[dspOpt.joinStyle], CARD, TEXT);
         join.setOnClickListener(v -> {
             dspOpt.joinStyle = (dspOpt.joinStyle + 1) % 4;
             prefs.edit().putInt("join_style", dspOpt.joinStyle).apply();
-            speak("जोड़ने का स्टाइल " + joinNames[dspOpt.joinStyle] + "।");
+            speak(L("Join style " + joinNames[dspOpt.joinStyle] + ".", "जोड़ने का स्टाइल " + joinNames[dspOpt.joinStyle] + "।"));
             showFinal();
         });
         l.addView(join);
-        Button reEnhance = bigButton("🔄  फिर से सफ़ाई करो / Re-enhance", CARD2, TEXT);
+        Button reEnhance = bigButton("🔄  " + L("Re-enhance audio", "फिर से सफ़ाई करो"), CARD2, TEXT);
         reEnhance.setOnClickListener(v -> mergeAndShowFinal());
         l.addView(reEnhance);
 
         space(l, 16);
-        l.addView(label("लाइनें / Lines — सुनो या फिर से बोलो", 19, TEXT, true));
+        l.addView(label(L("Lines — listen or retake", "लाइनें — सुनो या फिर से बोलो"), 19, TEXT, true));
         for (int i = 0; i < lines.size(); i++) {
             final int idx = i;
             LinearLayout c = cardBox();
-            c.addView(label("Line " + (idx + 1) + " / लाइन " + (idx + 1)
+            c.addView(label(L("Line " + (idx + 1), "लाइन " + (idx + 1))
                     + "  •  ⭐ " + (int) takeScore(idx)
                     + (isWeakTake(idx) ? "  ⚠ " + Lang.t("weak_take") : "")
                     + (idx < lockedTakes.length && lockedTakes[idx] ? "  🔒" : ""), 15,
@@ -6408,11 +6551,11 @@ public class MainActivity extends Activity {
             c.addView(labelRaw(lines.get(idx), 16.5f, TEXT, false));
             LinearLayout r = new LinearLayout(this);
             r.setOrientation(LinearLayout.HORIZONTAL);
-            Button hear = smallButton("▶ सुनो");
+            Button hear = smallButton("▶ " + L("Play", "सुनो"));
             hear.setOnClickListener(v -> playFile(takes[idx]));
-            Button speakLine = smallButton("🔊 लाइन");
+            Button speakLine = smallButton("🔊 " + L("Line", "लाइन"));
             speakLine.setOnClickListener(v -> speakLine(lines.get(idx)));
-            Button retake = smallButton("🎙 फिर बोलो");
+            Button retake = smallButton("🎙 " + L("Retake", "फिर बोलो"));
             retake.setOnClickListener(v -> {
                 if (idx < lockedTakes.length && lockedTakes[idx]) {
                     speak(L("This take is locked. Unlock it first to retake.",
@@ -6524,18 +6667,18 @@ public class MainActivity extends Activity {
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(rounded(CARD, 16));
         card.setPadding(dp(16), dp(14), dp(16), dp(14));
-        Button play = bigButton("▶  " + Lang.t("play") + " / सुनो", CYAN, DARK_ON_CYAN);
+        Button play = bigButton("▶  " + Lang.t("play"), CYAN, DARK_ON_CYAN);
         play.setOnClickListener(v -> {
             if (player != null && player.isPlaying()) {
                 player.pause();
-                play.setText(Lang.ui("▶  " + Lang.t("play") + " / सुनो"));
+                play.setText(Lang.ui("▶  " + Lang.t("play")));
             } else if (player != null) {
                 player.start();
-                play.setText(Lang.ui("⏸  " + Lang.t("pause") + " / रोको"));
+                play.setText(Lang.ui("⏸  " + Lang.t("pause")));
                 ui.post(seekTicker);
             } else {
                 playFile(file);
-                play.setText(Lang.ui("⏸  " + Lang.t("pause") + " / रोको"));
+                play.setText(Lang.ui("⏸  " + Lang.t("pause")));
             }
         });
         card.addView(play);
@@ -6889,7 +7032,7 @@ public class MainActivity extends Activity {
     private void showPrevious() {
         currentTab = "previous";
         LinearLayout l = column();
-        l.addView(label("🗂 " + Lang.t("previous") + " / पिछला", 24, TEXT, true));
+        l.addView(label("🗂 " + Lang.t("previous"), 24, TEXT, true));
         space(l, 10);
         // saved session continue / discard
         String sessionJson = prefs.getString("session", "");
@@ -6899,19 +7042,19 @@ public class MainActivity extends Activity {
                 JSONArray la = o.optJSONArray("lines");
                 if (la != null && la.length() > 0) {
                     LinearLayout c = cardBox();
-                    c.addView(label("⏸ अधूरी रिकॉर्डिंग / Saved recording", 17, GOLD, true));
-                    c.addView(label(la.length() + " लाइनें, लाइन "
-                            + (o.optInt("current", 0) + 1) + " पर रुके थे।", 15, MUTED, false));
+                    c.addView(label("⏸ " + L("Saved recording", "अधूरी रिकॉर्डिंग"), 17, GOLD, true));
+                    c.addView(label(L(la.length() + " lines · Stopped at line " + (o.optInt("current", 0) + 1),
+                            la.length() + " लाइनें · लाइन " + (o.optInt("current", 0) + 1) + " पर रुके थे।"), 15, MUTED, false));
                     LinearLayout row = new LinearLayout(this);
                     row.setOrientation(LinearLayout.HORIZONTAL);
-                    Button cont = smallButton("▶ जारी रखो");
+                    Button cont = smallButton("▶ " + L("Continue", "जारी रखो"));
                     cont.setOnClickListener(v -> restoreSession(o));
-                    Button discard = smallButton("🗑 हटाओ");
-                    discard.setOnClickListener(v -> confirm("अधूरी रिकॉर्डिंग हटाएँ?",
-                            "ये अधूरी रिकॉर्डिंग हट जाएगी।", () -> {
+                    Button discard = smallButton("🗑 " + L("Delete", "हटाओ"));
+                    discard.setOnClickListener(v -> confirm(L("Delete saved recording?", "अधूरी रिकॉर्डिंग हटाएँ?"),
+                            L("This unfinished session will be removed.", "ये अधूरी रिकॉर्डिंग हट जाएगी।"), () -> {
                                 prefs.edit().putString("discarded_session", sessionJson)
                                         .remove("session").apply();
-                                speak("हट गई। पिछला सेक्शन से वापस भी ला सकते हो।");
+                                speak(L("Deleted. You can restore it here.", "हट गई। यहीं से वापस भी ला सकते हो।"));
                                 showPrevious();
                             }));
                     row.addView(cont); row.addView(discard);
@@ -6922,10 +7065,10 @@ public class MainActivity extends Activity {
         }
         String discarded = prefs.getString("discarded_session", "");
         if (!discarded.isEmpty()) {
-            Button restore = bigButton("↩  हटाई हुई रिकॉर्डिंग वापस लाओ", CARD2, TEXT);
+            Button restore = bigButton("↩  " + L("Restore discarded recording", "हटाई हुई रिकॉर्डिंग वापस लाओ"), CARD2, TEXT);
             restore.setOnClickListener(v -> {
                 prefs.edit().putString("session", discarded).remove("discarded_session").apply();
-                speak("वापस आ गई।");
+                speak(L("Restored.", "वापस आ गई।"));
                 showPrevious();
             });
             l.addView(restore);
@@ -6933,24 +7076,24 @@ public class MainActivity extends Activity {
         File last = lastFinalFile();
         if (last.exists()) {
             space(l, 8);
-            l.addView(label("🎧 आख़िरी तैयार वॉइस-ओवर", 18, CYAN, true));
+            l.addView(label("🎧 " + L("Last finished voice-over", "आख़िरी तैयार वॉइस-ओवर"), 18, CYAN, true));
             space(l, 6);
             addPlayer(l, last);
             Button dl = bigButton("⬇  " + Lang.t("download"), CYAN, DARK_ON_CYAN);
             dl.setOnClickListener(v -> downloadFinal(last));
             l.addView(dl);
-            Button del = bigButton("🗑  Delete voice-over / हटाओ", CARD, RED);
-            del.setOnClickListener(v -> confirm("आवाज़ हटाएँ?",
-                    "आख़िरी तैयार वॉइस-ओवर हट जाएगी।", () -> {
+            Button del = bigButton("🗑  " + L("Delete voice-over", "आवाज़ हटाओ"), CARD, RED);
+            del.setOnClickListener(v -> confirm(L("Delete voice-over?", "आवाज़ हटाएँ?"),
+                    L("The last finished voice-over will be deleted.", "आख़िरी तैयार वॉइस-ओवर हट जाएगी।"), () -> {
                         stopPlayer(); last.delete();
-                        speak("आवाज़ हट गई।");
+                        speak(L("Voice-over deleted.", "आवाज़ हट गई।"));
                         showPrevious();
                     }));
             l.addView(del);
             space(l, 14);
         }
-        l.addView(label("📜 पिछली स्क्रिप्ट / Saved scripts", 18, CYAN, true));
-        EditText search = inputField("🔍 " + Lang.t("search") + " / ढूँढो", false, false);
+        l.addView(label("📜 " + L("Saved scripts", "पिछली स्क्रिप्ट"), 18, CYAN, true));
+        EditText search = inputField("🔍 " + Lang.t("search"), false, false);
         l.addView(search);
         LinearLayout listBox = new LinearLayout(this);
         listBox.setOrientation(LinearLayout.VERTICAL);
@@ -6960,7 +7103,7 @@ public class MainActivity extends Activity {
             String q = search.getText().toString().trim().toLowerCase();
             File[] files = scriptsDir().listFiles((d, n) -> n.endsWith(".txt"));
             if (files == null || files.length == 0) {
-                listBox.addView(label("अभी कोई स्क्रिप्ट सेव नहीं है।", 16, MUTED, false));
+                listBox.addView(label(L("No saved scripts yet.", "अभी कोई स्क्रिप्ट सेव नहीं है।"), 16, MUTED, false));
                 return;
             }
             Arrays.sort(files, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
@@ -6978,28 +7121,28 @@ public class MainActivity extends Activity {
                 c.addView(labelRaw(preview, 16, TEXT, false));
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
-                Button load = smallButton("📂 खोलो");
+                Button load = smallButton("📂 " + L("Open", "खोलो"));
                 load.setOnClickListener(v -> showAddScript(text));
-                Button hear = smallButton("🔊 सुनो");
+                Button hear = smallButton("🔊 " + L("Listen", "सुनो"));
                 hear.setOnClickListener(v -> speakRaw(text.length() > 400 ? text.substring(0, 400) : text));
-                Button dup = smallButton("⧉ कॉपी");
-                dup.setOnClickListener(v -> { saveScriptToPrevious(text); speak("कॉपी बन गई।"); showPrevious(); });
-                Button delete = smallButton("🗑 हटाओ");
-                delete.setOnClickListener(v -> confirm("स्क्रिप्ट हटाएँ?",
-                        "ये स्क्रिप्ट हमेशा के लिए हट जाएगी।", () -> {
-                            f.delete(); speak("स्क्रिप्ट हट गई।"); showPrevious();
+                Button dup = smallButton("⧉ " + L("Copy", "कॉपी"));
+                dup.setOnClickListener(v -> { saveScriptToPrevious(text); speak(L("Copied.", "कॉपी बन गई।")); showPrevious(); });
+                Button delete = smallButton("🗑 " + L("Delete", "हटाओ"));
+                delete.setOnClickListener(v -> confirm(L("Delete script?", "स्क्रिप्ट हटाएँ?"),
+                        L("This script will be permanently deleted.", "ये स्क्रिप्ट हमेशा के लिए हट जाएगी।"), () -> {
+                            f.delete(); speak(L("Script deleted.", "स्क्रिप्ट हट गई।")); showPrevious();
                         }));
                 row.addView(load); row.addView(hear); row.addView(dup); row.addView(delete);
                 c.addView(row);
                 listBox.addView(c);
             }
-            if (shown == 0) listBox.addView(label("कुछ नहीं मिला।", 16, MUTED, false));
-            Button delAll = bigButton("🗑  Delete all scripts / सारी हटाओ", CARD, RED);
-            delAll.setOnClickListener(v -> confirm("सारी स्क्रिप्ट हटाएँ?",
-                    "सारी सेव स्क्रिप्ट हमेशा के लिए हट जाएँगी।", () -> {
+            if (shown == 0) listBox.addView(label(L("Nothing found.", "कुछ नहीं मिला।"), 16, MUTED, false));
+            Button delAll = bigButton("🗑  " + L("Delete all scripts", "सारी स्क्रिप्ट हटाओ"), CARD, RED);
+            delAll.setOnClickListener(v -> confirm(L("Delete all scripts?", "सारी स्क्रिप्ट हटाएँ?"),
+                    L("All saved scripts will be permanently deleted.", "सारी सेव स्क्रिप्ट हमेशा के लिए हट जाएँगी।"), () -> {
                         File[] fs = scriptsDir().listFiles((d, n) -> n.endsWith(".txt"));
                         if (fs != null) for (File f : fs) f.delete();
-                        speak("सारी स्क्रिप्ट हट गईं।");
+                        speak(L("All scripts deleted.", "सारी स्क्रिप्ट हट गईं।"));
                         showPrevious();
                     }));
             listBox.addView(delAll);
@@ -7014,14 +7157,15 @@ public class MainActivity extends Activity {
         back.setOnClickListener(v -> showHome());
         l.addView(back);
         setScreen(l, true);
-        guide("previous", "ये पिछला वाला हिस्सा है। यहाँ पुरानी स्क्रिप्ट और आख़िरी तैयार आवाज़ मिलेगी।");
+        guide("previous", L("Your saved scripts and finished voice-overs are here.",
+                "ये पिछला वाला हिस्सा है। यहाँ पुरानी स्क्रिप्ट और आख़िरी तैयार आवाज़ मिलेगी।"));
     }
     private void restoreSession(JSONObject o) {
         try {
-            if (o == null) { speak("रिकॉर्डिंग वापस नहीं आई।"); return; }
+            if (o == null) { speak(L("Could not restore recording.", "रिकॉर्डिंग वापस नहीं आई।")); return; }
             JSONArray la = o.optJSONArray("lines");
             if (la == null || la.length() == 0) {
-                speak("इस सेशन में कोई लाइन नहीं मिली।");
+                speak(L("No lines found in this session.", "इस सेशन में कोई लाइन नहीं मिली।"));
                 return;
             }
             script = o.optString("script", "");
@@ -7047,36 +7191,37 @@ public class MainActivity extends Activity {
             clearPendingTakeAndVerdict();
             current = Math.max(0, Math.min(o.optInt("current", 0), lines.size() - 1));
             retakeMode = false; practiceMode = false;
-            speak("अधूरी रिकॉर्डिंग वापस आ गई। लाइन " + (current + 1) + " से जारी रखो।");
+            speak(L("Session restored. Continuing at line " + (current + 1) + ".",
+                    "अधूरी रिकॉर्डिंग वापस आ गई। लाइन " + (current + 1) + " से जारी रखो।"));
             showStudio();
-        } catch (Exception e) { speak("रिकॉर्डिंग वापस नहीं आई।"); }
+        } catch (Exception e) { speak(L("Could not restore recording.", "रिकॉर्डिंग वापस नहीं आई।")); }
     }
 
     // ---------------- dictionary / snippets / support ----------------
     private void showDictionary() {
         currentTab = "dictionary";
         LinearLayout l = column();
-        l.addView(label("📖 " + Lang.t("dictionary") + " / शब्दकोश", 24, TEXT, true));
+        l.addView(label("📖 " + Lang.t("dictionary"), 24, TEXT, true));
         space(l, 6);
-        l.addView(label("जो शब्द ऐप गलत सुनता है, यहाँ सिखाओ।\n"
-                + "शब्द लिखो और ऐप क्या सुनता है, वो लिखो।", 15, MUTED, false));
-        EditText word = inputField("शब्द / Word (जैसे Oggy)", false, false);
-        EditText heard = inputField("ऐप क्या सुनता है / Heard as (जैसे ओगी)", false, false);
+        l.addView(label(L("Teach words that the app mishears. Enter the real word and how it is heard.",
+                "जो शब्द ऐप गलत सुनता है, यहाँ सिखाओ।\nशब्द लिखो और ऐप क्या सुनता है, वो लिखो।"), 15, MUTED, false));
+        EditText word = inputField(L("Word (e.g. Oggy)", "शब्द (जैसे Oggy)"), false, false);
+        EditText heard = inputField(L("Heard as (e.g. Ogi)", "ऐप क्या सुनता है (जैसे ओगी)"), false, false);
         l.addView(word); l.addView(heard);
-        Button add = bigButton("✚  जोड़ो / Add", CYAN, DARK_ON_CYAN);
+        Button add = bigButton("✚  " + L("Add", "जोड़ो"), CYAN, DARK_ON_CYAN);
         add.setOnClickListener(v -> {
             String w = word.getText().toString().trim();
             String h = heard.getText().toString().trim();
-            if (w.isEmpty() || h.isEmpty()) { speak("दोनों खाने भरो।"); return; }
+            if (w.isEmpty() || h.isEmpty()) { speak(L("Fill in both fields.", "दोनों खाने भरो।")); return; }
             store.addDictionary(w, h);
-            speak("शब्द सीख लिया। अब जाँच में ये चलेगा।");
+            speak(L("Word saved.", "शब्द सीख लिया। अब जाँच में ये चलेगा।"));
             showDictionary();
         });
         l.addView(add);
         JSONArray d = store.dictionary();
         if (d.length() == 0) {
             space(l, 10);
-            l.addView(label("अभी कोई शब्द नहीं सिखाया।", 16, MUTED, false));
+            l.addView(label(L("No custom words yet.", "अभी कोई शब्द नहीं सिखाया।"), 16, MUTED, false));
         }
         for (int i = 0; i < d.length(); i++) {
             final int idx = i;
@@ -7084,8 +7229,8 @@ public class MainActivity extends Activity {
             if (o == null) continue;
             LinearLayout c = cardBox();
             c.addView(labelRaw(o.optString("word") + "  →  " + o.optString("heard"), 17, TEXT, true));
-            Button del = smallButton("🗑 हटाओ");
-            del.setOnClickListener(v -> { store.deleteDictionary(idx); speak("हट गया।"); showDictionary(); });
+            Button del = smallButton("🗑 " + L("Delete", "हटाओ"));
+            del.setOnClickListener(v -> { store.deleteDictionary(idx); speak(L("Deleted.", "हट गया।")); showDictionary(); });
             c.addView(del);
             l.addView(c);
         }
@@ -7093,21 +7238,23 @@ public class MainActivity extends Activity {
         back.setOnClickListener(v -> showHome());
         l.addView(back);
         setScreen(l, true);
-        guide("dict", "ये शब्दकोश है। जो शब्द ऐप गलत सुनता है, यहाँ सिखा दो।");
+        guide("dict", L("Dictionary. Teach custom pronunciations here.",
+                "ये शब्दकोश है। जो शब्द ऐप गलत सुनता है, यहाँ सिखा दो।"));
     }
     private interface TextPick { void onPick(String text); }
     private void showSnippets(TextPick pick) {
         currentTab = "snippets";
         LinearLayout l = column();
-        l.addView(label("✂ " + Lang.t("snippets") + " / छोटे हिस्से", 24, TEXT, true));
+        l.addView(label("✂ " + Lang.t("snippets"), 24, TEXT, true));
         space(l, 6);
-        l.addView(label(pick != null ? "टैप करो, स्क्रिप्ट में जुड़ जाएगा।"
-                : "हुक, सी टी ए और आख़िरी लाइन यहाँ रखो।", 15, MUTED, false));
+        l.addView(label(pick != null
+                ? L("Tap a snippet to insert it into your script.", "टैप करो, स्क्रिप्ट में जुड़ जाएगा।")
+                : L("Save reusable hooks, CTAs, and outros here.", "हुक, सी टी ए और आख़िरी लाइन यहाँ रखो।"), 15, MUTED, false));
         JSONArray a = store.snippets();
         if (a.length() == 0) {
             space(l, 10);
-            l.addView(label(L("Nothing here yet. Your fresh account starts empty — add your first hook or CTA below.",
-                    "अभी यहाँ कुछ नहीं है। तुम्हारा नया अकाउंट खाली शुरू होता है — नीचे अपना पहला हुक या सीटीए जोड़ो।"), 15.5f, MUTED, false));
+            l.addView(label(L("No snippets yet. Add your first hook or CTA below.",
+                    "अभी यहाँ कुछ नहीं है। नीचे अपना पहला हुक या सीटीए जोड़ो।"), 15.5f, MUTED, false));
         }
         for (int i = 0; i < a.length(); i++) {
             final int idx = i;
@@ -7118,33 +7265,34 @@ public class MainActivity extends Activity {
             c.addView(labelRaw(o.optString("text"), 16.5f, TEXT, false));
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
-            Button hear = smallButton("🔊 सुनो");
+            Button hear = smallButton("🔊 " + L("Listen", "सुनो"));
             hear.setOnClickListener(v -> speakRaw(o.optString("text")));
             row.addView(hear);
             if (pick != null) {
-                Button use = smallButton("✚ डालो");
+                Button use = smallButton("✚ " + L("Insert", "डालो"));
                 use.setOnClickListener(v -> pick.onPick(o.optString("text")));
                 row.addView(use);
             }
-            Button del = smallButton("🗑 हटाओ");
-            del.setOnClickListener(v -> confirm("हटाएँ?", "ये हिस्सा हट जाएगा।", () -> {
-                store.deleteSnippet(idx); speak("हट गया।"); showSnippets(pick);
+            Button del = smallButton("🗑 " + L("Delete", "हटाओ"));
+            del.setOnClickListener(v -> confirm(L("Delete snippet?", "हटाएँ?"),
+                    L("This snippet will be removed.", "ये हिस्सा हट जाएगा।"), () -> {
+                store.deleteSnippet(idx); speak(L("Deleted.", "हट गया।")); showSnippets(pick);
             }));
             row.addView(del);
             c.addView(row);
             l.addView(c);
         }
-        EditText title = inputField("नाम / Title", false, false);
-        EditText text = inputField("लिखो / Text", false, true);
+        EditText title = inputField(L("Title", "नाम"), false, false);
+        EditText text = inputField(L("Text", "लिखो"), false, true);
         text.setMinLines(2);
         l.addView(title); l.addView(text);
-        Button add = bigButton("✚  जोड़ो / Add", CYAN, DARK_ON_CYAN);
+        Button add = bigButton("✚  " + L("Add", "जोड़ो"), CYAN, DARK_ON_CYAN);
         add.setOnClickListener(v -> {
-            if (text.getText().toString().trim().isEmpty()) { speak("पहले लिखो।"); return; }
+            if (text.getText().toString().trim().isEmpty()) { speak(L("Write text first.", "पहले लिखो।")); return; }
             store.addSnippet(title.getText().toString().trim().isEmpty()
                     ? "Snippet" : title.getText().toString().trim(),
                     text.getText().toString().trim());
-            speak("जुड़ गया।");
+            speak(L("Added.", "जुड़ गया।"));
             showSnippets(pick);
         });
         l.addView(add);
@@ -7156,23 +7304,29 @@ public class MainActivity extends Activity {
     private String supportAutoReply(String msg) {
         String m = msg.toLowerCase();
         if (m.contains("download") || m.contains("डाउनलोड"))
-            return "तैयार आवाज़ वाले पेज पर डाउनलोड बटन दबाओ। ऑडियो फोन के डाउनलोड फोल्डर में जाएगा।";
+            return L("Tap Download on the final audio screen. The file saves to your Downloads folder.",
+                    "तैयार आवाज़ वाले पेज पर डाउनलोड बटन दबाओ। ऑडियो फोन के डाउनलोड फोल्डर में जाएगा।");
         if (m.contains("mic") || m.contains("माइक") || m.contains("record") || m.contains("रिकॉर्ड"))
-            return "माइक की इजाज़त दे दो। सेटिंग में माइक जाँच भी है। लाइन बोलकर माइक फिर दबाओ।";
+            return L("Allow mic permission and run Auto Check in Settings → Mic & Recording.",
+                    "माइक की इजाज़त दे दो। सेटिंग में माइक जाँच भी है। लाइन बोलकर माइक फिर दबाओ।");
         if (m.contains("premium") || m.contains("प्रीमियम"))
-            return "प्रीमियम ओनर या मैनेजर चालू करता है। अपना ईमेल भेजो, टीम देखेगी।";
+            return L("Premium is activated by the owner or manager. Share your email here.",
+                    "प्रीमियम ओनर या मैनेजर चालू करता है। अपना ईमेल भेजो, टीम देखेगी।");
         if (m.contains("google") || m.contains("गूगल") || m.contains("login") || m.contains("साइन"))
-            return "गूगल वाले बटन से या ईमेल पासवर्ड से साइन इन करो।";
+            return L("Sign in using the Google button or your email and password.",
+                    "गूगल वाले बटन से या ईमेल पासवर्ड से साइन इन करो।");
         if (m.contains("noise") || m.contains("शोर") || m.contains("आवाज़"))
-            return "आख़िरी सफ़ाई में ऑटो बेस्ट चालू रखो। शोर अपने आप साफ़ होगा।";
-        return "मैसेज मिल गया। टीम जवाब देगी। तब तक ऐप चलाते रहो।";
+            return L("Keep Auto Best Settings enabled on the final screen to clean noise automatically.",
+                    "आख़िरी सफ़ाई में ऑटो बेस्ट चालू रखो। शोर अपने आप साफ़ होगा।");
+        return L("Message received. Our team will reply soon.",
+                "मैसेज मिल गया। टीम जवाब देगी। तब तक ऐप चलाते रहो।");
     }
     private void showSupport() {
         currentTab = "support";
         LinearLayout l = column();
-        l.addView(label("💬 " + Lang.t("support") + " / मदद", 24, TEXT, true));
+        l.addView(label("💬 " + Lang.t("support"), 24, TEXT, true));
         space(l, 6);
-        l.addView(label("Chat Support Team — सवाल लिखो, तुरंत जवाब मिलेगा।", 15, MUTED, false));
+        l.addView(label(L("Ask a question or report an issue.", "सवाल लिखो, तुरंत जवाब मिलेगा।"), 15, MUTED, false));
         space(l, 8);
         JSONArray msgs = store.mySupportMessages();
         String me = store.sessionEmail();
@@ -7185,7 +7339,7 @@ public class MainActivity extends Activity {
             c.addView(labelRaw(team ? "🛟 Support Team" : "👤 " + o.optString("from"),
                     13.5f, CYAN, true));
             c.addView(labelRaw(o.optString("text"), 16, TEXT, false));
-            Button hear = smallButton("🔊 सुनो");
+            Button hear = smallButton("🔊 " + L("Listen", "सुनो"));
             hear.setOnClickListener(v -> speakRaw(o.optString("text")));
             c.addView(hear);
             l.addView(c);
@@ -7193,10 +7347,10 @@ public class MainActivity extends Activity {
         EditText input = inputField(Lang.t("type_message") + "…", false, true);
         input.setMinLines(2);
         l.addView(input);
-        Button send = bigButton("➤  " + Lang.t("send") + " / भेजो", CYAN, DARK_ON_CYAN);
+        Button send = bigButton("➤  " + Lang.t("send"), CYAN, DARK_ON_CYAN);
         send.setOnClickListener(v -> {
             String text = input.getText().toString().trim();
-            if (text.isEmpty()) { speak("पहले मैसेज लिखो।"); return; }
+            if (text.isEmpty()) { speak(L("Type a message first.", "पहले मैसेज लिखो।")); return; }
             store.addSupport(me, text, false);
             submitSupportToServer(me, text);
             String reply = supportAutoReply(text);
@@ -7209,7 +7363,8 @@ public class MainActivity extends Activity {
         back.setOnClickListener(v -> showHome());
         l.addView(back);
         setScreen(l, true);
-        guide("support", "ये मदद वाला हिस्सा है। सवाल लिखकर भेजो, तुरंत जवाब मिलेगा।");
+        guide("support", L("Support. Write your message and tap Send.",
+                "ये मदद वाला हिस्सा है। सवाल लिखकर भेजो, तुरंत जवाब मिलेगा।"));
     }
 
     // ---------------- tools ----------------
@@ -7217,12 +7372,12 @@ public class MainActivity extends Activity {
         LinearLayout l = column();
         l.addView(label("🧰 " + Lang.t("tools"), 24, TEXT, true));
         space(l, 8);
-        l.addView(rowButton("⏱", Lang.t("duration"), "30/45/60/90 सेकंड प्लान", this::showDurationPlanner));
-        l.addView(rowButton("🎯", Lang.t("practice"), "बिना सेव किए प्रैक्टिस", this::showPractice));
-        l.addView(rowButton("🗣", Lang.t("hard_words"), "मुश्किल शब्द ट्रेनर", this::showHardWords));
-        l.addView(rowButton("🏠", Lang.t("room_check"), "कमरे का शोर जाँचो", this::showRoomCheck));
-        l.addView(rowButton("📁", Lang.t("projects"), "प्रोजेक्ट सेव / खोलो", this::showProjects));
-        l.addView(rowButton("📈", Lang.t("progress"), "मेरी तरक्की", this::showProgress));
+        l.addView(rowButton("⏱", Lang.t("duration"), L("30/45/60/90 second plan", "30/45/60/90 सेकंड प्लान"), this::showDurationPlanner));
+        l.addView(rowButton("🎯", Lang.t("practice"), L("Practice without saving", "बिना सेव किए प्रैक्टिस"), this::showPractice));
+        l.addView(rowButton("🗣", Lang.t("hard_words"), L("Difficult word trainer", "मुश्किल शब्द ट्रेनर"), this::showHardWords));
+        l.addView(rowButton("🏠", Lang.t("room_check"), L("Check room noise", "कमरे का शोर जाँचो"), this::showRoomCheck));
+        l.addView(rowButton("📁", Lang.t("projects"), L("Save & open projects", "प्रोजेक्ट सेव / खोलो"), this::showProjects));
+        l.addView(rowButton("📈", Lang.t("progress"), L("Your recording progress", "मेरी तरक्की"), this::showProgress));
         l.addView(rowButton("🎬", Lang.t("director"), "डायरेक्टर रिपोर्ट", () -> {
             if (script.isEmpty()) { speak("पहले स्क्रिप्ट लॉक करो, फिर रिपोर्ट मिलेगी।"); return; }
             showDirectorReport(false);
@@ -9493,80 +9648,187 @@ public class MainActivity extends Activity {
         guide("micdiag", "ये माइक जाँच रिपोर्ट है। लाइव लेवल शुरू करके बोलो, "
                 + "पट्टी हिलनी चाहिए।");
     }
-    // ---------------- settings ----------------
+    // ---------------- settings (clean professional groups) ----------------
     private void showSettings() {
         LinearLayout l = column();
         l.addView(label("⚙ " + Lang.t("settings"), 24, TEXT, true));
         space(l, 10);
 
-        Button talkT = bigButton(talkBackMode()
-                ? "🗣 " + L("Bolkar bataye / TalkBack: ON\nEvery button and screen is spoken",
-                            "बोलकर बताए: चालू\nहर बटन और स्क्रीन बोलकर बताएगा")
-                : "🗣 " + L("Bolkar bataye / TalkBack: OFF\nApp stays silent, only click sounds",
-                            "बोलकर बताए: बंद\nऐप चुप रहेगा, सिर्फ़ क्लिक आवाज़"), CARD, TEXT);
-        talkT.setOnClickListener(v -> { setTalkBackMode(!talkBackMode()); showSettings(); });
-        l.addView(talkT);
-        Button readT = bigButton(readAloud()
-                ? "🔊 " + Lang.t("read_aloud") + ": ON\nऐप की आवाज़ चालू"
-                : "🔇 " + Lang.t("read_aloud") + ": OFF\nऐप की आवाज़ बंद", CARD, TEXT);
-        readT.setOnClickListener(v -> {
-            boolean now = !readAloud();
-            prefs.edit().putBoolean("read_aloud", now).apply();
-            if (now) speak("ऐप की आवाज़ चालू हो गई।"); else stopSpeaking();
-            showSettings();
-        });
-        l.addView(readT);
-        Button readerT = bigButton(readerMode()
-                ? "📖 Reader mode: ON\nअपने आप आवाज़ नहीं आएगी"
-                : "📖 Reader mode: OFF", CARD, TEXT);
-        readerT.setOnClickListener(v -> {
-            boolean now = !readerMode();
-            prefs.edit().putBoolean("reader_mode", now).apply();
-            speak(now ? "रीडर मोड चालू। अब ऐप अपने आप नहीं बोलेगा, बटन दबाने पर बोलेगा।"
-                    : "रीडर मोड बंद।");
-            showSettings();
-        });
-        l.addView(readerT);
-        Button micModeT = bigButton(holdMode()
-                ? "🎙 Mic mode: Hold\nदबाकर रखो और बोलो"
-                : "🎙 Mic mode: Tap\nदबाओ, बोलो, फिर दबाओ", CARD, TEXT);
-        micModeT.setOnClickListener(v -> {
-            boolean now = !holdMode();
-            prefs.edit().putBoolean("mic_hold", now).apply();
-            speak(now ? "होल्ड मोड। माइक दबाकर रखो, बोलो, छोड़ो तो जाँच होगी।"
-                    : "टैप मोड। माइक दबाओ, बोलो, फिर दबाकर बंद करो।");
-            showSettings();
-        });
-        l.addView(micModeT);
-        boolean previewNow = shouldPreview();
-        Button afterPassT = bigButton(previewNow
-                ? "👂 " + L("After correct line: Preview first\nListen to your take, then go next",
-                            "सही लाइन के बाद: पहले सुनो\nअपनी आवाज़ सुनकर आगे बढ़ो")
-                : "⏩ " + L("After correct line: Go straight next\nFast recording flow",
-                            "सही लाइन के बाद: सीधे अगली लाइन\nतेज़ रिकॉर्डिंग फ्लो"), CARD, TEXT);
-        afterPassT.setOnClickListener(v -> {
-            boolean wantPreview = !shouldPreview();
-            prefs.edit().putBoolean("preview_keep", wantPreview)
-                    .putBoolean("fast_flow", !wantPreview).apply();
-            speak(wantPreview ? "अब सही लाइन के बाद पहले अपनी आवाज़ सुनोगे।"
-                    : "अब सही लाइन पर सीधे अगली लाइन खुलेगी।");
-            showSettings();
-        });
-        l.addView(afterPassT);
-        String[] sizes = {"Normal", "Big", "Huge"};
-        int sizeIdx = Math.max(0, Math.min(2, prefs.getInt("line_text_size", 0)));
-        Button sizeT = bigButton("🔠 Studio line size: " + sizes[sizeIdx],
-                CARD, TEXT);
-        sizeT.setOnClickListener(v -> {
-            int now = (Math.max(0, Math.min(2, prefs.getInt("line_text_size", 0))) + 1) % 3;
-            prefs.edit().putInt("line_text_size", now).apply();
-            speak("लाइन का साइज़ " + sizes[now] + "।");
-            showSettings();
-        });
-        l.addView(sizeT);
+        String micSummary = (holdMode() ? L("Hold mode", "होल्ड मोड") : L("Tap mode", "टैप मोड"))
+                + " · " + (prefs.getBoolean("quiet_mode", false) ? L("Quiet ON", "शांत चालू") : L("Auto-check", "ऑटो जाँच"));
+        l.addView(rowButton("🎙", L("Mic & Recording", "माइक और रिकॉर्डिंग"),
+                micSummary, this::showMicSettings));
 
-        space(l, 14);
-        l.addView(label("App voice volume / आवाज़ की ताक़त", 17, TEXT, true));
+        int safeLangIdx = Math.max(0, Math.min(Lang.NAMES.length - 1, Lang.current));
+        String voiceSummary = Lang.NAMES[safeLangIdx]
+                + " · " + (prefs.getBoolean("ui_sounds", false) ? L("Clicks ON", "क्लिक चालू") : L("Silent UI", "साइलेंट"));
+        l.addView(rowButton("🔊", L("Voice, Text & Language", "आवाज़, टेक्स्ट और भाषा"),
+                voiceSummary, this::showVoiceLanguageSettings));
+
+        l.addView(rowButton("🎓", L("Tutorial & Help", "ट्यूटोरियल और मदद"),
+                L("Replay guide, How it works, Support", "गाइड फिर देखें, मदद, सुझाव"),
+                this::showHelpSettings));
+
+        l.addView(rowButton("👤", Lang.t("account"),
+                store.sessionEmail(), this::showAccount));
+
+        if (store.isOwner())
+            l.addView(rowButton("👑", Lang.t("owner_control"),
+                    L("Admin controls", "एडमिन कंट्रोल"), this::showOwnerGate));
+        if (store.isManager() && !store.isOwner())
+            l.addView(rowButton("🛡", L("Manager Panel", "मैनेजर पैनल"),
+                    L("Support & Premium", "सपोर्ट और प्रीमियम"), this::showManagerPanel));
+
+        space(l, 12);
+        TextView ver = label("Voice Over Flow · v1.0.3", 13, MUTED, false);
+        ver.setGravity(Gravity.CENTER);
+        l.addView(ver);
+
+        Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
+        back.setOnClickListener(v -> showHome());
+        l.addView(back);
+        setScreen(l, true);
+        guide("settings", L("Settings. Choose Mic and Recording, Voice and Language, Tutorial, or Account.",
+                "सेटिंग खुल गई। माइक, आवाज़ और भाषा, ट्यूटोरियल या अकाउंट चुनें।"));
+    }
+
+    private void showMicSettings() {
+        LinearLayout l = column();
+        l.addView(label("🎙 " + L("Mic & Recording", "माइक और रिकॉर्डिंग"), 23, TEXT, true));
+        space(l, 8);
+
+        l.addView(rowButton("🎚", L("Recording mode", "रिकॉर्डिंग मोड"),
+                holdMode()
+                        ? L("Hold — press and speak, release to check", "होल्ड — दबाकर बोलो, छोड़ो तो जाँच")
+                        : L("Tap — tap to start, tap again to stop", "टैप — दबाकर शुरू, दोबारा दबाकर बंद"),
+                () -> {
+                    boolean now = !holdMode();
+                    prefs.edit().putBoolean("mic_hold", now).apply();
+                    speak(now ? L("Hold mode.", "होल्ड मोड।") : L("Tap mode.", "टैप मोड।"));
+                    showMicSettings();
+                }));
+
+        boolean previewNow = shouldPreview();
+        l.addView(rowButton(previewNow ? "👂" : "⏩", L("After correct line", "सही लाइन के बाद"),
+                previewNow ? L("Preview take first", "पहले अपनी आवाज़ सुनें")
+                        : L("Go straight to next line", "सीधे अगली लाइन"),
+                () -> {
+                    boolean wantPreview = !shouldPreview();
+                    prefs.edit().putBoolean("preview_keep", wantPreview)
+                            .putBoolean("fast_flow", !wantPreview).apply();
+                    showMicSettings();
+                }));
+
+        boolean autoStop = prefs.getBoolean("auto_stop_silence", true);
+        l.addView(rowButton("🤫", Lang.t("auto_stop"),
+                autoStop ? L("ON (Tap mode)", "चालू (टैप मोड)") : L("OFF — manual stop", "बंद — खुद रोकें"),
+                () -> {
+                    prefs.edit().putBoolean("auto_stop_silence", !autoStop).apply();
+                    showMicSettings();
+                }));
+
+        boolean quiet = prefs.getBoolean("quiet_mode", false);
+        l.addView(rowButton("🔉", Lang.t("quiet_mode"),
+                quiet ? L("ON — hears softer voices", "चालू — धीमी आवाज़ सुनेगा") : L("OFF", "बंद"),
+                () -> {
+                    prefs.edit().putBoolean("quiet_mode", !quiet).apply();
+                    showMicSettings();
+                }));
+
+        boolean cd = prefs.getBoolean("countdown", false);
+        l.addView(rowButton("⏳", Lang.t("countdown"),
+                cd ? L("ON — 3, 2, 1 before recording", "चालू — रिकॉर्ड से पहले 3, 2, 1") : L("OFF — instant start", "बंद — तुरंत रिकॉर्ड"),
+                () -> {
+                    prefs.edit().putBoolean("countdown", !cd).apply();
+                    showMicSettings();
+                }));
+
+        space(l, 8);
+        l.addView(label(L("CHECKS & SMART BACKUP", "जाँच और बैकअप"), 12.5f, CYAN, true));
+
+        l.addView(rowButton("⚡", L("Auto mic & system check", "ऑटो माइक और सिस्टम जाँच"),
+                L("Tests mic routes, offline ear, voice & storage", "माइक, ऑफ़लाइन कान, आवाज़ व स्टोरेज जाँचे"),
+                () -> runAutoFirstOpenCheck(this::showMicSettings)));
+
+        l.addView(rowButton("🩺", L("Mic calibration & diagnostics", "माइक कैलिब्रेशन और जाँच"),
+                L("Live meter, route table & permission check", "लाइव लेवल, रास्ते और इजाज़त रिपोर्ट"),
+                () -> showMicDiagnostics(this::showMicSettings)));
+
+        boolean rescue = prefs.getBoolean("smart_rescue", false);
+        l.addView(rowButton("🛟", Lang.t("smart_rescue"),
+                rescue ? L("ON — Gemini backup ear", "चालू — जेमिनी बैकअप कान") : L("OFF", "बंद"),
+                () -> {
+                    boolean now = !rescue;
+                    prefs.edit().putBoolean("smart_rescue", now).apply();
+                    if (now && !geminiReady()) geminiSetupGuidance();
+                    showMicSettings();
+                }));
+
+        l.addView(rowButton("✨", Lang.t("gemini_setup"),
+                geminiReady() ? L("Key saved", "कुंजी सेव है") : L("Optional free key", "वैकल्पिक फ्री कुंजी"),
+                () -> showGeminiSetup(this::showMicSettings)));
+
+        Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
+        back.setOnClickListener(v -> showSettings());
+        l.addView(back);
+        setScreen(l, true);
+    }
+
+    private void showVoiceLanguageSettings() {
+        LinearLayout l = column();
+        l.addView(label("🔊 " + L("Voice, Text & Language", "आवाज़, टेक्स्ट और भाषा"), 23, TEXT, true));
+        space(l, 8);
+
+        int safeLangIdx = Math.max(0, Math.min(Lang.NAMES.length - 1, Lang.current));
+        l.addView(rowButton("🌐", Lang.t("language"), Lang.NAMES[safeLangIdx],
+                () -> showLanguagePicker(this::showVoiceLanguageSettings)));
+
+        l.addView(rowButton("🗣", L("Voice guide", "बोलकर बताए"),
+                talkBackMode() ? L("ON — speaks screens & buttons", "चालू — स्क्रीन और बटन बोलेगा")
+                        : L("OFF", "बंद"),
+                () -> { setTalkBackMode(!talkBackMode()); showVoiceLanguageSettings(); }));
+
+        boolean ra = readAloud();
+        l.addView(rowButton(ra ? "🔊" : "🔇", Lang.t("read_aloud"),
+                ra ? L("ON", "चालू") : L("OFF", "बंद"),
+                () -> {
+                    boolean now = !ra;
+                    prefs.edit().putBoolean("read_aloud", now).apply();
+                    if (now) speak(L("Read aloud on.", "आवाज़ चालू हो गई।")); else stopSpeaking();
+                    showVoiceLanguageSettings();
+                }));
+
+        boolean rm = readerMode();
+        l.addView(rowButton("📖", L("Reader mode", "रीडर मोड"),
+                rm ? L("ON — silent until you tap Listen", "चालू — सुनें दबाने पर ही बोलेगा") : L("OFF", "बंद"),
+                () -> {
+                    prefs.edit().putBoolean("reader_mode", !rm).apply();
+                    showVoiceLanguageSettings();
+                }));
+
+        boolean sfxOn = prefs.getBoolean("ui_sounds", false);
+        l.addView(rowButton(sfxOn ? "🔔" : "🔕", L("Button click sounds", "बटन क्लिक आवाज़"),
+                sfxOn ? L("ON (mic is always silent)", "चालू (रिकॉर्डिंग माइक हमेशा साइलेंट)")
+                        : L("OFF — zero beeps", "बंद — कोई आवाज़ नहीं"),
+                () -> {
+                    boolean now = !sfxOn;
+                    prefs.edit().putBoolean("ui_sounds", now).apply();
+                    if (!now) releaseSfxPlayer();
+                    showVoiceLanguageSettings();
+                }));
+
+        String[] sizes = {L("Normal", "सामान्य"), L("Big", "बड़ा"), L("Huge", "बहुत बड़ा")};
+        int sizeIdx = Math.max(0, Math.min(2, prefs.getInt("line_text_size", 0)));
+        l.addView(rowButton("🔠", L("Studio line size", "स्टूडियो लाइन साइज़"),
+                sizes[sizeIdx],
+                () -> {
+                    int now = (Math.max(0, Math.min(2, prefs.getInt("line_text_size", 0))) + 1) % 3;
+                    prefs.edit().putInt("line_text_size", now).apply();
+                    showVoiceLanguageSettings();
+                }));
+
+        space(l, 12);
+        l.addView(label(L("Voice volume", "आवाज़ की मात्रा"), 16, TEXT, true));
         SeekBar vol = new SeekBar(this);
         vol.setMax(100);
         vol.setProgress(Math.max(10, Math.min(100, prefs.getInt("voice_vol", 100))));
@@ -9575,87 +9837,40 @@ public class MainActivity extends Activity {
                 if (fromUser) prefs.edit().putInt("voice_vol", Math.max(10, Math.min(100, p))).apply();
             }
             public void onStartTrackingTouch(SeekBar s) {}
-            public void onStopTrackingTouch(SeekBar s) { speak("आवाज़ इतनी रहेगी।"); }
+            public void onStopTrackingTouch(SeekBar s) { speak(L("Volume updated.", "आवाज़ सेट हो गई।")); }
         });
         l.addView(vol);
 
-        Button rescueT = bigButton(prefs.getBoolean("smart_rescue", false)
-                ? "🛟 " + Lang.t("smart_rescue") + ": " + Lang.t("on")
-                : "🛟 " + Lang.t("smart_rescue") + ": " + Lang.t("off"), CARD, TEXT);
-        rescueT.setOnClickListener(v -> {
-            boolean now = !prefs.getBoolean("smart_rescue", false);
-            prefs.edit().putBoolean("smart_rescue", now).apply();
-            if (now && !geminiReady()) geminiSetupGuidance();
-            else speak(now ? L("Smart Rescue on. When the phone ear fails, your recording goes to Gemini for blind checking.",
-                    "स्मार्ट रेस्क्यू चालू। फोन वाला कान फेल हो तो रिकॉर्डिंग जाँच के लिए जेमिनी को जाएगी।")
-                    : L("Smart Rescue off.", "स्मार्ट रेस्क्यू बंद।"));
-            showSettings();
-        });
-        l.addView(rescueT);
-        l.addView(rowButton("✨", Lang.t("gemini_setup"),
-                geminiReady() ? L("Key saved", "कुंजी सेव है") : L("Add free key", "फ्री कुंजी डालो"),
-                () -> showGeminiSetup(this::showSettings)));
-        // silence detection toggles
-        Button autoStopT = bigButton("🤫 "
-                + Lang.t("auto_stop") + ": "
-                + (prefs.getBoolean("auto_stop_silence", true) ? Lang.t("on") : Lang.t("off")), CARD, TEXT);
-        autoStopT.setOnClickListener(v -> {
-            boolean now = !prefs.getBoolean("auto_stop_silence", true);
-            prefs.edit().putBoolean("auto_stop_silence", now).apply();
-            speak(now ? L("Auto-stop on silence is on in Tap mode.",
-                    "टैप मोड में चुप्पी पर खुद बंद चालू है।")
-                    : L("Auto-stop off. Stop recording yourself.", "खुद बंद बंद है। रिकॉर्डिंग खुद बंद करो।"));
-            showSettings();
-        });
-        l.addView(autoStopT);
-        Button quietT = bigButton("🔉 " + Lang.t("quiet_mode") + ": "
-                + (prefs.getBoolean("quiet_mode", false) ? Lang.t("on") : Lang.t("off")), CARD, TEXT);
-        quietT.setOnClickListener(v -> {
-            boolean now = !prefs.getBoolean("quiet_mode", false);
-            prefs.edit().putBoolean("quiet_mode", now).apply();
-            speak(now ? L("Quiet mode on. Even a soft voice will be heard; silence wait is longer.",
-                    "धीमी आवाज़ मोड चालू। हल्की आवाज़ भी सुनी जाएगी; चुप्पी का इंतज़ार लंबा होगा।")
-                    : L("Quiet mode off.", "धीमी आवाज़ मोड बंद।"));
-            showSettings();
-        });
-        l.addView(quietT);
-        Button countT = bigButton("⏳ " + Lang.t("countdown") + ": "
-                + (prefs.getBoolean("countdown", false) ? Lang.t("on") : Lang.t("off")), CARD, TEXT);
-        countT.setOnClickListener(v -> {
-            boolean now = !prefs.getBoolean("countdown", false);
-            prefs.edit().putBoolean("countdown", now).apply();
-            speak(now ? L("Countdown on. Three, two, one, then recording.", "गिनती चालू। तीन, दो, एक, फिर रिकॉर्डिंग।")
-                    : L("Countdown off.", "गिनती बंद।"));
-            showSettings();
-        });
-        l.addView(countT);
-
-        int safeLangIdx = Math.max(0, Math.min(Lang.NAMES.length - 1, Lang.current));
-        l.addView(rowButton("🌐", Lang.t("language"), Lang.NAMES[safeLangIdx],
-                () -> showLanguagePicker(this::showSettings)));
-        l.addView(rowButton("🎓", L("Replay App Tutorial", "ऐप ट्यूटोरियल फिर देखें"),
-                L("Step-by-step interactive guide with voice", "हर बटन की जानकारी — पढ़कर या सुनकर"),
-                this::replayAllTours));
-        l.addView(rowButton("⚡", L("Auto mic & system check", "ऑटो माइक और सिस्टम जाँच"),
-                L("Tests mic routes, offline ear, voice & storage", "माइक, ऑफ़लाइन कान, आवाज़ व स्टोरेज खुद जाँचे"),
-                () -> runAutoFirstOpenCheck(this::showSettings)));
-        l.addView(rowButton("🎙", L("Mic calibration & diagnostics", "माइक कैलिब्रेशन और जाँच"),
-                L("Test routes, permission, live level, ear",
-                        "माइक रास्ते, इजाज़त, लाइव लेवल, कान"),
-                () -> showMicDiagnostics(this::showSettings)));
-        l.addView(rowButton("👤", Lang.t("account"), store.sessionEmail(), this::showAccount));
-        if (store.isOwner())
-            l.addView(rowButton("👑", Lang.t("owner_control"), L("Owner Control Center", "ओनर कंट्रोल सेंटर"), this::showOwnerGate));
-        if (store.isManager() && !store.isOwner())
-            l.addView(rowButton("🛡", "Manager Panel", L("Support + Premium", "सपोर्ट + प्रीमियम"), this::showManagerPanel));
-        l.addView(rowButton("🔒", Lang.t("privacy"), L("Privacy Policy", "प्राइवेसी पॉलिसी"),
-                () -> showPrivacy(this::showSettings)));
-        l.addView(rowButton("ℹ", Lang.t("about"), "Version 1.0.2 • Social Whisper", this::showAbout));
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
-        back.setOnClickListener(v -> showHome());
+        back.setOnClickListener(v -> showSettings());
         l.addView(back);
         setScreen(l, true);
-        guide("settings", "ये सेटिंग है। आवाज़, माइक मोड, भाषा, सब यहाँ बदल सकते हो।");
+    }
+
+    private void showHelpSettings() {
+        LinearLayout l = column();
+        l.addView(label("🎓 " + L("Tutorial & Help", "ट्यूटोरियल और मदद"), 23, TEXT, true));
+        space(l, 8);
+
+        l.addView(rowButton("👆", L("Replay App Tutorial", "ऐप ट्यूटोरियल फिर देखें"),
+                L("Interactive pointer walkthrough", "उंगली वाला स्टेप-बाय-स्टेप गाइड"),
+                this::replayAllTours));
+        l.addView(rowButton("❓", Lang.t("how"),
+                L("Quick recording guide", "रिकॉर्डिंग का आसान तरीका"),
+                this::showHowItWorks));
+        l.addView(rowButton("💬", L("Support & Feedback", "मदद और सुझाव"),
+                L("Ask a question or report a bug", "सवाल पूछें या बग बताएं"),
+                this::showSupport));
+        l.addView(rowButton("🔒", Lang.t("privacy"),
+                L("How your voice & data stay safe", "तुम्हारी आवाज़ और डेटा कैसे सुरक्षित रहते हैं"),
+                () -> showPrivacy(this::showHelpSettings)));
+        l.addView(rowButton("ℹ", Lang.t("about"),
+                "Version 1.0.3 · Social Whisper", this::showAbout));
+
+        Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
+        back.setOnClickListener(v -> showSettings());
+        l.addView(back);
+        setScreen(l, true);
     }
 
     // ---------------- owner control ----------------
