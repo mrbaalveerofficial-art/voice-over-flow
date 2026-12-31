@@ -3931,18 +3931,6 @@ public class MainActivity extends Activity {
                 Lang.t("support"), Lang.t("desc_support_about"), this::showSupport));
 
         space(l, 14);
-        l.addView(label(L("FOLLOW US", "सोशल मीडिया"), 11.5f, CYAN, true));
-        l.addView(rowButtonIcon("youtube", Color.parseColor("#FF4D4D"), Color.parseColor("#331015"),
-                "YouTube", "@SocialWhisper_Official",
-                () -> openExternalUrl("https://www.youtube.com/@SocialWhisper_Official")));
-        l.addView(rowButtonIcon("instagram", Color.parseColor("#E879F9"), Color.parseColor("#2E1233"),
-                "Instagram", "@social__whisper",
-                () -> openExternalUrl("https://www.instagram.com/social__whisper")));
-        l.addView(rowButtonIcon("facebook", Color.parseColor("#60A5FA"), Color.parseColor("#142B4F"),
-                "Facebook", "SocialWhisperOfficial",
-                () -> openExternalUrl("https://facebook.com/SocialWhisperOfficial")));
-
-        space(l, 14);
         l.addView(label(L("LEGAL", "नियम और लाइसेंस"), 11.5f, CYAN, true));
         l.addView(rowButtonIcon("shield", Color.parseColor("#60A5FA"), Color.parseColor("#142B4F"),
                 Lang.t("privacy"), Lang.t("desc_privacy"), () -> showPrivacy(() -> showAbout(safeBack))));
@@ -3957,7 +3945,35 @@ public class MainActivity extends Activity {
                             .show();
                 }));
 
-        space(l, 14);
+        // Centered brand-logo social tiles matching reference style (Facebook · YouTube · Instagram)
+        space(l, 18);
+        TextView followLbl = label(L("FOLLOW US", "सोशल मीडिया"), 11f, MUTED, true);
+        followLbl.setGravity(Gravity.CENTER);
+        l.addView(followLbl);
+        space(l, 10);
+        LinearLayout socialRow = new LinearLayout(this);
+        socialRow.setOrientation(LinearLayout.HORIZONTAL);
+        socialRow.setGravity(Gravity.CENTER);
+        String[][] socials = {
+                {"facebook", "Facebook", "https://facebook.com/SocialWhisperOfficial"},
+                {"youtube", "YouTube", "https://www.youtube.com/@SocialWhisper_Official"},
+                {"instagram", "Instagram", "https://www.instagram.com/social__whisper"}
+        };
+        for (int si = 0; si < socials.length; si++) {
+            final String sBrand = socials[si][0];
+            final String sLabel = socials[si][1];
+            final String sUrl = socials[si][2];
+            View tile = Icons.socialTile(this, sBrand, sLabel, 50);
+            LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(dp(50), dp(50));
+            if (si > 0) tLp.leftMargin = dp(16);
+            tile.setLayoutParams(tLp);
+            attachClickFeedback(tile, sLabel);
+            tile.setOnClickListener(v -> openExternalUrl(sUrl));
+            socialRow.addView(tile);
+        }
+        l.addView(socialRow);
+
+        space(l, 16);
         TextView copy = label("© 2027 Social Whisper · All rights reserved", 12, MUTED, false);
         copy.setGravity(Gravity.CENTER);
         l.addView(copy);

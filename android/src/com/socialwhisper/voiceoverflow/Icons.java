@@ -1,15 +1,19 @@
 package com.socialwhisper.voiceoverflow;
 
 import android.content.Context;
+import android.content.res.ColorStateList;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorFilter;
+import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.RectF;
+import android.graphics.Shader;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.FrameLayout;
@@ -54,6 +58,130 @@ public final class Icons {
         f.addView(iv, lp);
         f.setLayoutParams(new FrameLayout.LayoutParams(boxPx, boxPx));
         return f;
+    }
+
+    /** Filled rounded-square brand tile (Facebook, YouTube, Instagram) matching modern social footer style. */
+    public static View socialTile(Context c, String brand, String contentDesc, int boxDp) {
+        float d = c.getResources().getDisplayMetrics().density;
+        int boxPx = Math.round(boxDp * d);
+        FrameLayout f = new FrameLayout(c);
+        GradientDrawable mask = new GradientDrawable();
+        mask.setColor(Color.WHITE);
+        mask.setCornerRadius(boxPx * (10.5f / 48f));
+        SocialTileDrawable base = new SocialTileDrawable(brand == null ? "" : brand, boxPx);
+        f.setBackground(new RippleDrawable(
+                ColorStateList.valueOf(Color.argb(75, 255, 255, 255)), base, mask));
+        f.setClickable(true);
+        f.setFocusable(true);
+        f.setSoundEffectsEnabled(false);
+        f.setContentDescription(contentDesc);
+        f.setLayoutParams(new FrameLayout.LayoutParams(boxPx, boxPx));
+        return f;
+    }
+
+    private static final class SocialTileDrawable extends Drawable {
+        private final String brand;
+        private final int sizePx;
+        private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        SocialTileDrawable(String brand, int sizePx) {
+            this.brand = brand;
+            this.sizePx = Math.max(1, sizePx);
+            bgPaint.setStyle(Paint.Style.FILL);
+            fillPaint.setStyle(Paint.Style.FILL);
+            strokePaint.setStyle(Paint.Style.STROKE);
+            strokePaint.setStrokeCap(Paint.Cap.ROUND);
+            strokePaint.setStrokeJoin(Paint.Join.ROUND);
+        }
+
+        @Override public int getIntrinsicWidth() { return sizePx; }
+        @Override public int getIntrinsicHeight() { return sizePx; }
+
+        @Override
+        public void draw(Canvas c) {
+            int w = getBounds().width();
+            int h = getBounds().height();
+            if (w <= 0 || h <= 0) return;
+            float s = Math.min(w, h) / 48f;
+            int save = c.save();
+            c.translate((w - 48f * s) * 0.5f, (h - 48f * s) * 0.5f);
+            c.scale(s, s);
+
+            RectF tile = new RectF(0f, 0f, 48f, 48f);
+            float r = 10.5f;
+            if ("facebook".equals(brand)) {
+                bgPaint.setShader(null);
+                bgPaint.setColor(0xFF1877F2);
+                c.drawRoundRect(tile, r, r, bgPaint);
+
+                // Centered white circle with bold blue "f" mark (matches official Facebook tile)
+                fillPaint.setColor(Color.WHITE);
+                c.drawCircle(24f, 24f, 12.6f, fillPaint);
+
+                c.save();
+                c.translate(9.6f, 9.6f);
+                c.scale(1.2f, 1.2f);
+                Path fPath = new Path();
+                fPath.moveTo(13.6f, 23.0f);
+                fPath.lineTo(13.6f, 14.3f);
+                fPath.lineTo(16.2f, 14.3f);
+                fPath.lineTo(16.6f, 11.3f);
+                fPath.lineTo(13.6f, 11.3f);
+                fPath.lineTo(13.6f, 9.5f);
+                fPath.cubicTo(13.6f, 8.6f, 13.9f, 8.0f, 15.2f, 8.0f);
+                fPath.lineTo(16.7f, 8.0f);
+                fPath.lineTo(16.7f, 5.3f);
+                fPath.cubicTo(16.4f, 5.3f, 15.4f, 5.2f, 14.3f, 5.2f);
+                fPath.cubicTo(11.9f, 5.2f, 10.3f, 6.6f, 10.3f, 9.3f);
+                fPath.lineTo(10.3f, 11.3f);
+                fPath.lineTo(7.7f, 11.3f);
+                fPath.lineTo(7.7f, 14.3f);
+                fPath.lineTo(10.3f, 14.3f);
+                fPath.lineTo(10.3f, 23.0f);
+                fPath.close();
+                fillPaint.setColor(0xFF1877F2);
+                c.drawPath(fPath, fillPaint);
+                c.restore();
+            } else if ("youtube".equals(brand)) {
+                bgPaint.setShader(null);
+                bgPaint.setColor(0xFFFF0000);
+                c.drawRoundRect(tile, r, r, bgPaint);
+
+                // Solid white rounded play badge with centered red triangle cutout
+                fillPaint.setColor(Color.WHITE);
+                c.drawRoundRect(new RectF(9.8f, 14.2f, 38.2f, 33.8f), 5.6f, 5.6f, fillPaint);
+
+                Path tri = new Path();
+                tri.moveTo(21.2f, 19.6f);
+                tri.lineTo(29.0f, 24.0f);
+                tri.lineTo(21.2f, 28.4f);
+                tri.close();
+                fillPaint.setColor(0xFFFF0000);
+                c.drawPath(tri, fillPaint);
+            } else if ("instagram".equals(brand)) {
+                bgPaint.setShader(new LinearGradient(
+                        0f, 48f, 48f, 0f,
+                        new int[]{0xFFFEDA75, 0xFFFA7E1E, 0xFFD62976, 0xFF962FBF, 0xFF4F5BD5},
+                        new float[]{0f, 0.28f, 0.55f, 0.80f, 1f},
+                        Shader.TileMode.CLAMP));
+                c.drawRoundRect(tile, r, r, bgPaint);
+
+                // White Instagram camera outline + lens ring + flash dot
+                strokePaint.setColor(Color.WHITE);
+                strokePaint.setStrokeWidth(2.65f);
+                c.drawRoundRect(new RectF(12.2f, 12.2f, 35.8f, 35.8f), 6.8f, 6.8f, strokePaint);
+                c.drawCircle(24f, 24f, 5.6f, strokePaint);
+                fillPaint.setColor(Color.WHITE);
+                c.drawCircle(30.6f, 17.4f, 1.55f, fillPaint);
+            }
+            c.restoreToCount(save);
+        }
+
+        @Override public void setAlpha(int alpha) { bgPaint.setAlpha(alpha); fillPaint.setAlpha(alpha); strokePaint.setAlpha(alpha); }
+        @Override public void setColorFilter(ColorFilter cf) { bgPaint.setColorFilter(cf); fillPaint.setColorFilter(cf); strokePaint.setColorFilter(cf); }
+        @Override @SuppressWarnings("deprecation") public int getOpacity() { return PixelFormat.TRANSLUCENT; }
     }
 
     /** Map legacy emoji markers to crisp geometric vector icon names. */
