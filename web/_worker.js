@@ -197,6 +197,8 @@ async function handleAppConfig(request, env) {
     otp_enabled: otpEnabled(env),
     otp_sender: otpSenderEmail(env),
     live_chat_enabled: live.live_chat_enabled === true,
+    support_email: isValidEmailStr(live.support_email) ? live.support_email.trim()
+      : (isValidEmailStr(env && env.SUPPORT_EMAIL) ? env.SUPPORT_EMAIL.trim() : otpSenderEmail(env)),
     your_version: url.searchParams.get('version') || '',
     server_time: new Date().toISOString(),
   });
@@ -218,6 +220,11 @@ async function handleAdminConfigUpdate(request, env) {
   if (typeof body.maintenance === 'boolean') next.maintenance = body.maintenance;
   if (typeof body.ads === 'boolean') next.ads = body.ads;
   if (typeof body.live_chat_enabled === 'boolean') next.live_chat_enabled = body.live_chat_enabled;
+  if (typeof body.support_email === 'string') {
+    const se = body.support_email.trim();
+    if (se && !isValidEmailStr(se)) return json({ error: 'invalid_support_email' }, 400);
+    next.support_email = se;
+  }
   if (typeof body.message === 'string') next.message = body.message.slice(0, 300);
   if (typeof body.latest_version === 'string') next.latest_version = body.latest_version.slice(0, 16);
   if (typeof body.min_version === 'string') next.min_version = body.min_version.slice(0, 16);

@@ -206,7 +206,8 @@ public class MainActivity extends Activity {
     private final List<File> fullTakes = new ArrayList<>();
     private int fullRetakeIndex = -1;
     private int fullTakeCounter = 0;
-    private String supportCategory = "Recording / Mic";
+    private String serverSupportEmail = "support@voiceoverflow.wwxx.uk";
+    private String supportCategory = "Recording & Mic";
     private String supportScreenshotB64 = "";
     private File supportScreenshotFile = null;
     private String supportScreenshotName = "";
@@ -307,6 +308,7 @@ public class MainActivity extends Activity {
     private Button cancelButton, rescueButton, keySetupButton, micCalibButton;
     private Button lineSunoButton;
     private TextView micIconText, micModeLabel, studioHint;
+    private ImageView micIconImg;
     private View micIconCircle;
     private LinearLayout studioMorePanel;
     private long lastWaveUiAt = 0;
@@ -1443,6 +1445,8 @@ public class MainActivity extends Activity {
         if (r.has("live_chat_enabled")) {
             serverLiveChatEnabled = r.optBoolean("live_chat_enabled", false);
         }
+        String supMail = r.optString("support_email", "").trim();
+        if (isValidEmail(supMail)) serverSupportEmail = supMail;
         synchronized (remoteDisabledFeatures) {
             remoteDisabledFeatures.clear();
             JSONArray df = r.optJSONArray("disabled_features");
@@ -2400,8 +2404,8 @@ public class MainActivity extends Activity {
             b.setSoundEffectsEnabled(false);
             ImageView iv = Icons.view(this, t[1], active ? CYAN : MUTED, 20);
             b.addView(iv, new LinearLayout.LayoutParams(dp(20), dp(20)));
-            String tabLbl = Lang.t(t[0]);
-            TextView tv = label(tabLbl, tabLbl.length() > 9 ? 9.5f : 10.5f, active ? CYAN : MUTED, active);
+            String tabLbl = "support".equals(t[0]) ? L("Help", "हेल्प") : Lang.t(t[0]);
+            TextView tv = label(tabLbl, tabLbl.length() > 10 ? 9.5f : 10.5f, active ? CYAN : MUTED, active);
             tv.setSingleLine(true);
             tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
             tv.setGravity(Gravity.CENTER);
@@ -3928,7 +3932,7 @@ public class MainActivity extends Activity {
                 }));
 
         space(l, 14);
-        TextView copy = label("© 2026 Social Whisper · All rights reserved", 12, MUTED, false);
+        TextView copy = label("© 2027 Social Whisper · All rights reserved", 12, MUTED, false);
         copy.setGravity(Gravity.CENTER);
         l.addView(copy);
         space(l, 8);
@@ -4842,9 +4846,8 @@ public class MainActivity extends Activity {
                     : Color.argb(90, 6, 34, 43));
             micIconCircle.setBackground(c);
         }
-        if (micIconText != null) {
-            micIconText.setText("🎙");
-            micIconText.setTextColor(Color.WHITE);
+        if (micIconImg != null) {
+            micIconImg.setImageDrawable(Icons.get(this, "mic", Color.WHITE, 28));
         }
         if (micModeLabel != null) {
             micModeLabel.setText(holdMode() ? L("Hold", "होल्ड") : L("Tap", "टैप"));
@@ -4896,7 +4899,7 @@ public class MainActivity extends Activity {
     }
     private void setMicCheckingVisual() {
         if (micButton != null) micButton.setBackground(pillGradient(true));
-        if (micIconText != null) micIconText.setText("⏳");
+        if (micIconImg != null) micIconImg.setImageDrawable(Icons.get(this, "clock", Color.WHITE, 26));
         if (micModeLabel != null) {
             micModeLabel.setText(L("Check", "जाँच"));
             micModeLabel.setTextColor(Color.WHITE);
@@ -5180,10 +5183,16 @@ public class MainActivity extends Activity {
         pillRow.setOrientation(LinearLayout.HORIZONTAL);
         pillRow.setGravity(Gravity.CENTER_VERTICAL);
         lineSunoButton = new Button(this);
-        lineSunoButton.setText("🔊\n" + Lang.t("line_suno"));
-        lineSunoButton.setTextSize(16);
+        lineSunoButton.setText(L("Listen", "सुनो"));
+        lineSunoButton.setTextSize(13.5f);
         lineSunoButton.setTextColor(Color.WHITE);
         lineSunoButton.setTypeface(sans(true));
+        lineSunoButton.setSingleLine(true);
+        lineSunoButton.setCompoundDrawablesWithIntrinsicBounds(
+                null, Icons.get(this, "volume", Color.WHITE, 22), null, null);
+        lineSunoButton.setCompoundDrawablePadding(dp(4));
+        lineSunoButton.setPadding(dp(10), dp(14), dp(10), dp(12));
+        lineSunoButton.setGravity(Gravity.CENTER);
         GradientDrawable sunoBg = new GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
                 new int[]{PURPLE, PURPLE_DARK});
@@ -5198,7 +5207,7 @@ public class MainActivity extends Activity {
         lineSunoButton.setLongClickable(false);
         lineSunoButton.setElevation(dp(6));
         LinearLayout.LayoutParams sunoLp = new LinearLayout.LayoutParams(
-                0, dp(84), 1f);
+                0, dp(84), 0.95f);
         sunoLp.rightMargin = dp(12);
         lineSunoButton.setLayoutParams(sunoLp);
         attachClickFeedback(lineSunoButton, Lang.t("line_suno"));
@@ -5233,13 +5242,12 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
         iconWrap.addView(micIconCircle);
-        micIconText = labelRaw("🎙", 28, Color.WHITE, true);
-        micIconText.setGravity(Gravity.CENTER);
-        FrameLayout.LayoutParams iconLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT);
-        micIconText.setLayoutParams(iconLp);
-        iconWrap.addView(micIconText);
+        micIconText = null;
+        micIconImg = Icons.view(this, "mic", Color.WHITE, 28);
+        FrameLayout.LayoutParams iconLp = new FrameLayout.LayoutParams(dp(28), dp(28));
+        iconLp.gravity = Gravity.CENTER;
+        micIconImg.setLayoutParams(iconLp);
+        iconWrap.addView(micIconImg);
         micButton.addView(iconWrap);
         // waveform bars inside the pill
         LinearLayout wave = new LinearLayout(this);
@@ -5415,20 +5423,23 @@ public class MainActivity extends Activity {
         pillRow.addView(micWrap);
         card.addView(pillRow);
         // Compact 1-line engine status pill; tap speaks full details.
-        String compactStage = WhisperEar.isReady()
-                ? L("● Offline ear ready · 6s check", "● ऑफ़लाइन कान तैयार · 6s तेज़ जाँच")
-                : WhisperEar.isPreparing()
-                ? L("◌ Warming up ear… " + WhisperEar.preparePercent() + "%",
-                    "◌ कान तैयार हो रहा है… " + WhisperEar.preparePercent() + "%")
-                : L("⚠ Ear offline — tap for info", "⚠ कान ऑफलाइन — जानकारी के लिए दबाओ");
+        final boolean fullStageMode = isFullMultiMode();
+        String compactStage = fullStageMode
+                ? L("● Ready · Unlimited takes · No line limit", "● तैयार · अनलिमिटेड टेक · कोई लिमिट नहीं")
+                : (WhisperEar.isReady()
+                    ? L("● Offline ear ready · 6s check", "● ऑफ़लाइन कान तैयार · 6s तेज़ जाँच")
+                    : WhisperEar.isPreparing()
+                    ? L("◌ Warming up ear… " + WhisperEar.preparePercent() + "%",
+                        "◌ कान तैयार हो रहा है… " + WhisperEar.preparePercent() + "%")
+                    : L("⚠ Ear offline — tap for info", "⚠ कान ऑफलाइन — जानकारी के लिए दबाओ"));
         TextView modelStage = label(compactStage, 12.5f,
-                WhisperEar.isReady() ? Color.parseColor("#34D399")
+                (fullStageMode || WhisperEar.isReady()) ? Color.parseColor("#34D399")
                 : WhisperEar.isPreparing() ? GOLD : Color.parseColor("#FCA5A5"), true);
         modelStage.setGravity(Gravity.CENTER);
         modelStage.setPadding(dp(8), dp(10), dp(8), dp(2));
-        modelStage.setOnClickListener(v -> speakEssential(WhisperEar.stageReport()));
+        if (!fullStageMode) modelStage.setOnClickListener(v -> speakEssential(WhisperEar.stageReport()));
         card.addView(modelStage);
-        if (!WhisperEar.isReady() && (WhisperEar.isPreparing() || WhisperEar.error().isEmpty())) {
+        if (!fullStageMode && !WhisperEar.isReady() && (WhisperEar.isPreparing() || WhisperEar.error().isEmpty())) {
             Runnable[] tick = new Runnable[1];
             tick[0] = () -> {
                 if (!modelStage.isAttachedToWindow()) return;
@@ -5701,16 +5712,26 @@ public class MainActivity extends Activity {
         l.addView(paceLabel);
         space(l, 10);
 
-        // ---- Full Script Mode: unlimited numbered takes + retake replace + Produce Voice Over ----
+        // ---- Full Script Mode: clean pro numbered takes + retake replace + Produce Voice Over ----
         if (isFullMultiMode()) {
+            int ftTotal = fullTakeCount();
             if (fullRetakeIndex >= 0 && fullRetakeIndex < fullTakes.size()) {
                 LinearLayout retBanner = cardBox();
                 GradientDrawable rbBg = rounded(Color.parseColor("#332709"), 14);
                 rbBg.setStroke(dp(1), GOLD);
                 retBanner.setBackground(rbBg);
-                retBanner.addView(label(L("↻ Next recording will REPLACE Take #" + (fullRetakeIndex + 1),
-                        "↻ अगली रिकॉर्डिंग टेक #" + (fullRetakeIndex + 1) + " की जगह सेव होगी"), 14.5f, GOLD, true));
-                Button cancelRet = compactButton("✕ " + L("Cancel Retake", "रीटेक रद्द करो"));
+                LinearLayout rbRow = new LinearLayout(this);
+                rbRow.setOrientation(LinearLayout.HORIZONTAL);
+                rbRow.setGravity(Gravity.CENTER_VERTICAL);
+                rbRow.addView(Icons.view(this, "refresh", GOLD, 18), new LinearLayout.LayoutParams(dp(18), dp(18)));
+                TextView rbTxt = label(L("  Next take will replace Take #" + (fullRetakeIndex + 1),
+                        "  अगली रिकॉर्डिंग टेक #" + (fullRetakeIndex + 1) + " को बदलेगी"), 14f, GOLD, true);
+                rbTxt.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                rbRow.addView(rbTxt);
+                retBanner.addView(rbRow);
+                Button cancelRet = compactButton(L("Cancel Retake", "रीटेक रद्द करो"));
+                cancelRet.setCompoundDrawablesWithIntrinsicBounds(Icons.get(this, "x", TEXT, 14), null, null, null);
+                cancelRet.setCompoundDrawablePadding(dp(6));
                 cancelRet.setOnClickListener(v -> {
                     fullRetakeIndex = -1;
                     refreshInPlace(this::showStudio);
@@ -5719,9 +5740,12 @@ public class MainActivity extends Activity {
                 l.addView(retBanner);
                 space(l, 8);
             }
-            if (!fullTakes.isEmpty()) {
-                Button produceBtn = bigButton("🎙  " + L("Produce Voice Over (" + fullTakeCount() + " takes)",
-                        "फाइनल वॉइस ओवर बनाओ (" + fullTakeCount() + " टेक)"), GREEN, Color.parseColor("#04260F"));
+            if (ftTotal > 0) {
+                String takeWord = ftTotal == 1 ? "Take" : "Takes";
+                Button produceBtn = bigButtonIcon("headphones",
+                        L("Produce Voice Over · " + ftTotal + " " + takeWord,
+                          "फाइनल वॉइस ओवर बनाओ · " + ftTotal + " टेक"),
+                        Color.parseColor("#22C55E"), Color.parseColor("#04260F"));
                 produceBtn.setOnClickListener(v -> {
                     if (recording || checking) return;
                     stopPlayer();
@@ -5733,14 +5757,26 @@ public class MainActivity extends Activity {
                 space(l, 10);
             }
             LinearLayout ftCard = cardBox();
-            ftCard.addView(label(L("Saved Takes (" + fullTakeCount() + ") · Unlimited",
-                    "सेव किए गए टेक (" + fullTakeCount() + ") · कोई लिमिट नहीं"), 15.5f, CYAN, true));
-            ftCard.addView(label(L("Record as many parts as you like. Retake any number to replace it in order, then tap Produce Voice Over.",
-                    "जितने चाहो उतने टेक लो। किसी भी नंबर को रीटेक करके वहीं बदल सकते हो, फिर फाइनल वॉइस ओवर दबाओ।"),
+            LinearLayout ftHead = new LinearLayout(this);
+            ftHead.setOrientation(LinearLayout.HORIZONTAL);
+            ftHead.setGravity(Gravity.CENTER_VERTICAL);
+            TextView ftTitle = label(L("Saved Takes", "सेव किए गए टेक"), 16f, TEXT, true);
+            ftTitle.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            ftHead.addView(ftTitle);
+            TextView ftCount = label(ftTotal + " " + L("saved", "सेव"), 11.5f, CYAN, true);
+            GradientDrawable fcBg = rounded(Color.parseColor("#112C45"), 999);
+            fcBg.setStroke(dp(1), Color.parseColor("#1F5477"));
+            ftCount.setBackground(fcBg);
+            ftCount.setPadding(dp(11), dp(4), dp(11), dp(4));
+            ftHead.addView(ftCount);
+            ftCard.addView(ftHead);
+            space(ftCard, 3);
+            ftCard.addView(label(L("Retake any part in place, then produce final audio.",
+                    "किसी भी टेक को वहीं बदलो, फिर फाइनल वॉइस ओवर बनाओ।"),
                     13f, MUTED, false));
-            space(ftCard, 6);
-            if (fullTakes.isEmpty()) {
-                ftCard.addView(label(L("No takes yet — press the mic above to record Take #1.",
+            space(ftCard, 8);
+            if (ftTotal == 0) {
+                ftCard.addView(label(L("No takes yet — record Take #1 using the mic above.",
                         "अभी कोई टेक नहीं — टेक #1 के लिए ऊपर माइक दबाओ।"), 14f, MUTED, false));
             } else {
                 for (int ti = 0; ti < fullTakes.size(); ti++) {
@@ -5750,25 +5786,74 @@ public class MainActivity extends Activity {
                     boolean armed = (fullRetakeIndex == idx);
                     LinearLayout rowCard = new LinearLayout(this);
                     rowCard.setOrientation(LinearLayout.VERTICAL);
-                    GradientDrawable rcBg = rounded(armed ? Color.parseColor("#2B230A") : CARD2, 12);
+                    GradientDrawable rcBg = rounded(armed ? Color.parseColor("#2B230A") : Color.parseColor("#0D162B"), 14);
                     rcBg.setStroke(dp(1), armed ? GOLD : BORDER);
                     rowCard.setBackground(rcBg);
-                    rowCard.setPadding(dp(12), dp(10), dp(12), dp(10));
+                    rowCard.setPadding(dp(14), dp(12), dp(14), dp(12));
                     LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                     rlp.topMargin = dp(8);
                     rowCard.setLayoutParams(rlp);
+
                     long durMs = AudioUtil.durationMs(tf);
-                    rowCard.addView(labelRaw((armed ? "↻ " : "● ")
-                            + L("Take #" + (idx + 1), "टेक #" + (idx + 1))
-                            + "  ·  " + String.format(Locale.US, "%.1fs", durMs / 1000.0)
-                            + (armed ? L("  (Replacing…)", "  (रीटेक के लिए चुना)") : ""),
-                            15f, armed ? GOLD : TEXT, true));
+                    LinearLayout tHead = new LinearLayout(this);
+                    tHead.setOrientation(LinearLayout.HORIZONTAL);
+                    tHead.setGravity(Gravity.CENTER_VERTICAL);
+                    TextView tNum = labelRaw(L("Take #" + (idx + 1), "टेक #" + (idx + 1)),
+                            15.5f, armed ? GOLD : TEXT, true);
+                    tNum.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                    tHead.addView(tNum);
+                    TextView durPill = labelRaw(String.format(Locale.US, "%.1fs", durMs / 1000.0),
+                            12f, armed ? GOLD : MUTED, true);
+                    GradientDrawable dBg = rounded(armed ? Color.parseColor("#3B2B07") : CARD2, 999);
+                    durPill.setBackground(dBg);
+                    durPill.setPadding(dp(10), dp(3), dp(10), dp(3));
+                    tHead.addView(durPill);
+                    rowCard.addView(tHead);
+
                     LinearLayout btns = new LinearLayout(this);
                     btns.setOrientation(LinearLayout.HORIZONTAL);
-                    Button playT = smallButton("▶ " + L("Play", "सुनो"));
+                    btns.setGravity(Gravity.CENTER_VERTICAL);
+                    LinearLayout.LayoutParams bRowLp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    bRowLp.topMargin = dp(10);
+                    btns.setLayoutParams(bRowLp);
+
+                    Button playT = new Button(this);
+                    playT.setText(L("Play", "सुनो"));
+                    playT.setTextSize(13.5f);
+                    playT.setTextColor(TEXT);
+                    playT.setTypeface(sans(true));
+                    playT.setAllCaps(false);
+                    playT.setSingleLine(true);
+                    playT.setBackground(rippleBordered(CARD2, Color.parseColor("#2A3E6A"), 12));
+                    playT.setCompoundDrawablesWithIntrinsicBounds(Icons.get(this, "play", CYAN, 15), null, null, null);
+                    playT.setCompoundDrawablePadding(dp(6));
+                    playT.setPadding(dp(12), 0, dp(12), 0);
+                    playT.setSoundEffectsEnabled(false);
+                    playT.setStateListAnimator(null);
+                    LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+                    playT.setLayoutParams(plp);
+                    attachClickFeedback(playT, L("Play take " + (idx + 1), "टेक " + (idx + 1) + " सुनो"));
                     playT.setOnClickListener(v -> { if (!recording && !checking) playFile(tf); });
-                    Button retakeT = smallButton("↻ " + L("Retake #" + (idx + 1), "रीटेक #" + (idx + 1)));
+
+                    Button retakeT = new Button(this);
+                    retakeT.setText(L("Retake", "रीटेक"));
+                    retakeT.setTextSize(13.5f);
+                    retakeT.setTextColor(armed ? DARK_ON_CYAN : TEXT);
+                    retakeT.setTypeface(sans(true));
+                    retakeT.setAllCaps(false);
+                    retakeT.setSingleLine(true);
+                    retakeT.setBackground(armed ? ripple(GOLD, 12) : rippleBordered(CARD2, Color.parseColor("#2A3E6A"), 12));
+                    retakeT.setCompoundDrawablesWithIntrinsicBounds(Icons.get(this, "refresh", armed ? DARK_ON_CYAN : GOLD, 15), null, null, null);
+                    retakeT.setCompoundDrawablePadding(dp(6));
+                    retakeT.setPadding(dp(12), 0, dp(12), 0);
+                    retakeT.setSoundEffectsEnabled(false);
+                    retakeT.setStateListAnimator(null);
+                    LinearLayout.LayoutParams retLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+                    retLp.leftMargin = dp(8);
+                    retakeT.setLayoutParams(retLp);
+                    attachClickFeedback(retakeT, L("Retake take " + (idx + 1), "टेक " + (idx + 1) + " रीटेक"));
                     retakeT.setOnClickListener(v -> {
                         if (recording || checking) return;
                         stopPlayer();
@@ -5780,11 +5865,21 @@ public class MainActivity extends Activity {
                         refreshInPlace(this::showStudio);
                         if (screenScroll != null) screenScroll.post(() -> screenScroll.smoothScrollTo(0, 0));
                     });
-                    Button delT = smallButton("🗑");
-                    delT.setLayoutParams(new LinearLayout.LayoutParams(dp(48), ViewGroup.LayoutParams.WRAP_CONTENT));
-                    ((LinearLayout.LayoutParams) delT.getLayoutParams()).setMargins(dp(4), dp(8), 0, 0);
-                    delT.setTextColor(RED);
-                    delT.setOnClickListener(v -> {
+
+                    FrameLayout delWrap = new FrameLayout(this);
+                    LinearLayout.LayoutParams dwLp = new LinearLayout.LayoutParams(dp(42), dp(42));
+                    dwLp.leftMargin = dp(8);
+                    delWrap.setLayoutParams(dwLp);
+                    delWrap.setBackground(rippleBordered(Color.parseColor("#2A1219"), Color.parseColor("#5C2230"), 12));
+                    delWrap.setClickable(true);
+                    delWrap.setFocusable(true);
+                    delWrap.setSoundEffectsEnabled(false);
+                    ImageView delIc = Icons.view(this, "trash", Color.parseColor("#FCA5A5"), 18);
+                    FrameLayout.LayoutParams dicLp = new FrameLayout.LayoutParams(dp(18), dp(18));
+                    dicLp.gravity = Gravity.CENTER;
+                    delWrap.addView(delIc, dicLp);
+                    attachClickFeedback(delWrap, L("Delete take " + (idx + 1), "टेक " + (idx + 1) + " हटाओ"));
+                    delWrap.setOnClickListener(v -> {
                         if (recording || checking) return;
                         confirm(L("Delete Take #" + (idx + 1) + "?", "टेक #" + (idx + 1) + " हटाएँ?"),
                                 L("Remaining takes will stay in order.", "बाकी टेक सही क्रम में रहेंगे।"), () -> {
@@ -5797,9 +5892,10 @@ public class MainActivity extends Activity {
                                     refreshInPlace(this::showStudio);
                                 });
                     });
+
                     btns.addView(playT);
                     btns.addView(retakeT);
-                    btns.addView(delT);
+                    btns.addView(delWrap);
                     rowCard.addView(btns);
                     ftCard.addView(rowCard);
                 }
@@ -9413,154 +9509,242 @@ public class MainActivity extends Activity {
         }
     }
     private void sendSupportEmail(String category, String text, File shotFile) {
+        String toEmail = (serverSupportEmail != null && isValidEmail(serverSupportEmail))
+                ? serverSupportEmail.trim() : "support@voiceoverflow.wwxx.uk";
         String subj = "[Voice Over Flow v" + APP_VERSION + "] " + category;
-        String body = "Feature / Option: " + category
+        String body = "Topic: " + category
                 + "\nApp: Voice Over Flow v" + APP_VERSION + " (vc" + currentVersionCode() + ")"
-                + "\nUser: " + store.sessionEmail()
-                + "\n\nDetails:\n" + text;
+                + "\nFrom: " + store.sessionEmail()
+                + (text.isEmpty() ? "\n\n" : "\n\n" + text);
         try {
             if (shotFile != null && shotFile.exists()) {
                 ShareProvider.registerSharedFile(shotFile.getName(), shotFile);
                 Uri uri = Uri.parse("content://" + getPackageName() + ".share/" + shotFile.getName());
                 Intent send = new Intent(Intent.ACTION_SEND);
                 send.setType("image/jpeg");
-                send.putExtra(Intent.EXTRA_EMAIL, new String[]{"support@voiceoverflow.wwxx.uk"});
+                send.putExtra(Intent.EXTRA_EMAIL, new String[]{toEmail});
                 send.putExtra(Intent.EXTRA_SUBJECT, subj);
                 send.putExtra(Intent.EXTRA_TEXT, body);
                 send.putExtra(Intent.EXTRA_STREAM, uri);
                 send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                startActivity(Intent.createChooser(send, L("Send email with screenshot", "स्क्रीनशॉट के साथ ईमेल भेजो")));
+                startActivity(Intent.createChooser(send, L("Choose Email App", "ईमेल ऐप चुनो")));
             } else {
+                // Opens the user's own email app pre-filled directly to owner support email
                 Intent mail = new Intent(Intent.ACTION_SENDTO);
-                mail.setData(Uri.parse("mailto:support@voiceoverflow.wwxx.uk"));
-                mail.putExtra(Intent.EXTRA_EMAIL, new String[]{"support@voiceoverflow.wwxx.uk"});
+                mail.setData(Uri.parse("mailto:" + Uri.encode(toEmail, "@._+-")
+                        + "?subject=" + Uri.encode(subj)
+                        + "&body=" + Uri.encode(body)));
+                mail.putExtra(Intent.EXTRA_EMAIL, new String[]{toEmail});
                 mail.putExtra(Intent.EXTRA_SUBJECT, subj);
                 mail.putExtra(Intent.EXTRA_TEXT, body);
-                startActivity(Intent.createChooser(mail, L("Send email", "ईमेल भेजो")));
+                startActivity(Intent.createChooser(mail, L("Choose Email App", "ईमेल ऐप चुनो")));
             }
         } catch (Exception e) {
-            toast(L("No email app found — send feedback in-app or write to support@voiceoverflow.wwxx.uk",
-                    "ईमेल ऐप नहीं मिला — यहीं फीडबैक भेजो या support@voiceoverflow.wwxx.uk पर मेल करो।"));
+            toast(L("No email app found — send feedback here or mail " + toEmail,
+                    "ईमेल ऐप नहीं मिला — यहीं फीडबैक भेजो या " + toEmail + " पर मेल करो।"));
         }
     }
     private String supportDraftText = "";
     private void showSupport() {
         currentTab = "support";
         LinearLayout l = column();
-        l.addView(label("🛟 " + Lang.t("support"), 24, TEXT, true));
-        space(l, 4);
-        l.addView(label(L("Get help, report a bug with screenshot, or email our team.",
-                "मदद लो, स्क्रीनशॉट के साथ दिक्कत बताओ, या सीधे ईमेल करो।"), 14.5f, MUTED, false));
-        space(l, 10);
 
-        // 1. Live Chat card (Coming Soon — disabled until Owner turns live_chat_enabled ON)
-        LinearLayout liveCard = cardBox();
-        LinearLayout liveHead = new LinearLayout(this);
-        liveHead.setOrientation(LinearLayout.HORIZONTAL);
-        liveHead.setGravity(Gravity.CENTER_VERTICAL);
-        TextView liveTitle = label("💬 " + L("Live Chat", "लाइव चैट"), 16.5f, TEXT, true);
-        liveTitle.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        liveHead.addView(liveTitle);
-        TextView csBadge = label(serverLiveChatEnabled ? L("LIVE", "चालू") : L("COMING SOON", "जल्द आ रहा है"),
-                11f, serverLiveChatEnabled ? GREEN : GOLD, true);
+        // Clean header with vector shield badge
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        View hBadge = Icons.badge(this, "shield", CYAN, Color.parseColor("#112C45"), 44, 22);
+        LinearLayout.LayoutParams hbLp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        hbLp.rightMargin = dp(12);
+        hBadge.setLayoutParams(hbLp);
+        head.addView(hBadge);
+        LinearLayout hTxt = new LinearLayout(this);
+        hTxt.setOrientation(LinearLayout.VERTICAL);
+        hTxt.addView(label(Lang.t("support"), 23, TEXT, true));
+        hTxt.addView(label(L("Get help, report an issue, or email us.",
+                "मदद लो, दिक्कत बताओ या सीधे ईमेल भेजो।"), 13f, MUTED, false));
+        head.addView(hTxt);
+        l.addView(head);
+        space(l, 14);
+
+        // 1. Compact single-row Live Chat item (Coming Soon, zero duplicate text)
+        LinearLayout liveRow = new LinearLayout(this);
+        liveRow.setOrientation(LinearLayout.HORIZONTAL);
+        liveRow.setGravity(Gravity.CENTER_VERTICAL);
+        liveRow.setBackground(rippleBordered(CARD, BORDER, 16));
+        liveRow.setPadding(dp(14), dp(13), dp(14), dp(13));
+        liveRow.setAlpha(0.78f);
+        liveRow.setEnabled(false);
+        View chatIc = Icons.badge(this, "chat", MUTED, Color.parseColor("#1B2848"), 38, 19);
+        LinearLayout.LayoutParams ciLp = new LinearLayout.LayoutParams(dp(38), dp(38));
+        ciLp.rightMargin = dp(12);
+        chatIc.setLayoutParams(ciLp);
+        liveRow.addView(chatIc);
+        LinearLayout chatTxt = new LinearLayout(this);
+        chatTxt.setOrientation(LinearLayout.VERTICAL);
+        chatTxt.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        chatTxt.addView(label(L("Live Chat", "लाइव चैट"), 15.5f, TEXT, true));
+        chatTxt.addView(label(L("Instant chat support", "सीधे चैट सपोर्ट"), 12.5f, MUTED, false));
+        liveRow.addView(chatTxt);
+        TextView csPill = label(serverLiveChatEnabled ? L("LIVE", "चालू") : L("COMING SOON", "जल्द"),
+                10.5f, serverLiveChatEnabled ? GREEN : GOLD, true);
         GradientDrawable csBg = rounded(serverLiveChatEnabled ? Color.parseColor("#0B3A2C") : Color.parseColor("#332709"), 999);
         csBg.setStroke(dp(1), serverLiveChatEnabled ? Color.parseColor("#145E47") : Color.parseColor("#6B4D0C"));
-        csBadge.setBackground(csBg);
-        csBadge.setPadding(dp(10), dp(4), dp(10), dp(4));
-        liveHead.addView(csBadge);
-        liveCard.addView(liveHead);
-        liveCard.addView(label(serverLiveChatEnabled
-                ? L("Real-time chat is enabled.", "लाइव चैट अभी चालू है।")
-                : L("Direct live chat will open soon. Use Report / Feedback or Email below right now.",
-                    "लाइव चैट जल्द चालू होगी। अभी नीचे फीडबैक या ईमेल का इस्तेमाल करो।"), 13.5f, MUTED, false));
-        Button liveBtn = bigButton(serverLiveChatEnabled
-                ? "💬 " + L("Open Live Chat", "लाइव चैट खोलो")
-                : "💬 " + L("Live Chat (Coming Soon)", "लाइव चैट (जल्द आ रहा है)"),
-                CARD2, serverLiveChatEnabled ? CYAN : MUTED);
-        liveBtn.setEnabled(false); // stays disabled until live chat backend is launched
-        liveBtn.setAlpha(0.6f);
-        liveCard.addView(liveBtn);
-        l.addView(liveCard);
-        space(l, 10);
+        csPill.setBackground(csBg);
+        csPill.setPadding(dp(10), dp(4), dp(10), dp(4));
+        liveRow.addView(csPill);
+        l.addView(liveRow);
+        space(l, 14);
 
-        // 2. Report a Problem / Feedback Card (Category + Description + Screenshot + Feedback OR Email)
-        LinearLayout fbCard = cardBox();
-        fbCard.addView(label("🐞 " + L("Report a Problem / Send Feedback", "दिक्कत बताओ / फीडबैक भेजो"), 16.5f, TEXT, true));
-        space(fbCard, 4);
-        fbCard.addView(label(L("Which option has the issue?", "किस ऑप्शन में दिक्कत आ रही है?"), 13.5f, CYAN, true));
-        String[] cats = {
-            "Recording / Mic", "Script / Full Script",
-            "Line Check / Accuracy", "Final Audio / Enhance",
-            "Login / OTP", "Updates / Settings",
+        // 2. Clean Send Feedback Card (Dropdown topic + Description + Screenshot + Feedback / Email)
+        final String[] cats = {
+            "Recording & Mic", "Full Script & Long Video",
+            "Line Check & Accuracy", "Final Audio & Enhance",
+            "Login & OTP", "Updates & Settings",
             "Other"
         };
-        String[] catHi = {
-            "रिकॉर्डिंग / माइक", "स्क्रिप्ट / फुल स्क्रिप्ट",
-            "लाइन जाँच / एक्यूरेसी", "फाइनल ऑडियो / सफ़ाई",
-            "लॉगिन / OTP", "अपडेट / सेटिंग",
+        final String[] catHi = {
+            "रिकॉर्डिंग और माइक", "फुल स्क्रिप्ट और लॉन्ग वीडियो",
+            "लाइन जाँच और एक्यूरेसी", "फाइनल ऑडियो और सफ़ाई",
+            "लॉगिन और OTP", "अपडेट और सेटिंग",
             "अन्य"
         };
-        final EditText input = inputField(L("Describe what happened…", "बताओ क्या दिक्कत आ रही है…"), false, true);
+        int selIdx = 0;
+        for (int i = 0; i < cats.length; i++) if (cats[i].equals(supportCategory)) selIdx = i;
+        final String activeCatLabel = L(cats[selIdx], catHi[selIdx]);
+
+        LinearLayout fbCard = cardBox();
+        fbCard.setPadding(dp(16), dp(16), dp(16), dp(16));
+        fbCard.addView(label(L("Send Feedback", "फीडबैक भेजें"), 17f, TEXT, true));
+        fbCard.addView(label(L("Choose a topic, describe the issue, and attach a screenshot if helpful.",
+                "विषय चुनें, दिक्कत लिखें और चाहें तो स्क्रीनशॉट जोड़ें।"), 12.5f, MUTED, false));
+        space(fbCard, 12);
+
+        final EditText input = inputField(L("Tell us what happened…", "लिखकर बताएं क्या हुआ…"), false, true);
         input.setMinLines(3);
         input.setText(supportDraftText);
-        for (int i = 0; i < cats.length; i += 2) {
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            rlp.topMargin = dp(6);
-            row.setLayoutParams(rlp);
-            for (int j = i; j < Math.min(cats.length, i + 2); j++) {
-                final String cKey = cats[j];
-                final String cDisp = L(cats[j], catHi[j]);
-                boolean sel = cKey.equals(supportCategory);
-                Button cb = compactButton((sel ? "● " : "○ ") + cDisp);
-                cb.setTextColor(sel ? DARK_ON_CYAN : TEXT);
-                GradientDrawable cbg = rounded(sel ? CYAN : CARD2, 10);
-                cbg.setStroke(dp(1), sel ? CYAN : BORDER);
-                cb.setBackground(cbg);
-                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                if (j == i + 1) clp.leftMargin = dp(6);
-                cb.setLayoutParams(clp);
-                cb.setOnClickListener(v -> {
-                    supportDraftText = input.getText().toString();
-                    supportCategory = cKey;
-                    playToggleSfx(true);
-                    refreshInPlace(this::showSupport);
-                });
-                row.addView(cb);
-            }
-            fbCard.addView(row);
-        }
-        space(fbCard, 6);
+
+        // Clean single-row Topic Dropdown (zero truncated chips!)
+        fbCard.addView(label(L("TOPIC", "विषय"), 11f, CYAN, true));
+        space(fbCard, 5);
+        LinearLayout topicRow = new LinearLayout(this);
+        topicRow.setOrientation(LinearLayout.HORIZONTAL);
+        topicRow.setGravity(Gravity.CENTER_VERTICAL);
+        topicRow.setBackground(rippleBordered(Color.parseColor("#0D162B"), BORDER, 12));
+        topicRow.setPadding(dp(14), dp(13), dp(12), dp(13));
+        topicRow.setClickable(true);
+        topicRow.setFocusable(true);
+        topicRow.setSoundEffectsEnabled(false);
+        TextView topicVal = label(activeCatLabel, 14.5f, TEXT, true);
+        topicVal.setSingleLine(true);
+        topicVal.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        topicVal.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        topicRow.addView(topicVal);
+        topicRow.addView(Icons.view(this, "chevron_down", MUTED, 18), new LinearLayout.LayoutParams(dp(18), dp(18)));
+        attachClickFeedback(topicRow, L("Choose topic", "विषय चुनें"));
+        final int curSelIdx = selIdx;
+        topicRow.setOnClickListener(v -> {
+            supportDraftText = input.getText().toString();
+            String[] disp = new String[cats.length];
+            for (int i = 0; i < cats.length; i++) disp[i] = L(cats[i], catHi[i]);
+            new AlertDialog.Builder(this)
+                    .setTitle(L("Select Topic", "विषय चुनें"))
+                    .setSingleChoiceItems(disp, curSelIdx, (d, which) -> {
+                        supportCategory = cats[which];
+                        playToggleSfx(true);
+                        d.dismiss();
+                        refreshInPlace(this::showSupport);
+                    })
+                    .setNegativeButton(L("Cancel", "रद्द"), null)
+                    .show();
+        });
+        fbCard.addView(topicRow);
+
+        space(fbCard, 8);
+        fbCard.addView(label(L("MESSAGE", "मैसेज"), 11f, CYAN, true));
         fbCard.addView(input);
 
-        // Screenshot attach / preview
-        space(fbCard, 6);
+        // Clean screenshot attach / preview row
+        space(fbCard, 10);
         if (!supportScreenshotB64.isEmpty()) {
-            fbCard.addView(labelRaw("📎 " + supportScreenshotName, 13f, GREEN, true));
-            addScreenshotPreview(fbCard, supportScreenshotB64);
-            Button rmShot = compactButton("🗑 " + L("Remove screenshot", "स्क्रीनशॉट हटाओ"));
-            rmShot.setOnClickListener(v -> {
+            LinearLayout shotBox = new LinearLayout(this);
+            shotBox.setOrientation(LinearLayout.VERTICAL);
+            GradientDrawable sbBg = rounded(Color.parseColor("#0D162B"), 12);
+            sbBg.setStroke(dp(1), Color.parseColor("#145E47"));
+            shotBox.setBackground(sbBg);
+            shotBox.setPadding(dp(12), dp(10), dp(12), dp(10));
+            LinearLayout sbTop = new LinearLayout(this);
+            sbTop.setOrientation(LinearLayout.HORIZONTAL);
+            sbTop.setGravity(Gravity.CENTER_VERTICAL);
+            sbTop.addView(Icons.view(this, "image", GREEN, 16), new LinearLayout.LayoutParams(dp(16), dp(16)));
+            TextView sn = labelRaw("  " + supportScreenshotName, 12.5f, GREEN, true);
+            sn.setSingleLine(true);
+            sn.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+            sn.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            sbTop.addView(sn);
+            FrameLayout rmIc = new FrameLayout(this);
+            rmIc.setLayoutParams(new LinearLayout.LayoutParams(dp(30), dp(30)));
+            rmIc.setBackground(ripple(Color.parseColor("#2A1219"), 999));
+            rmIc.setClickable(true);
+            rmIc.setSoundEffectsEnabled(false);
+            ImageView xIv = Icons.view(this, "x", Color.parseColor("#FCA5A5"), 15);
+            FrameLayout.LayoutParams xLp = new FrameLayout.LayoutParams(dp(15), dp(15));
+            xLp.gravity = Gravity.CENTER;
+            rmIc.addView(xIv, xLp);
+            attachClickFeedback(rmIc, L("Remove screenshot", "स्क्रीनशॉट हटाओ"));
+            rmIc.setOnClickListener(v -> {
                 supportDraftText = input.getText().toString();
                 supportScreenshotB64 = "";
                 supportScreenshotName = "";
                 supportScreenshotFile = null;
                 refreshInPlace(this::showSupport);
             });
-            fbCard.addView(rmShot);
+            sbTop.addView(rmIc);
+            shotBox.addView(sbTop);
+            addScreenshotPreview(shotBox, supportScreenshotB64);
+            fbCard.addView(shotBox);
         } else {
-            Button attachShot = compactButton("🖼 " + L("Attach Screenshot (optional)", "स्क्रीनशॉट जोड़ो (वैकल्पिक)"));
-            attachShot.setOnClickListener(v -> {
+            LinearLayout attachRow = new LinearLayout(this);
+            attachRow.setOrientation(LinearLayout.HORIZONTAL);
+            attachRow.setGravity(Gravity.CENTER_VERTICAL);
+            attachRow.setBackground(rippleBordered(Color.parseColor("#0D162B"), BORDER, 12));
+            attachRow.setPadding(dp(14), dp(12), dp(14), dp(12));
+            attachRow.setClickable(true);
+            attachRow.setFocusable(true);
+            attachRow.setSoundEffectsEnabled(false);
+            attachRow.addView(Icons.view(this, "image", CYAN, 18), new LinearLayout.LayoutParams(dp(18), dp(18)));
+            TextView atTxt = label("  " + L("Attach Screenshot", "स्क्रीनशॉट जोड़ें"), 14f, TEXT, true);
+            atTxt.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            attachRow.addView(atTxt);
+            attachRow.addView(label(L("Optional", "वैकल्पिक"), 11.5f, MUTED, false));
+            attachClickFeedback(attachRow, L("Attach screenshot", "स्क्रीनशॉट जोड़ें"));
+            attachRow.setOnClickListener(v -> {
                 supportDraftText = input.getText().toString();
                 pickSupportScreenshot();
             });
-            fbCard.addView(attachShot);
+            fbCard.addView(attachRow);
         }
 
-        space(fbCard, 8);
+        space(fbCard, 12);
         String me = store.sessionEmail();
-        Button sendFb = bigButton("➤  " + L("Send Feedback", "फीडबैक भेजो"), CYAN, DARK_ON_CYAN);
+        LinearLayout actionRow = new LinearLayout(this);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        Button sendFb = new Button(this);
+        sendFb.setText(L("Send Feedback", "फीडबैक भेजें"));
+        sendFb.setTextSize(14f);
+        sendFb.setTextColor(DARK_ON_CYAN);
+        sendFb.setTypeface(sans(true));
+        sendFb.setAllCaps(false);
+        sendFb.setSingleLine(true);
+        sendFb.setBackground(ripple(CYAN, 14));
+        sendFb.setCompoundDrawablesWithIntrinsicBounds(Icons.get(this, "send", DARK_ON_CYAN, 16), null, null, null);
+        sendFb.setCompoundDrawablePadding(dp(7));
+        sendFb.setPadding(dp(12), 0, dp(12), 0);
+        sendFb.setSoundEffectsEnabled(false);
+        sendFb.setStateListAnimator(null);
+        sendFb.setLayoutParams(new LinearLayout.LayoutParams(0, dp(48), 1f));
+        attachClickFeedback(sendFb, L("Send feedback", "फीडबैक भेजें"));
         sendFb.setOnClickListener(v -> {
             String text = input.getText().toString().trim();
             if (text.isEmpty()) {
@@ -9582,25 +9766,47 @@ public class MainActivity extends Activity {
             toast(L("Feedback sent ✓", "फीडबैक भेज दिया ✓"));
             refreshInPlace(this::showSupport);
         });
-        fbCard.addView(sendFb);
 
-        Button sendMail = bigButton("✉  " + L("Send via Email", "ईमेल से भेजो"), CARD2, TEXT);
+        Button sendMail = new Button(this);
+        sendMail.setText(L("Send Email", "ईमेल भेजें"));
+        sendMail.setTextSize(14f);
+        sendMail.setTextColor(TEXT);
+        sendMail.setTypeface(sans(true));
+        sendMail.setAllCaps(false);
+        sendMail.setSingleLine(true);
+        sendMail.setBackground(rippleBordered(CARD2, Color.parseColor("#2A3E6A"), 14));
+        sendMail.setCompoundDrawablesWithIntrinsicBounds(Icons.get(this, "mail", CYAN, 16), null, null, null);
+        sendMail.setCompoundDrawablePadding(dp(7));
+        sendMail.setPadding(dp(12), 0, dp(12), 0);
+        sendMail.setSoundEffectsEnabled(false);
+        sendMail.setStateListAnimator(null);
+        LinearLayout.LayoutParams smLp = new LinearLayout.LayoutParams(0, dp(48), 1f);
+        smLp.leftMargin = dp(8);
+        sendMail.setLayoutParams(smLp);
+        attachClickFeedback(sendMail, L("Send email", "ईमेल भेजें"));
         sendMail.setOnClickListener(v -> {
             String text = input.getText().toString().trim();
-            if (text.isEmpty()) {
-                toast(L("Describe the problem first.", "पहले दिक्कत लिखो।"));
-                return;
-            }
             sendSupportEmail(supportCategory, text, supportScreenshotFile);
         });
-        fbCard.addView(sendMail);
+
+        actionRow.addView(sendFb);
+        actionRow.addView(sendMail);
+        fbCard.addView(actionRow);
+
+        space(fbCard, 8);
+        TextView mailNote = labelRaw(L("Send Email opens your mail app → ", "ईमेल भेजें आपका मेल ऐप खोलेगा → ")
+                + serverSupportEmail, 11.5f, MUTED, false);
+        mailNote.setGravity(Gravity.CENTER);
+        fbCard.addView(mailNote);
+
         l.addView(fbCard);
-        space(l, 10);
+        space(l, 12);
 
         // 3. Past feedback & Team replies
         JSONArray msgs = store.mySupportMessages();
         if (msgs.length() > 0) {
-            l.addView(label(L("Your Messages & Replies", "तुम्हारे मैसेज और जवाब"), 15f, CYAN, true));
+            l.addView(label(L("YOUR MESSAGES", "आपके मैसेज"), 11.5f, CYAN, true));
+            space(l, 4);
             for (int i = msgs.length() - 1; i >= 0; i--) {
                 JSONObject o = msgs.optJSONObject(i);
                 if (o == null) continue;
@@ -9608,18 +9814,29 @@ public class MainActivity extends Activity {
                 LinearLayout c = cardBox();
                 c.setBackground(rounded(team ? CARD2 : CARD, 14));
                 String cat = o.optString("category", "");
-                c.addView(labelRaw((team ? "🛟 Help Center Team" : "👤 " + o.optString("from"))
-                        + (!cat.isEmpty() ? "  ·  " + cat : ""), 13f, CYAN, true));
-                c.addView(labelRaw(o.optString("text"), 15.5f, TEXT, false));
+                LinearLayout mh = new LinearLayout(this);
+                mh.setOrientation(LinearLayout.HORIZONTAL);
+                mh.setGravity(Gravity.CENTER_VERTICAL);
+                mh.addView(Icons.view(this, team ? "shield" : "user", CYAN, 15), new LinearLayout.LayoutParams(dp(15), dp(15)));
+                TextView fromTv = labelRaw("  " + (team ? L("Help Center", "हेल्प सेंटर") : o.optString("from"))
+                        + (!cat.isEmpty() ? " · " + cat : ""), 12.5f, CYAN, true);
+                fromTv.setSingleLine(true);
+                fromTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                mh.addView(fromTv);
+                c.addView(mh);
+                space(c, 4);
+                c.addView(labelRaw(o.optString("text"), 14.5f, TEXT, false));
                 String shot = o.optString("screenshot_b64", "");
                 if (!shot.isEmpty()) addScreenshotPreview(c, shot);
-                Button hear = compactButton("🔊 " + L("Listen", "सुनो"));
+                Button hear = compactButton(L("Listen", "सुनो"));
+                hear.setCompoundDrawablesWithIntrinsicBounds(Icons.get(this, "volume", CYAN, 14), null, null, null);
+                hear.setCompoundDrawablePadding(dp(6));
                 hear.setOnClickListener(v -> speakRaw(o.optString("text")));
                 c.addView(hear);
                 l.addView(c);
             }
         }
-        Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
+        Button back = bigButtonIcon("arrow_left", Lang.t("back"), CARD, TEXT);
         back.setOnClickListener(v -> showHome());
         l.addView(back);
         setScreen(l, true);

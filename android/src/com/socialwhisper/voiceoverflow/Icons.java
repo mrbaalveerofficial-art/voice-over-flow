@@ -433,6 +433,29 @@ public final class Icons {
                     c.drawLine(10f, 10.5f, 10f, 16.5f, p);
                     c.drawLine(14f, 10.5f, 14f, 16.5f, p);
                     break;
+                case "chevron_down":
+                    path.moveTo(6.5f, 9.5f); path.lineTo(12f, 15f); path.lineTo(17.5f, 9.5f);
+                    c.drawPath(path, p);
+                    break;
+                case "send":
+                    path.moveTo(21f, 3.5f); path.lineTo(10.5f, 13.5f);
+                    c.drawPath(path, p);
+                    path.reset();
+                    path.moveTo(21f, 3.5f); path.lineTo(14.5f, 20.5f);
+                    path.lineTo(10.5f, 13.5f); path.lineTo(3.5f, 9.5f); path.close();
+                    c.drawPath(path, p);
+                    break;
+                case "image":
+                    c.drawRoundRect(new RectF(3.5f, 4.5f, 20.5f, 19.5f), 2.2f, 2.2f, p);
+                    c.drawCircle(8.5f, 9.5f, 1.6f, fill);
+                    path.moveTo(4f, 17.5f); path.lineTo(9.5f, 12.5f);
+                    path.lineTo(14f, 16.5f); path.lineTo(16.8f, 13.8f); path.lineTo(20f, 17.5f);
+                    c.drawPath(path, p);
+                    break;
+                case "x":
+                    c.drawLine(6.5f, 6.5f, 17.5f, 17.5f, p);
+                    c.drawLine(17.5f, 6.5f, 6.5f, 17.5f, p);
+                    break;
                 default:
                     c.drawCircle(12f, 12f, 6.5f, p);
                     break;
