@@ -17,6 +17,7 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -43,6 +44,8 @@ import android.net.Uri;
 import android.content.res.AssetFileDescriptor;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
@@ -99,7 +102,7 @@ import java.util.Set;
 /**
  * Voice Over Flow v1.0 — proper native app, full feature set.
  * No WebView. No text selection/copy anywhere except editable inputs.
- * No vibration. Server features labelled honestly where they need his server.
+ * Vibration strictly on wrong Owner PIN only. Server features labelled honestly.
  */
 public class MainActivity extends Activity {
 
@@ -125,6 +128,11 @@ public class MainActivity extends Activity {
     static final String OTP_SEND_ENDPOINT = "https://voiceoverflow.pages.dev/api/otp/send";
     static final String OTP_VERIFY_ENDPOINT = "https://voiceoverflow.pages.dev/api/otp/verify";
     static final String OTP_VERIFY_TOKEN_ENDPOINT = "https://voiceoverflow.pages.dev/api/otp/verify-token";
+    static final String ENTITLEMENT_ENDPOINT = "https://voiceoverflow.pages.dev/api/entitlement";
+    static final String ENTITLEMENT_VERIFY_ENDPOINT = "https://voiceoverflow.pages.dev/api/entitlement/verify";
+    static final String ADMIN_AUDIT_ENDPOINT = "https://voiceoverflow.pages.dev/api/admin/audit";
+    static final String OWNER_PIN_RESET_SEND_ENDPOINT = "https://voiceoverflow.pages.dev/api/owner/pin-reset/send";
+    static final String OWNER_PIN_RESET_VERIFY_ENDPOINT = "https://voiceoverflow.pages.dev/api/owner/pin-reset/verify";
     // Founder real release signing cert (public SHA-256 hash) for tamper self-check.
     static final String EXPECTED_CERT_SHA256 =
             "aa58c9914f2b850118d29b60466b29cbcd64cec5bff3afcf085c17650580b56e";
@@ -187,7 +195,7 @@ public class MainActivity extends Activity {
     private File pendingInstallApk = null;
     private boolean verCfgBusy = false;
     private String verCfgStatus = "";
-    private int verCfgLatest = 39;
+    private int verCfgLatest = 42;
     private int verCfgMin = 1;
     private String verCfgMsgHi = "";
     private String verCfgMsgEn = "";
@@ -197,6 +205,18 @@ public class MainActivity extends Activity {
     private volatile boolean serverOtpEnabled = false;
     private volatile String serverOtpSender = "support@voiceoverflow.wwxx.uk";
     private volatile boolean otpBusy = false;
+    private final List<JSONObject> staffRolesCache = new ArrayList<>();
+    private String staffEditorEmail = "";
+    private String staffEditorRole = "manager";
+    private final Set<String> staffEditorPerms = new HashSet<>(Arrays.asList("support_reply", "premium_grant"));
+    private int staffEditorMaxMonths = 12;
+    private String serverAuditStatus = "";
+    private final List<JSONObject> serverAuditCache = new ArrayList<>();
+    private volatile boolean entFetchBusy = false;
+    private volatile boolean ownerPinResetBusy = false;
+    private String ownerPinResetStatus = "";
+    private boolean ownerPinOtpSent = false;
+    private String ownerPinResetToken = "";
     private View drawerScrim = null;
     private View drawerPanel = null;
     private Runnable backAction = null;
@@ -758,6 +778,109 @@ public class MainActivity extends Activity {
             if (c != null) c.disconnect();
         }
     }
+    private void applyStaffListResponse(JSONObject r) {
+        if (r == null) return;
+        JSONArray staffArr = r.optJSONArray("staff");
+        List<JSONObject> parsedStaff = new ArrayList<>();
+        List<String> syncedEmails = new ArrayList<>();
+        if (staffArr != null) {
+            for (int i = 0; i < staffArr.length(); i++) {
+                JSONObject o = staffArr.optJSONObject(i);
+                if (o == null) continue;
+                String em = o.optString("email", "").trim().toLowerCase(Locale.ROOT);
+                if (em.isEmpty()) continue;
+                parsedStaff.add(o);
+                syncedEmails.add(em);
+            }
+        } else {
+            JSONArray arr = r.optJSONArray("managers");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    String em = arr.optString(i, "").trim().toLowerCase(Locale.ROOT);
+                    if (em.isEmpty()) continue;
+                    syncedEmails.add(em);
+                    try {
+                        JSONObject o = new JSONObject();
+                        o.put("email", em);
+                        o.put("role", "manager");
+                        o.put("permissions", new JSONArray(Arrays.asList("support_reply", "premium_grant")));
+                        o.put("max_premium_months", 12);
+                        parsedStaff.add(o);
+                    } catch (Exception ignored) {}
+                }
+            }
+        }
+        synchronized (staffRolesCache) {
+            staffRolesCache.clear();
+            staffRolesCache.addAll(parsedStaff);
+        }
+        store.replaceManagers(syncedEmails);
+    }
+    private void fetchEntitlementToken(boolean notifyIfChanged, Runnable onDone) {
+        final String curEmail = store.sessionEmail();
+        if (curEmail.isEmpty()) {
+            if (onDone != null) ui.post(onDone);
+            return;
+        }
+        final String tok = hasValidGoogleToken() ? googleAccessToken() : "";
+        if (tok.isEmpty()) {
+            fetchManagerStatus(notifyIfChanged, onDone);
+            return;
+        }
+        if (entFetchBusy) {
+            if (onDone != null) ui.post(onDone);
+            return;
+        }
+        entFetchBusy = true;
+        final String wasRole = store.serverRole();
+        new Thread(() -> {
+            boolean fellBack = false;
+            try {
+                JSONObject req = new JSONObject();
+                req.put("install_id", installId());
+                req.put("version", APP_VERSION);
+                signRequest(req, "entitlement");
+                JSONObject r = httpJsonWithAuth(ENTITLEMENT_ENDPOINT, "POST", req.toString(), tok);
+                int code = r.optInt("_http_status", 0);
+                if (code == 200 && r.optBoolean("ok", false) && r.optBoolean("verified", false)) {
+                    String role = r.optString("role", "user");
+                    JSONArray pa = r.optJSONArray("permissions");
+                    List<String> perms = new ArrayList<>();
+                    if (pa != null) {
+                        for (int i = 0; i < pa.length(); i++) {
+                            String ps = pa.optString(i, "").trim();
+                            if (!ps.isEmpty()) perms.add(ps);
+                        }
+                    }
+                    int maxMo = r.optInt("max_premium_months", 0);
+                    boolean prem = r.optBoolean("premium", false);
+                    long premUntil = r.optLong("premium_until", 0L);
+                    String entTok = r.optString("entitlement_token", "");
+                    long entExp = r.optLong("entitlement_exp_ms", System.currentTimeMillis() + 300000L);
+                    store.setServerEntitlement(curEmail, role, perms, maxMo, prem, premUntil, entTok, entExp);
+                    if (notifyIfChanged && !role.equals(wasRole)) {
+                        ui.post(() -> toast("admin".equals(role)
+                                ? L("Admin access activated!", "एडमिन एक्सेस चालू हो गया!")
+                                : ("manager".equals(role)
+                                    ? L("Manager access activated!", "मैनेजर एक्सेस चालू हो गया!")
+                                    : L("Staff access updated.", "स्टाफ एक्सेस अपडेट हो गया।"))));
+                    }
+                } else if (code == 401) {
+                    clearGoogleToken();
+                } else if (code == 404 || code == 405) {
+                    fellBack = true;
+                }
+            } catch (Exception ignored) {
+            } finally {
+                entFetchBusy = false;
+            }
+            if (fellBack) {
+                fetchManagerStatus(notifyIfChanged, onDone);
+            } else if (onDone != null) {
+                ui.post(onDone);
+            }
+        }).start();
+    }
     private void fetchManagerStatus(boolean notifyIfChanged, Runnable onDone) {
         final String curEmail = store.sessionEmail();
         if (curEmail.isEmpty()) {
@@ -778,14 +901,31 @@ public class MainActivity extends Activity {
                     boolean verified = r.optBoolean("verified", false);
                     if (verified) {
                         boolean isMgr = r.optBoolean("is_manager", false);
-                        store.setServerManager(curEmail, isMgr);
+                        if (r.has("role")) {
+                            String role = r.optString("role", isMgr ? "manager" : "user");
+                            JSONArray pa = r.optJSONArray("permissions");
+                            List<String> perms = new ArrayList<>();
+                            if (pa != null) {
+                                for (int i = 0; i < pa.length(); i++) {
+                                    String ps = pa.optString(i, "").trim();
+                                    if (!ps.isEmpty()) perms.add(ps);
+                                }
+                            }
+                            int maxMo = r.optInt("max_premium_months", isMgr ? 12 : 0);
+                            store.setServerEntitlement(curEmail, role, perms, maxMo,
+                                    prefs.getBoolean("server_premium", false),
+                                    prefs.getLong("server_ent_premium_until", 0L),
+                                    store.serverEntitlementToken(),
+                                    store.serverEntitlementExpMs());
+                        } else {
+                            store.setServerManager(curEmail, isMgr);
+                        }
                         if (notifyIfChanged && isMgr != wasMgr) {
                             ui.post(() -> toast(isMgr
                                     ? L("Manager access activated!", "मैनेजर एक्सेस चालू हो गया!")
                                     : L("Manager access removed.", "मैनेजर एक्सेस हटा दिया गया।")));
                         }
                     } else if (!tok.isEmpty()) {
-                        // Google token rejected/expired; clear expired token
                         clearGoogleToken();
                     }
                 }
@@ -810,14 +950,14 @@ public class MainActivity extends Activity {
                     prefs.edit().putBoolean("server_premium", r.optBoolean("premium", false)).apply();
                 }
             } catch (Exception ignored) {}
-            fetchManagerStatus(true, onDone);
+            fetchEntitlementToken(true, onDone);
         }).start();
     }
     private void syncManagersFromServer(Runnable onDone) {
         if (managersSyncBusy) return;
         if (!hasValidGoogleToken()) {
-            managersSyncStatus = L("Sign in with Google as Owner to sync across phones.",
-                    "सभी फोन पर सिंक करने के लिए ओनर ईमेल से Google साइन-इन करो।");
+            managersSyncStatus = L("Sign in with Google to sync team across phones.",
+                    "सभी फोन पर सिंक करने के लिए Google साइन-इन करो।");
             if (onDone != null) onDone.run();
             return;
         }
@@ -829,21 +969,18 @@ public class MainActivity extends Activity {
                 JSONObject r = httpJsonWithAuth(ADMIN_MANAGERS_ENDPOINT, "GET", null, tok);
                 int code = r.optInt("_http_status", 0);
                 if (code == 200 && r.optBoolean("ok", false)) {
-                    JSONArray arr = r.optJSONArray("managers");
-                    List<String> synced = new ArrayList<>();
-                    if (arr != null) {
-                        for (int i = 0; i < arr.length(); i++) {
-                            String em = arr.optString(i, "").trim();
-                            if (!em.isEmpty()) synced.add(em);
-                        }
-                    }
-                    store.replaceManagers(synced);
-                    managersSyncStatus = L("Cloud synced · " + synced.size() + " manager(s)",
-                            "क्लाउड से सिंक · " + synced.size() + " मैनेजर");
-                } else if (code == 401 || code == 403) {
+                    applyStaffListResponse(r);
+                    int cnt;
+                    synchronized (staffRolesCache) { cnt = staffRolesCache.size(); }
+                    managersSyncStatus = L("Cloud synced · " + cnt + " team member(s)",
+                            "क्लाउड से सिंक · " + cnt + " टीम सदस्य");
+                } else if (code == 401) {
                     clearGoogleToken();
                     managersSyncStatus = L("Google session expired — sign in again to sync.",
                             "Google सेशन समाप्त — सिंक के लिए फिर साइन-इन करो।");
+                } else if (code == 403) {
+                    managersSyncStatus = L("You do not have Manage Staff permission.",
+                            "तुम्हारे पास टीम मैनेज करने का एक्सेस नहीं है।");
                 } else if (code == 404 || code == 405) {
                     managersSyncStatus = L("Deploy updated web/_worker.js to enable cloud sync.",
                             "क्लाउड सिंक के लिए नया web/_worker.js डिप्लॉय करो।");
@@ -856,6 +993,44 @@ public class MainActivity extends Activity {
                         "ऑफ़लाइन — आखिरी सिंक लिस्ट दिख रही है।");
             } finally {
                 managersSyncBusy = false;
+            }
+            if (onDone != null) ui.post(onDone);
+        }).start();
+    }
+    private void syncServerAuditLog(Runnable onDone) {
+        if (!hasValidGoogleToken()) {
+            serverAuditStatus = L("Sign in with Google for live server logs.",
+                    "लाइव सर्वर लॉग के लिए Google साइन-इन करो।");
+            if (onDone != null) ui.post(onDone);
+            return;
+        }
+        final String tok = googleAccessToken();
+        new Thread(() -> {
+            try {
+                JSONObject r = httpJsonWithAuth(ADMIN_AUDIT_ENDPOINT, "GET", null, tok);
+                int code = r.optInt("_http_status", 0);
+                if (code == 200 && r.optBoolean("ok", false)) {
+                    JSONArray arr = r.optJSONArray("logs");
+                    synchronized (serverAuditCache) {
+                        serverAuditCache.clear();
+                        if (arr != null) {
+                            for (int i = 0; i < arr.length(); i++) {
+                                JSONObject o = arr.optJSONObject(i);
+                                if (o != null) serverAuditCache.add(o);
+                            }
+                        }
+                    }
+                    serverAuditStatus = L("Live server audit loaded.", "लाइव सर्वर ऑडिट लोड हो गया।");
+                } else if (code == 401 || code == 403) {
+                    serverAuditStatus = L("Permission denied or session expired (" + code + ").",
+                            "एक्सेस नहीं है या सेशन समाप्त (" + code + ")।");
+                } else {
+                    serverAuditStatus = L("Server audit unavailable (" + code + ").",
+                            "सर्वर ऑडिट उपलब्ध नहीं (" + code + ")।");
+                }
+            } catch (Exception e) {
+                serverAuditStatus = L("Offline — showing on-device audit only.",
+                        "ऑफ़लाइन — सिर्फ़ इस फोन का ऑडिट दिख रहा है।");
             }
             if (onDone != null) ui.post(onDone);
         }).start();
@@ -1309,6 +1484,9 @@ public class MainActivity extends Activity {
                 if (r != null && r.optBoolean("ok", false) && r.has("premium"))
                     prefs.edit().putBoolean("server_premium", r.optBoolean("premium", false)).apply();
             } catch (Exception ignored) {}
+            if (store != null && !store.sessionEmail().isEmpty() && hasValidGoogleToken()) {
+                fetchEntitlementToken(false, null);
+            }
             fetchManagerStatus(false, null);
             try {
                 HttpURLConnection c = (HttpURLConnection) new URL(
@@ -1361,14 +1539,15 @@ public class MainActivity extends Activity {
                 || "count1".equals(name) || "count2".equals(name) || "count3".equals(name)) {
             return; // mic tap, lock, countdown & stop are strictly silent
         }
-        if (!prefs.getBoolean("ui_sounds", false)) return; // silent UI by default
+        if (!prefs.getBoolean("ui_sounds", true)) return; // ON by default for options (separate from TalkBack)
         try {
             releaseSfxPlayer(); // one at a time: rapid taps cannot pile up players
             AssetFileDescriptor afd = getAssets().openFd("sfx/" + name + ".wav");
             MediaPlayer mp = new MediaPlayer();
             sfxPlayer = mp;
             mp.setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getLength());
-            mp.setVolume(0.18f, 0.18f);
+            float vol = "click".equals(name) ? 0.45f : ("toggle".equals(name) || "open".equals(name) || "close".equals(name) ? 0.36f : 0.30f);
+            mp.setVolume(vol, vol);
             mp.setOnCompletionListener(p -> {
                 if (sfxPlayer == p) sfxPlayer = null;
                 try { p.release(); } catch (Exception ignored) {}
@@ -1382,6 +1561,7 @@ public class MainActivity extends Activity {
             afd.close();
         } catch (Exception ignored) { releaseSfxPlayer(); }
     }
+    private void playToggleSfx(boolean on) { playSfx("toggle"); }
 
     private void showErrorScreen(String err) {
         LinearLayout l = column();
@@ -3192,7 +3372,7 @@ public class MainActivity extends Activity {
                     }
                     saveGoogleToken(gTok, expSec);
                     afterAuthChanged();
-                    fetchManagerStatus(true, null);
+                    fetchEntitlementToken(true, null);
                     speakEssential(L("Signed in with Google as " + store.sessionEmail() + ". Welcome.",
                             "गूगल से साइन इन हो गया। अकाउंट है " + store.sessionEmail() + "। स्वागत है।"));
                     routeAfterSplash();
@@ -3406,8 +3586,8 @@ public class MainActivity extends Activity {
         l.addView(toolsBtn);
         if (store.isManager() && !store.isOwner())
             l.addView(rowButtonIcon("shield", GOLD, Color.parseColor("#332709"),
-                    L("Manager Panel", "मैनेजर पैनल"),
-                    L("Support & Premium", "सपोर्ट और प्रीमियम"), this::showManagerPanel));
+                    store.isAdmin() ? L("Admin Panel", "एडमिन पैनल") : L("Manager Panel", "मैनेजर पैनल"),
+                    staffPanelSummary(), this::showManagerPanel));
 
         setScreen(l, true);
         if (!maybeStartTour("tour_home_v33", Arrays.asList(
@@ -3813,7 +3993,9 @@ public class MainActivity extends Activity {
             plan.setPadding(dp(12), dp(4), dp(12), dp(4));
             badges.addView(plan);
             if (store.isOwner() || store.isManager()) {
-                TextView role = label(store.isOwner() ? L("Owner", "मालिक") : L("Manager", "मैनेजर"), 11.5f, CYAN, true);
+                String rLbl = store.isOwner() ? L("Owner", "मालिक")
+                        : (store.isAdmin() ? L("Admin", "एडमिन") : L("Manager", "मैनेजर"));
+                TextView role = label(rLbl, 11.5f, CYAN, true);
                 GradientDrawable rlBg = rounded(Color.parseColor("#132F4B"), 999);
                 rlBg.setStroke(dp(1), Color.parseColor("#1F5477"));
                 role.setBackground(rlBg);
@@ -3846,8 +4028,8 @@ public class MainActivity extends Activity {
                 }));
         if (store.isManager() && !store.isOwner()) {
             l.addView(rowButtonIcon("shield", GOLD, Color.parseColor("#332709"),
-                    L("Manager Panel", "मैनेजर पैनल"),
-                    L("Support & Premium", "सपोर्ट और प्रीमियम"), this::showManagerPanel));
+                    store.isAdmin() ? L("Admin Panel", "एडमिन पैनल") : L("Manager Panel", "मैनेजर पैनल"),
+                    staffPanelSummary(), this::showManagerPanel));
         }
         space(l, 14);
         l.addView(label(Lang.t("session"), 11.5f, CYAN, true));
@@ -11156,8 +11338,8 @@ public class MainActivity extends Activity {
                     L("Admin controls", "एडमिन कंट्रोल"), this::showOwnerGate));
         if (store.isManager() && !store.isOwner())
             l.addView(rowButtonIcon("shield", GOLD, Color.parseColor("#332709"),
-                    L("Manager Panel", "मैनेजर पैनल"),
-                    L("Support & Premium", "सपोर्ट और प्रीमियम"), this::showManagerPanel));
+                    store.isAdmin() ? L("Admin Panel", "एडमिन पैनल") : L("Manager Panel", "मैनेजर पैनल"),
+                    staffPanelSummary(), this::showManagerPanel));
 
         space(l, 14);
         TextView ver = label("Voice Over Flow · " + Lang.t("version") + " " + APP_VERSION, 12.5f, MUTED, false);
@@ -11272,17 +11454,24 @@ public class MainActivity extends Activity {
                             "चालू — स्क्रीन, बटन, पास और फेल बोलकर बताएगा")
                         : L("OFF — completely silent except Listen buttons",
                             "बंद — पूरी तरह शांत (सिर्फ़ सुनो बटन चलेंगे)"),
-                () -> { setTalkBackMode(!talkBackMode()); refreshInPlace(this::showVoiceLanguageSettings); }));
+                () -> {
+                    boolean nextTb = !talkBackMode();
+                    setTalkBackMode(nextTb);
+                    playToggleSfx(nextTb);
+                    refreshInPlace(this::showVoiceLanguageSettings);
+                }));
 
-        boolean sfxOn = prefs.getBoolean("ui_sounds", false);
-        l.addView(rowButton(sfxOn ? "🔔" : "🔕", L("Button tap sounds", "बटन टैप आवाज़"),
-                sfxOn ? L("ON — option taps only (never scrolling or mic)",
-                            "चालू — सिर्फ़ ऑप्शन टैप पर (स्क्रॉल और माइक शांत)")
-                        : L("OFF — zero sounds anywhere", "बंद — कहीं कोई आवाज़ नहीं"),
+        boolean sfxOn = prefs.getBoolean("ui_sounds", true);
+        l.addView(rowButton(sfxOn ? "🔔" : "🔕", L("Option tap sounds", "ऑप्शन टैप साउंड"),
+                sfxOn ? L("ON — option taps & switches only (mic & scroll always silent · separate from TalkBack)",
+                            "चालू — सिर्फ़ ऑप्शन और स्विच पर (माइक व स्क्रॉल शांत · TalkBack से अलग)")
+                        : L("OFF — all tap sounds muted (separate from TalkBack)",
+                            "बंद — सभी टैप साउंड बंद (TalkBack से अलग)"),
                 () -> {
                     boolean now = !sfxOn;
                     prefs.edit().putBoolean("ui_sounds", now).apply();
-                    if (!now) releaseSfxPlayer();
+                    if (now) playToggleSfx(true);
+                    else releaseSfxPlayer();
                     refreshInPlace(this::showVoiceLanguageSettings);
                 }));
 
@@ -11357,6 +11546,18 @@ public class MainActivity extends Activity {
         if (!ownerUnlocked) { showOwnerGate(); return false; }
         return true;
     }
+    /** Vibrate strictly on wrong Owner PIN/password only — nowhere else in the app. */
+    private void vibrateWrongPin() {
+        try {
+            Vibrator vib = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+            if (vib == null || !vib.hasVibrator()) return;
+            if (Build.VERSION.SDK_INT >= 26) {
+                vib.vibrate(VibrationEffect.createOneShot(200L, VibrationEffect.DEFAULT_AMPLITUDE));
+            } else {
+                vib.vibrate(200L);
+            }
+        } catch (Exception ignored) {}
+    }
     private void showOwnerGate() {
         if (!store.isOwner()) { ownerUnlocked = false; showHome(); return; }
         LinearLayout l = column();
@@ -11365,83 +11566,115 @@ public class MainActivity extends Activity {
         space(l, 8);
         long lockMs = store.pinLockRemainingMs();
         boolean lockedOut = lockMs > 0;
+        TextView lockBanner = label("", 15.5f, RED, true);
+        lockBanner.setVisibility(lockedOut ? View.VISIBLE : View.GONE);
         if (lockedOut) {
-            l.addView(label("🔒 गलत पिन की वजह से बंद है। "
-                    + (lockMs / 60000 + 1) + " मिनट बाद कोशिश करो।", 16, RED, true));
+            lockBanner.setText(L("🔒 Locked due to wrong passwords. Try again in "
+                    + (lockMs / 60000 + 1) + " min.",
+                    "🔒 गलत पासवर्ड की वजह से बंद है। "
+                    + (lockMs / 60000 + 1) + " मिनट बाद कोशिश करो।"));
             speak("पिन बंद है। कुछ मिनट बाद कोशिश करो।");
         }
-        EditText pin = inputField(store.pinSet() ? "Owner PIN डालो" : "नया Owner PIN बनाओ (6+ अक्षर)",
+        l.addView(lockBanner);
+        EditText pin = inputField(store.pinSet() ? L("Enter Owner password / PIN", "Owner पासवर्ड / PIN डालो")
+                : L("Create new Owner password (6+ chars)", "नया Owner पासवर्ड बनाओ (6+ अक्षर)"),
                 true, false);
         pin.setEnabled(!lockedOut);
         l.addView(pin);
+        TextView pinError = label("", 14.5f, RED, true);
+        pinError.setPadding(dp(4), dp(6), dp(4), dp(4));
+        pinError.setVisibility(View.GONE);
+        l.addView(pinError);
         EditText pinConfirm = null;
         if (!store.pinSet()) {
-            pinConfirm = inputField("वही PIN फिर डालो", true, false);
+            pinConfirm = inputField(L("Re-enter password / PIN", "वही पासवर्ड फिर डालो"), true, false);
             pinConfirm.setEnabled(!lockedOut);
             l.addView(pinConfirm);
         }
         final EditText fPinConfirm = pinConfirm;
-        Button go = bigButton(store.pinSet() ? "🔓 खोलो / Open" : "💾 PIN बनाओ", CYAN, DARK_ON_CYAN);
+        Button go = bigButton(store.pinSet() ? "🔓 " + L("Open", "खोलो") : "💾 " + L("Save Password", "पासवर्ड सेव करो"), CYAN, DARK_ON_CYAN);
         go.setEnabled(!lockedOut);
         go.setOnClickListener(v -> {
-            if (store.pinLockRemainingMs() > 0) {
-                speak("पिन अभी बंद है। कुछ मिनट बाद कोशिश करो।");
-                showOwnerGate();
+            long rem = store.pinLockRemainingMs();
+            if (rem > 0) {
+                lockBanner.setText(L("🔒 Locked due to wrong passwords. Try again in "
+                        + (rem / 60000 + 1) + " min.",
+                        "🔒 गलत पासवर्ड की वजह से बंद है। "
+                        + (rem / 60000 + 1) + " मिनट बाद कोशिश करो।"));
+                lockBanner.setVisibility(View.VISIBLE);
+                pinError.setText(L("Wrong password — locked", "गलत पासवर्ड — लॉक है"));
+                pinError.setVisibility(View.VISIBLE);
+                pin.setEnabled(false);
+                if (fPinConfirm != null) fPinConfirm.setEnabled(false);
+                go.setEnabled(false);
+                vibrateWrongPin();
+                speak(L("Locked. Try again later.", "पिन अभी बंद है। कुछ मिनट बाद कोशिश करो।"));
                 return;
             }
             String p = pin.getText().toString();
             if (!store.pinSet()) {
-                if (p.length() < 6) { speak("पिन कम से कम छह अक्षर का रखो।"); return; }
+                if (p.length() < 6) {
+                    pinError.setText(L("Use at least 6 characters.", "कम से कम 6 अक्षर लिखो।"));
+                    pinError.setVisibility(View.VISIBLE);
+                    speak(L("Use at least 6 characters.", "पिन कम से कम छह अक्षर का रखो।"));
+                    return;
+                }
                 String p2 = fPinConfirm == null ? "" : fPinConfirm.getText().toString();
-                if (!p.equals(p2)) { speak("दोनों पिन एक जैसे नहीं हैं। फिर डालो।"); return; }
+                if (!p.equals(p2)) {
+                    pinError.setText(L("Passwords do not match.", "दोनों पासवर्ड एक जैसे नहीं हैं।"));
+                    pinError.setVisibility(View.VISIBLE);
+                    speak(L("Passwords do not match.", "दोनों पिन एक जैसे नहीं हैं। फिर डालो।"));
+                    return;
+                }
                 store.setPin(p);
                 ownerUnlocked = true;
+                pinError.setVisibility(View.GONE);
                 pin.setText("");
                 if (fPinConfirm != null) fPinConfirm.setText("");
-                speak("पिन बन गया। किसी को मत बताना।");
+                speak(L("Owner password saved. Keep it secret.", "पिन बन गया। किसी को मत बताना।"));
                 showOwnerControl();
             } else if (store.verifyPin(p)) {
                 ownerUnlocked = true;
+                pinError.setVisibility(View.GONE);
                 pin.setText("");
-                speak("ओनर कंट्रोल खुल गया।");
+                speak(L("Owner Control unlocked.", "ओनर कंट्रोल खुल गया।"));
                 showOwnerControl();
             } else {
+                // In-place error + shake + vibration strictly on wrong Owner password (NO page reload)
                 ownerUnlocked = false;
                 pin.setText("");
-                speak("पिन गलत है।");
-                showOwnerGate();
+                pin.requestFocus();
+                long newRem = store.pinLockRemainingMs();
+                if (newRem > 0) {
+                    lockBanner.setText(L("🔒 Locked due to wrong passwords. Try again in "
+                            + (newRem / 60000 + 1) + " min.",
+                            "🔒 गलत पासवर्ड की वजह से बंद है। "
+                            + (newRem / 60000 + 1) + " मिनट बाद कोशिश करो।"));
+                    lockBanner.setVisibility(View.VISIBLE);
+                    pinError.setText(L("Wrong password — locked for " + (newRem / 60000 + 1) + " min",
+                            "गलत पासवर्ड — " + (newRem / 60000 + 1) + " मिनट लॉक"));
+                    pin.setEnabled(false);
+                    go.setEnabled(false);
+                } else {
+                    int left = store.pinAttemptsLeft();
+                    pinError.setText(L("Wrong password · " + left + " attempts left",
+                            "गलत पासवर्ड · " + left + " कोशिशें बाकी"));
+                }
+                pinError.setVisibility(View.VISIBLE);
+                ObjectAnimator.ofFloat(pin, "translationX", 0f, -18f, 18f, -12f, 12f, -6f, 6f, 0f)
+                        .setDuration(320L).start();
+                vibrateWrongPin();
+                speak(L("Wrong password.", "गलत पासवर्ड।"));
             }
         });
         l.addView(go);
         if (store.pinSet()) {
-            Button forgot = bigButton("❓ Forgot PIN / पिन भूल गया", CARD, GOLD);
+            Button forgot = bigButton("❓ " + L("Forgot password (Gmail OTP)", "पासवर्ड भूल गए (Gmail OTP)"), CARD, GOLD);
             forgot.setOnClickListener(v -> {
-                LinearLayout rl = column();
-                rl.addView(label("❓ Owner PIN रीसेट", 22, TEXT, true));
-                space(rl, 8);
-                rl.addView(label("सुरक्षा के लिए अपना पूरा ओनर ईमेल लिखकर पक्का करो। (जब सर्वर जुड़ेगा तो यह ईमेल OTP से होगा।)",
-                        15, MUTED, false));
-                EditText emCheck = inputField("Owner email लिखो", false, false);
-                emCheck.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
-                rl.addView(emCheck);
-                Button doReset = bigButton("🔓 PIN हटाओ", RED, Color.WHITE);
-                doReset.setOnClickListener(vv -> {
-                    String entered = emCheck.getText().toString().trim();
-                    if (!Store.OWNER_EMAIL.equalsIgnoreCase(entered)) {
-                        speak("ईमेल मेल नहीं खाया। पिन नहीं हटा।");
-                        return;
-                    }
-                    store.clearPin();
-                    ownerUnlocked = false;
-                    store.audit("pin_reset", "owner_email_confirm");
-                    speak("पुराना पिन हट गया। अब नया पिन बनाओ।");
-                    showOwnerGate();
-                });
-                rl.addView(doReset);
-                Button cancel = bigButton("← " + Lang.t("back"), CARD, TEXT);
-                cancel.setOnClickListener(vv -> showOwnerGate());
-                rl.addView(cancel);
-                setScreen(rl, true);
+                ownerPinOtpSent = false;
+                ownerPinResetStatus = "";
+                ownerPinResetToken = "";
+                showOwnerForgotPin();
             });
             l.addView(forgot);
         }
@@ -11451,6 +11684,133 @@ public class MainActivity extends Activity {
         setScreen(l, true);
         backAction = this::showSettings;
         guide("ownergate", "ये ओनर कंट्रोल है। अपना पिन डालो। पिन किसी को मत बताना।");
+    }
+    private void showOwnerForgotPin() {
+        if (!store.isOwner()) { ownerUnlocked = false; showHome(); return; }
+        LinearLayout rl = column();
+        rl.addView(label("🔐 " + L("Reset Owner Password", "Owner पासवर्ड रीसेट"), 22, TEXT, true));
+        space(rl, 6);
+        rl.addView(label(L("For security, reset requires a 6-digit OTP sent strictly to your Google-verified Owner Gmail (" + Store.OWNER_EMAIL + "). Your password is never stored inside app code.",
+                "सुरक्षा के लिए रीसेट सिर्फ़ तुम्हारे Google-वेरिफ़ाइड ओनर Gmail (" + Store.OWNER_EMAIL + ") पर आए 6 अंकों के OTP से होगा। पासवर्ड ऐप कोड में कभी नहीं रखा जाता।"),
+                14.5f, MUTED, false));
+        space(rl, 8);
+        if (!ownerPinResetStatus.isEmpty()) {
+            TextView st = labelRaw(ownerPinResetStatus, 14f, ownerPinOtpSent ? CYAN : GOLD, true);
+            rl.addView(st);
+            space(rl, 6);
+        }
+        boolean tokOk = hasValidGoogleToken();
+        if (!tokOk) {
+            rl.addView(label(L("First sign in with Google using your Owner Gmail to verify ownership.",
+                    "पहले अपने ओनर Gmail से Google साइन-इन करो।"), 14f, GOLD, true));
+            Button gBtn = bigButton("🔑 " + L("Refresh Google Sign-In", "Google साइन-इन रिफ्रेश करो"), CYAN, DARK_ON_CYAN);
+            gBtn.setOnClickListener(v -> startGoogleSignIn());
+            rl.addView(gBtn);
+        } else {
+            Button sendOtp = bigButton(ownerPinResetBusy ? L("Sending OTP…", "OTP भेजा जा रहा है…")
+                    : (ownerPinOtpSent ? "↻ " + L("Resend OTP to Owner Gmail", "Owner Gmail पर फिर OTP भेजो")
+                        : "✉ " + L("Send OTP to Owner Gmail", "Owner Gmail पर OTP भेजो")),
+                    ownerPinOtpSent ? CARD : CYAN, ownerPinOtpSent ? TEXT : DARK_ON_CYAN);
+            sendOtp.setEnabled(!ownerPinResetBusy);
+            sendOtp.setOnClickListener(v -> {
+                if (ownerPinResetBusy) return;
+                ownerPinResetBusy = true;
+                ownerPinResetStatus = L("Sending OTP to " + Store.OWNER_EMAIL + "…",
+                        Store.OWNER_EMAIL + " पर OTP भेजा जा रहा है…");
+                refreshInPlace(this::showOwnerForgotPin);
+                final String gTok = googleAccessToken();
+                new Thread(() -> {
+                    try {
+                        JSONObject r = httpJsonWithAuth(OWNER_PIN_RESET_SEND_ENDPOINT, "POST", "{}", gTok);
+                        int code = r.optInt("_http_status", 0);
+                        if (code == 200 && r.optBoolean("ok", false)) {
+                            ownerPinOtpSent = true;
+                            ownerPinResetStatus = L("6-digit OTP sent to " + Store.OWNER_EMAIL + " (valid 10 min).",
+                                    "6 अंकों का OTP " + Store.OWNER_EMAIL + " पर भेज दिया गया (10 मिनट वैध)।");
+                            ui.post(() -> speak(L("OTP sent to your owner Gmail.", "ओनर Gmail पर OTP भेज दिया गया।")));
+                        } else if (code == 503) {
+                            ownerPinResetStatus = L("Email OTP is OFF until BREVO_API_KEY is added in Cloudflare Worker secrets.",
+                                    "Cloudflare में BREVO_API_KEY जुड़ने के बाद ही Gmail OTP चलेगा।");
+                        } else if (code == 401 || code == 403) {
+                            clearGoogleToken();
+                            ownerPinResetStatus = L("Google session expired or not Owner Gmail.",
+                                    "Google सेशन समाप्त या ओनर Gmail नहीं है।");
+                        } else if (code == 404 || code == 405) {
+                            ownerPinResetStatus = L("Deploy updated web/_worker.js on Cloudflare Pages first.",
+                                    "पहले नया web/_worker.js Cloudflare Pages पर डिप्लॉय करो।");
+                        } else {
+                            ownerPinResetStatus = r.optString("error", L("Could not send OTP (" + code + ").", "OTP नहीं भेजा गया (" + code + ")।"));
+                        }
+                    } catch (Exception e) {
+                        ownerPinResetStatus = L("Offline — check internet and try again.", "ऑफ़लाइन — इंटरनेट जाँचो।");
+                    } finally {
+                        ownerPinResetBusy = false;
+                    }
+                    ui.post(() -> refreshInPlace(this::showOwnerForgotPin));
+                }).start();
+            });
+            rl.addView(sendOtp);
+            if (ownerPinOtpSent) {
+                space(rl, 8);
+                EditText codeEt = inputField(L("Enter 6-digit OTP", "6 अंकों का OTP डालो"), false, false);
+                codeEt.setInputType(InputType.TYPE_CLASS_NUMBER);
+                rl.addView(codeEt);
+                Button verifyBtn = bigButton("✅ " + L("Verify OTP & Reset Password", "OTP जाँचो और पासवर्ड बदलो"), GREEN, Color.parseColor("#04260F"));
+                verifyBtn.setEnabled(!ownerPinResetBusy);
+                verifyBtn.setOnClickListener(v -> {
+                    String codeStr = codeEt.getText().toString().trim();
+                    if (!codeStr.matches("\\d{6}")) {
+                        ownerPinResetStatus = L("Enter the exact 6-digit OTP.", "सही 6 अंकों का OTP डालो।");
+                        refreshInPlace(this::showOwnerForgotPin);
+                        return;
+                    }
+                    ownerPinResetBusy = true;
+                    final String gTok = googleAccessToken();
+                    new Thread(() -> {
+                        boolean okReset = false;
+                        try {
+                            JSONObject req = new JSONObject();
+                            req.put("code", codeStr);
+                            JSONObject r = httpJsonWithAuth(OWNER_PIN_RESET_VERIFY_ENDPOINT, "POST", req.toString(), gTok);
+                            int code = r.optInt("_http_status", 0);
+                            if (code == 200 && r.optBoolean("ok", false) && r.optBoolean("verified", false)
+                                    && r.optString("reset_token", "").length() > 16) {
+                                ownerPinResetToken = r.optString("reset_token", "");
+                                okReset = true;
+                            } else {
+                                ownerPinResetStatus = r.optString("error", L("Wrong or expired OTP.", "OTP गलत या समाप्त हो गया।"));
+                            }
+                        } catch (Exception e) {
+                            ownerPinResetStatus = L("Offline — could not verify OTP.", "ऑफ़लाइन — OTP की जाँच नहीं हुई।");
+                        } finally {
+                            ownerPinResetBusy = false;
+                        }
+                        if (okReset) {
+                            ui.post(() -> {
+                                store.clearPin();
+                                ownerUnlocked = false;
+                                ownerPinOtpSent = false;
+                                ownerPinResetToken = "";
+                                store.audit("pin_reset", "owner_gmail_otp_verified");
+                                toast(L("OTP verified — create your new Owner password.",
+                                        "OTP सही निकला — अब नया Owner पासवर्ड बनाओ।"));
+                                speak(L("OTP verified. Create a new Owner password.",
+                                        "OTP वेरिफ़ाई हो गया। अब नया पासवर्ड बनाओ।"));
+                                showOwnerGate();
+                            });
+                        } else {
+                            ui.post(() -> refreshInPlace(this::showOwnerForgotPin));
+                        }
+                    }).start();
+                });
+                rl.addView(verifyBtn);
+            }
+        }
+        Button cancel = bigButton("← " + Lang.t("back"), CARD, TEXT);
+        cancel.setOnClickListener(v -> showOwnerGate());
+        rl.addView(cancel);
+        setScreen(rl, true);
+        backAction = this::showOwnerGate;
     }
     private void showOwnerControl() {
         if (!requireOwnerUnlocked()) return;
@@ -11463,8 +11823,10 @@ public class MainActivity extends Activity {
                 ? "🛠 Maintenance: ON\nदूसरे यूज़र को ऐप बंद दिखेगा"
                 : "🛠 Maintenance: OFF", CARD, TEXT);
         maint.setOnClickListener(v -> {
-            store.setMaintenance(!store.maintenance());
-            speak(store.maintenance() ? "मेंटेनेंस चालू। दूसरे यूज़र को ऐप बंद दिखेगा।"
+            boolean nxt = !store.maintenance();
+            store.setMaintenance(nxt);
+            playToggleSfx(nxt);
+            speak(nxt ? "मेंटेनेंस चालू। दूसरे यूज़र को ऐप बंद दिखेगा।"
                     : "मेंटेनेंस बंद। ऐप सबके लिए खुला है।");
             refreshInPlace(this::showOwnerControl);
         });
@@ -11473,15 +11835,17 @@ public class MainActivity extends Activity {
                 ? "✚ Sign-ups: ON\nनए अकाउंट बन सकते हैं"
                 : "✚ Sign-ups: OFF", CARD, TEXT);
         signups.setOnClickListener(v -> {
-            store.setSignupsOn(!store.signupsOn());
-            speak(store.signupsOn() ? "नए अकाउंट चालू।" : "नए अकाउंट बंद।");
+            boolean nxt = !store.signupsOn();
+            store.setSignupsOn(nxt);
+            playToggleSfx(nxt);
+            speak(nxt ? "नए अकाउंट चालू।" : "नए अकाउंट बंद।");
             refreshInPlace(this::showOwnerControl);
         });
         l.addView(signups);
         l.addView(rowButton("💬", "Support Inbox", "सपोर्ट मैसेज",
                 () -> showOwnerSupport(this::showOwnerControl, "")));
         l.addView(rowButton("👥", "Users", "यूज़र + प्रीमियम", this::showOwnerUsers));
-        l.addView(rowButton("🛡", "Managers", "मैनेजर बनाओ / हटाओ", this::showOwnerManagers));
+        l.addView(rowButton("🛡", L("Team & Permissions", "टीम और परमिशन"), L("Admins, Managers & month limits", "एडमिन, मैनेजर और महीने लिमिट"), () -> showOwnerManagers(this::showOwnerControl)));
         l.addView(rowButton("⭐", "Activate Premium", "किसी ईमेल पर प्रीमियम", () -> showPremiumForm(false)));
         l.addView(rowButton("📢", "Ads", "AdSense सेटिंग", this::showOwnerAds));
         l.addView(rowButton("✨", Lang.t("gemini_setup"),
@@ -11690,11 +12054,11 @@ public class MainActivity extends Activity {
         showOwnerSupport(this::showOwnerControl, "");
     }
     private void showOwnerSupport(Runnable backTo, String selectedEmail) {
-        if (!store.isOwner() && !store.isManager()) { showHome(); return; }
-        if (!store.isManager() && !ownerUnlocked) { showOwnerGate(); return; }
+        if (!store.hasPermission("support_reply")) { showHome(); return; }
+        if (store.isOwner() && !ownerUnlocked) { showOwnerGate(); return; }
         final Runnable safeBack = backTo != null ? backTo
-                : (store.isManager() && !store.isOwner() ? this::showManagerPanel : this::showOwnerControl);
-        final String role = store.isOwner() ? "owner" : "manager";
+                : (!store.isOwner() ? this::showManagerPanel : this::showOwnerControl);
+        final String role = store.isOwner() ? "owner" : (store.isAdmin() ? "admin" : "manager");
         LinearLayout l = column();
         l.addView(label("💬 Support Inbox", 24, TEXT, true));
         if (!supportSyncStatus.isEmpty()) {
@@ -11774,8 +12138,11 @@ public class MainActivity extends Activity {
         setScreen(l, true);
         backAction = safeBack;
     }
-    private void showOwnerUsers() {
-        if (!requireOwnerUnlocked()) return;
+    private void showOwnerUsers() { showOwnerUsers(this::showOwnerControl); }
+    private void showOwnerUsers(Runnable backTo) {
+        if (store.isOwner()) { if (!requireOwnerUnlocked()) return; }
+        else if (!store.hasPermission("manage_users")) { showHome(); return; }
+        final Runnable safeBack = backTo != null ? backTo : (store.isOwner() ? this::showOwnerControl : this::showManagerPanel);
         LinearLayout l = column();
         l.addView(label("👥 Users", 24, TEXT, true));
         space(l, 8);
@@ -11811,41 +12178,56 @@ public class MainActivity extends Activity {
             l.addView(c);
         }
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
-        back.setOnClickListener(v -> showOwnerControl());
+        back.setOnClickListener(v -> safeBack.run());
         l.addView(back);
         setScreen(l, true);
-        backAction = this::showOwnerControl;
+        backAction = safeBack;
     }
     private boolean isValidEmail(String e) {
         return e != null && android.util.Patterns.EMAIL_ADDRESS.matcher(e.trim()).matches();
     }
     private void showPremiumForm(boolean managerMode) {
         if (managerMode) {
-            if (!store.isOwner() && !store.isManager()) { showHome(); return; }
+            if (!store.hasPermission("premium_grant")
+                    && !store.hasPermission("premium_revoke")
+                    && !store.hasPermission("premium_lifetime")) {
+                showHome(); return;
+            }
         } else {
             if (!requireOwnerUnlocked()) return;
         }
+        final boolean canGrant = !managerMode || store.hasPermission("premium_grant");
+        final boolean canRevoke = !managerMode || store.hasPermission("premium_revoke");
+        final boolean canLife = !managerMode || store.hasPermission("premium_lifetime");
+        final int maxMo = managerMode ? store.maxPremiumMonths() : 12;
         LinearLayout l = column();
-        l.addView(label("⭐ Activate Premium", 24, TEXT, true));
-        space(l, 8);
-        EditText email = inputField("Customer email / ग्राहक का ईमेल", false, false);
+        l.addView(label("⭐ " + L("Manage Subscription / Premium", "सब्सक्रिप्शन / प्रीमियम"), 23, TEXT, true));
+        space(l, 6);
+        if (managerMode && canGrant) {
+            l.addView(label(L("Your max grant limit: " + maxMo + " month(s) (enforced by server).",
+                    "तुम्हारी अधिकतम लिमिट: " + maxMo + " महीना (सर्वर से जाँचा जाता है)।"), 13.5f, CYAN, true));
+        }
+        EditText email = inputField(L("Customer email", "ग्राहक का ईमेल"), false, false);
         email.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
         l.addView(email);
-        int[] months = {1, 3, 6, 12};
-        String[] labels = {"1 महीना", "3 महीने", "6 महीने", "1 साल"};
-        for (int i = 0; i < months.length; i++) {
-            final int m = months[i];
-            Button b = bigButton("⭐ " + labels[i] + " / " + m + " month", CARD, TEXT);
-            b.setOnClickListener(v -> {
-                String e = email.getText().toString().trim();
-                if (!isValidEmail(e)) { speak("पहले सही ईमेल लिखो।"); return; }
-                store.activatePremium(e, m, false);
-                pushServerPremium(e, m, false, false);
-                speak("प्रीमियम चालू हो गया।");
-            });
-            l.addView(b);
+        if (canGrant) {
+            int[] months = {1, 3, 6, 12};
+            String[] labels = {"1 महीना", "3 महीने", "6 महीने", "1 साल"};
+            for (int i = 0; i < months.length; i++) {
+                final int m = months[i];
+                if (m > maxMo) continue;
+                Button b = bigButton("⭐ " + labels[i] + " / " + m + " month", CARD, TEXT);
+                b.setOnClickListener(v -> {
+                    String e = email.getText().toString().trim();
+                    if (!isValidEmail(e)) { speak("पहले सही ईमेल लिखो।"); return; }
+                    store.activatePremium(e, m, false);
+                    pushServerPremium(e, m, false, false);
+                    speak("प्रीमियम चालू हो गया।");
+                });
+                l.addView(b);
+            }
         }
-        if (!managerMode) {
+        if (canLife) {
             Button life = bigButton("👑 Lifetime / हमेशा के लिए", GOLD, Color.parseColor("#3A2E00"));
             life.setOnClickListener(v -> {
                 String e = email.getText().toString().trim();
@@ -11855,7 +12237,9 @@ public class MainActivity extends Activity {
                 speak("लाइफटाइम प्रीमियम चालू हो गया।");
             });
             l.addView(life);
-            Button revoke = bigButton("✕ प्रीमियम हटाओ / Revoke", CARD, RED);
+        }
+        if (canRevoke) {
+            Button revoke = bigButton("✕ " + L("Revoke Premium", "प्रीमियम हटाओ"), CARD, RED);
             revoke.setOnClickListener(v -> {
                 String e = email.getText().toString().trim();
                 if (!isValidEmail(e)) { speak("पहले सही ईमेल लिखो।"); return; }
@@ -11866,8 +12250,9 @@ public class MainActivity extends Activity {
                 });
             });
             l.addView(revoke);
-        } else {
-            l.addView(label("मैनेजर लाइफटाइम नहीं दे सकता।", 14.5f, MUTED, false));
+        }
+        if (managerMode && !canLife) {
+            l.addView(label(L("Lifetime access requires Owner permission.", "लाइफटाइम एक्सेस सिर्फ़ ओनर दे सकता है।"), 13.5f, MUTED, false));
         }
         final Runnable premBack = managerMode ? this::showManagerPanel : this::showOwnerControl;
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
@@ -11913,12 +12298,13 @@ public class MainActivity extends Activity {
             }
         }).start();
     }
-    private void mutateServerManager(String action, String targetEmail) {
+    private void mutateServerStaff(String action, String targetEmail, String role,
+                                   List<String> perms, int maxMonths, Runnable refreshUi) {
         if (!hasValidGoogleToken()) {
-            managersSyncStatus = L("Sign in with Google as Owner first to sync across phones.",
-                    "सभी फोन पर सिंक करने के लिए पहले ओनर ईमेल से Google साइन-इन करो।");
+            managersSyncStatus = L("Sign in with Google first to sync across phones.",
+                    "सभी फोन पर सिंक करने के लिए पहले Google साइन-इन करो।");
             toast(managersSyncStatus);
-            refreshInPlace(this::showOwnerManagers);
+            if (refreshUi != null) refreshInPlace(refreshUi);
             return;
         }
         final String gTok = googleAccessToken();
@@ -11927,46 +12313,54 @@ public class MainActivity extends Activity {
                 JSONObject req = new JSONObject();
                 req.put("action", action);
                 req.put("email", targetEmail);
+                if (!"remove".equals(action)) {
+                    req.put("role", "admin".equals(role) ? "admin" : "manager");
+                    JSONArray pa = new JSONArray();
+                    if (perms != null) for (String p : perms) pa.put(p);
+                    req.put("permissions", pa);
+                    req.put("max_premium_months", maxMonths);
+                }
                 JSONObject r = httpJsonWithAuth(ADMIN_MANAGERS_ENDPOINT, "POST", req.toString(), gTok);
                 int code = r.optInt("_http_status", 0);
                 if (code == 200 && r.optBoolean("ok", false)) {
-                    JSONArray arr = r.optJSONArray("managers");
-                    List<String> synced = new ArrayList<>();
-                    if (arr != null) {
-                        for (int i = 0; i < arr.length(); i++) {
-                            String em = arr.optString(i, "").trim();
-                            if (!em.isEmpty()) synced.add(em);
-                        }
-                    }
-                    store.replaceManagers(synced);
+                    applyStaffListResponse(r);
                     boolean dur = r.optBoolean("durable", false);
+                    int cnt;
+                    synchronized (staffRolesCache) { cnt = staffRolesCache.size(); }
                     managersSyncStatus = dur
-                            ? L("Cloud synced · " + synced.size() + " manager(s)",
-                                "क्लाउड से सिंक · " + synced.size() + " मैनेजर")
+                            ? L("Cloud synced · " + cnt + " team member(s)",
+                                "क्लाउड से सिंक · " + cnt + " टीम सदस्य")
                             : L("Synced (bind VOF_KV in Cloudflare for permanent storage)",
                                 "सिंक हो गया (स्थायी सेव के लिए VOF_KV जोड़ो)");
                     ui.post(() -> {
-                        speak("add".equals(action) ? "मैनेजर बन गया और सभी फोन के लिए सिंक हो गया।"
-                                : "मैनेजर हट गया और सभी फोन के लिए सिंक हो गया।");
-                        toast("add".equals(action)
-                                ? L("Manager added globally ✓", "मैनेजर हर फोन के लिए जुड़ गया ✓")
-                                : L("Manager removed globally ✓", "मैनेजर हर फोन से हट गया ✓"));
-                        refreshInPlace(this::showOwnerManagers);
+                        speak("remove".equals(action) ? "स्टाफ हट गया और सभी फोन के लिए सिंक हो गया।"
+                                : "परमिशन सेव होकर सभी फोन के लिए सिंक हो गईं।");
+                        toast("remove".equals(action)
+                                ? L("Removed globally ✓", "हर फोन से हट गया ✓")
+                                : L("Saved & synced globally ✓", "सेव होकर हर फोन पर सिंक ✓"));
+                        if (refreshUi != null) refreshInPlace(refreshUi);
                     });
-                } else if (code == 401 || code == 403) {
+                } else if (code == 401) {
                     clearGoogleToken();
                     managersSyncStatus = L("Google session expired — sign in again to sync.",
                             "Google सेशन समाप्त — सिंक के लिए फिर साइन-इन करो।");
                     ui.post(() -> {
                         toast(managersSyncStatus);
-                        refreshInPlace(this::showOwnerManagers);
+                        if (refreshUi != null) refreshInPlace(refreshUi);
+                    });
+                } else if (code == 403) {
+                    String err = r.optString("error", "forbidden");
+                    managersSyncStatus = L("Not allowed: " + err, "अनुमति नहीं: " + err);
+                    ui.post(() -> {
+                        toast(managersSyncStatus);
+                        if (refreshUi != null) refreshInPlace(refreshUi);
                     });
                 } else if (code == 404 || code == 405) {
                     managersSyncStatus = L("Deploy updated web/_worker.js on Cloudflare Pages first.",
                             "पहले नया web/_worker.js Cloudflare Pages पर डिप्लॉय करो।");
                     ui.post(() -> {
                         toast(managersSyncStatus);
-                        refreshInPlace(this::showOwnerManagers);
+                        if (refreshUi != null) refreshInPlace(refreshUi);
                     });
                 } else {
                     String err = r.optString("error", "server_error");
@@ -11984,7 +12378,7 @@ public class MainActivity extends Activity {
             if (android.os.Build.VERSION.SDK_INT >= 28) return (int) pi.getLongVersionCode();
             return pi.versionCode;
         } catch (Exception e) {
-            return 41;
+            return 42;
         }
     }
     private void checkForAppUpdate(boolean forceRecheck) {
@@ -12327,8 +12721,11 @@ public class MainActivity extends Activity {
             if (onDone != null) ui.post(onDone);
         }).start();
     }
-    private void showOwnerVersionConfig() {
-        if (!requireOwnerUnlocked()) return;
+    private void showOwnerVersionConfig() { showOwnerVersionConfig(this::showOwnerControl); }
+    private void showOwnerVersionConfig(Runnable backTo) {
+        if (store.isOwner()) { if (!requireOwnerUnlocked()) return; }
+        else if (!store.hasPermission("manage_updates")) { showHome(); return; }
+        final Runnable safeBack = backTo != null ? backTo : (store.isOwner() ? this::showOwnerControl : this::showManagerPanel);
         LinearLayout l = column();
         l.addView(label("⬆ Update Popup Control", 24, TEXT, true));
         space(l, 4);
@@ -12381,6 +12778,7 @@ public class MainActivity extends Activity {
                 verCfgForce ? RED : CARD2, verCfgForce ? Color.WHITE : TEXT);
         forceBtn.setOnClickListener(v -> {
             verCfgForce = !verCfgForce;
+            playToggleSfx(verCfgForce);
             verCfgLatest = safeInt(latestEt.getText().toString(), verCfgLatest);
             verCfgMin = safeInt(minEt.getText().toString(), verCfgMin);
             verCfgMsgHi = hiEt.getText().toString();
@@ -12457,25 +12855,61 @@ public class MainActivity extends Activity {
         l.addView(save);
 
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
-        back.setOnClickListener(v -> showOwnerControl());
+        back.setOnClickListener(v -> safeBack.run());
         l.addView(back);
         setScreen(l, true);
-        backAction = this::showOwnerControl;
+        backAction = safeBack;
     }
     private int safeInt(String s, int fallback) {
         try { return Integer.parseInt(s.trim()); } catch (Exception e) { return fallback; }
     }
-    private void showOwnerManagers() {
-        if (!requireOwnerUnlocked()) return;
+    private String staffPanelSummary() {
+        List<String> parts = new ArrayList<>();
+        if (store.hasPermission("support_reply")) parts.add(L("Support", "सपोर्ट"));
+        if (store.hasPermission("premium_grant") || store.hasPermission("premium_revoke"))
+            parts.add(L("Premium", "प्रीमियम"));
+        if (store.hasPermission("manage_staff")) parts.add(L("Team", "टीम"));
+        if (parts.isEmpty()) return L("Server-verified access", "सर्वर-वेरिफ़ाइड एक्सेस");
+        return android.text.TextUtils.join(" · ", parts);
+    }
+    private String permLabel(String perm) {
+        switch (perm) {
+            case "support_reply": return L("Support Inbox", "सपोर्ट जवाब");
+            case "premium_grant": return L("Grant Premium", "प्रीमियम देना");
+            case "premium_revoke": return L("Revoke Premium", "प्रीमियम हटाना");
+            case "premium_lifetime": return L("Lifetime Premium", "लाइफटाइम प्रीमियम");
+            case "manage_users": return L("Manage Users", "यूज़र कंट्रोल");
+            case "manage_ads": return L("Ads Config", "विज्ञापन सेटिंग");
+            case "manage_updates": return L("Update Popup", "अपडेट पॉपअप");
+            case "manage_config": return L("Live Hot-Fix", "लाइव नियम");
+            case "view_audit": return L("Audit Log", "ऑडिट लॉग");
+            case "manage_staff": return L("Manage Managers", "मैनेजर बनाना");
+            default: return perm;
+        }
+    }
+    private void showOwnerManagers() { showOwnerManagers(this::showOwnerControl); }
+    private void showOwnerManagers(Runnable backTo) {
+        final boolean isOwnerActor = store.isOwner();
+        if (isOwnerActor) { if (!requireOwnerUnlocked()) return; }
+        else if (!store.hasPermission("manage_staff")) { showHome(); return; }
+        final Runnable safeBack = backTo != null ? backTo : (isOwnerActor ? this::showOwnerControl : this::showManagerPanel);
+        final int actorMaxMo = isOwnerActor ? 12 : store.maxPremiumMonths();
+        if (staffEditorMaxMonths > actorMaxMo) staffEditorMaxMonths = Math.max(1, actorMaxMo);
+        if (!isOwnerActor) staffEditorRole = "manager";
+
         if (hasValidGoogleToken() && System.currentTimeMillis() - lastManagersFetchMs > 8000L) {
-            syncManagersFromServer(() -> refreshInPlace(this::showOwnerManagers));
+            syncManagersFromServer(() -> refreshInPlace(() -> showOwnerManagers(safeBack)));
         }
         LinearLayout l = column();
-        l.addView(label("🛡 Managers", 24, TEXT, true));
+        l.addView(label("🛡 " + L("Team & Permissions", "टीम और परमिशन"), 23, TEXT, true));
         space(l, 6);
-        l.addView(label("मैनेजर सिर्फ़ सपोर्ट जवाब और महीने वाला प्रीमियम चालू कर सकता है। "
-                + "पिन, विज्ञापन, चाबियाँ, लाइफटाइम कभी नहीं। मैनेजर को अपने फोन पर Google से साइन-इन करना होगा।",
-                14.5f, MUTED, false));
+        l.addView(label(isOwnerActor
+                ? L("Assign Admin or Manager access. Ownership (" + Store.OWNER_EMAIL + ") can never be granted or removed.",
+                    "Admin या Manager बनाओ और exact परमिशन चुनो। Ownership (" + Store.OWNER_EMAIL + ") किसी को नहीं दी जा सकती।")
+                : L("As Admin, you can assign Managers within your own permissions & month limit. Only Owner can manage Admins or Ownership.",
+                    "Admin के रूप में तुम अपनी परमिशन के अंदर Manager बना सकते हो। Admin और Ownership सिर्फ़ ओनर के हाथ में।"),
+                14f, MUTED, false));
+
         LinearLayout statusCard = cardBox();
         boolean tokOk = hasValidGoogleToken();
         statusCard.addView(labelRaw(tokOk ? "☁ " + (managersSyncStatus.isEmpty()
@@ -12491,48 +12925,212 @@ public class MainActivity extends Activity {
             Button syncNow = compactButton("↻ " + L("Sync list now", "अभी सिंक करो"));
             syncNow.setOnClickListener(v -> {
                 lastManagersFetchMs = 0L;
-                syncManagersFromServer(() -> refreshInPlace(this::showOwnerManagers));
+                syncManagersFromServer(() -> refreshInPlace(() -> showOwnerManagers(safeBack)));
             });
             statusCard.addView(syncNow);
         }
         l.addView(statusCard);
-        space(l, 6);
-        EditText email = inputField("Manager email / मैनेजर का ईमेल", false, false);
+        space(l, 8);
+
+        // Editor Card
+        LinearLayout editor = cardBox();
+        editor.addView(label(L("Add or Edit Member", "सदस्य जोड़ो या एडिट करो"), 16.5f, TEXT, true));
+        EditText email = inputField(L("Member Gmail", "सदस्य का Gmail"), false, false);
         email.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
-        l.addView(email);
-        Button add = bigButton("✚ मैनेजर बनाओ", CYAN, DARK_ON_CYAN);
-        add.setOnClickListener(v -> {
+        email.setText(staffEditorEmail);
+        editor.addView(email);
+
+        if (isOwnerActor) {
+            space(editor, 6);
+            editor.addView(label(L("Role", "रोल"), 13f, MUTED, true));
+            LinearLayout roleRow = new LinearLayout(this);
+            roleRow.setOrientation(LinearLayout.HORIZONTAL);
+            String[] roles = {"manager", "admin"};
+            String[] rLabels = {L("Manager", "मैनेजर"), L("Admin (delegates)", "एडमिन (स्टाफ जोड़े)")};
+            for (int i = 0; i < roles.length; i++) {
+                final String rKey = roles[i];
+                boolean sel = rKey.equals(staffEditorRole);
+                Button rb = compactButton((sel ? "● " : "○ ") + rLabels[i]);
+                rb.setTextColor(sel ? DARK_ON_CYAN : TEXT);
+                rb.setBackground(rounded(sel ? CYAN : CARD2, 12));
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                if (i == 1) rlp.leftMargin = dp(8);
+                rb.setLayoutParams(rlp);
+                rb.setOnClickListener(v -> {
+                    staffEditorEmail = email.getText().toString().trim();
+                    staffEditorRole = rKey;
+                    if ("admin".equals(rKey)) staffEditorPerms.add("manage_staff");
+                    playToggleSfx(true);
+                    refreshInPlace(() -> showOwnerManagers(safeBack));
+                });
+                roleRow.addView(rb);
+            }
+            editor.addView(roleRow);
+        }
+
+        space(editor, 8);
+        editor.addView(label(L("Permissions (server-enforced)", "परमिशन (सर्वर से जाँची जाती हैं)"), 13f, MUTED, true));
+        String[] allPerms = {
+            "support_reply", "premium_grant", "premium_revoke", "premium_lifetime",
+            "manage_users", "manage_ads", "manage_updates", "manage_config",
+            "view_audit", "manage_staff"
+        };
+        for (int i = 0; i < allPerms.length; i += 2) {
+            LinearLayout prow = new LinearLayout(this);
+            prow.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            plp.topMargin = dp(6);
+            prow.setLayoutParams(plp);
+            for (int j = i; j < Math.min(allPerms.length, i + 2); j++) {
+                final String pKey = allPerms[j];
+                boolean actorCanGive = isOwnerActor || store.hasPermission(pKey);
+                boolean lockedOn = "admin".equals(staffEditorRole) && "manage_staff".equals(pKey);
+                boolean checked = lockedOn || staffEditorPerms.contains(pKey);
+                Button pb = compactButton((checked ? "☑ " : "☐ ") + permLabel(pKey));
+                pb.setEnabled(actorCanGive && !lockedOn);
+                pb.setTextColor(checked ? CYAN : (actorCanGive ? MUTED : Color.parseColor("#475569")));
+                GradientDrawable pbg = rounded(checked ? Color.parseColor("#112C45") : CARD2, 10);
+                pbg.setStroke(dp(1), checked ? CYAN : BORDER);
+                pb.setBackground(pbg);
+                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                if (j == i + 1) blp.leftMargin = dp(6);
+                pb.setLayoutParams(blp);
+                pb.setOnClickListener(v -> {
+                    staffEditorEmail = email.getText().toString().trim();
+                    boolean nowOn;
+                    if (staffEditorPerms.contains(pKey)) {
+                        staffEditorPerms.remove(pKey);
+                        nowOn = false;
+                    } else {
+                        staffEditorPerms.add(pKey);
+                        nowOn = true;
+                    }
+                    playToggleSfx(nowOn);
+                    refreshInPlace(() -> showOwnerManagers(safeBack));
+                });
+                prow.addView(pb);
+            }
+            editor.addView(prow);
+        }
+
+        space(editor, 8);
+        editor.addView(label(L("Max subscription months they can grant", "अधिकतम सब्सक्रिप्शन महीने"), 13f, MUTED, true));
+        LinearLayout mRow = new LinearLayout(this);
+        mRow.setOrientation(LinearLayout.HORIZONTAL);
+        int[] choices = {1, 3, 6, 12};
+        for (int i = 0; i < choices.length; i++) {
+            final int mo = choices[i];
+            if (mo > actorMaxMo) continue;
+            boolean sel = staffEditorMaxMonths == mo;
+            Button mb = compactButton(mo + "m");
+            mb.setTextColor(sel ? DARK_ON_CYAN : TEXT);
+            mb.setBackground(rounded(sel ? GOLD : CARD2, 10));
+            LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) mlp.leftMargin = dp(6);
+            mb.setLayoutParams(mlp);
+            mb.setOnClickListener(v -> {
+                staffEditorEmail = email.getText().toString().trim();
+                staffEditorMaxMonths = mo;
+                playToggleSfx(true);
+                refreshInPlace(() -> showOwnerManagers(safeBack));
+            });
+            mRow.addView(mb);
+        }
+        editor.addView(mRow);
+        space(editor, 10);
+
+        Button saveBtn = bigButton("💾 " + L("Save & Sync Globally", "सेव और हर फोन पर सिंक करो"), CYAN, DARK_ON_CYAN);
+        saveBtn.setOnClickListener(v -> {
             String e = email.getText().toString().trim().toLowerCase(Locale.ROOT);
-            if (!isValidEmail(e)) { speak("सही ईमेल लिखो।"); return; }
+            if (!isValidEmail(e)) { speak("सही ईमेल लिखो।"); toast(L("Enter a valid Gmail.", "सही Gmail लिखो।")); return; }
             if (Store.OWNER_EMAIL.equalsIgnoreCase(e)) {
-                toast(L("Owner already has full access.", "ओनर के पास पहले से पूरा एक्सेस है।"));
+                toast(L("Owner already has immutable full access.", "ओनर के पास हमेशा पूरा एक्सेस है।"));
                 return;
             }
-            mutateServerManager("add", e);
+            List<String> chosen = new ArrayList<>(staffEditorPerms);
+            if ("admin".equals(staffEditorRole) && !chosen.contains("manage_staff")) chosen.add("manage_staff");
+            staffEditorEmail = "";
+            mutateServerStaff("upsert", e, staffEditorRole, chosen, staffEditorMaxMonths, () -> showOwnerManagers(safeBack));
         });
-        l.addView(add);
-        List<String> list = store.managers();
-        if (list.isEmpty()) {
-            l.addView(label(L("No managers yet.", "अभी कोई मैनेजर नहीं है।"), 14.5f, MUTED, false));
-        }
-        for (String m : list) {
-            LinearLayout c = cardBox();
-            c.addView(labelRaw("🛡 " + m, 16.5f, TEXT, false));
-            Button del = compactButton("🗑 " + L("Remove", "हटाओ"));
-            del.setOnClickListener(v -> confirm("मैनेजर हटाएँ?", m + " हर फोन से हट जाएगा।", () -> {
-                mutateServerManager("remove", m);
-            }));
-            c.addView(del);
-            l.addView(c);
+        editor.addView(saveBtn);
+        l.addView(editor);
+        space(l, 10);
+
+        // Current team list
+        List<JSONObject> snapshot;
+        synchronized (staffRolesCache) { snapshot = new ArrayList<>(staffRolesCache); }
+        if (!snapshot.isEmpty()) {
+            for (JSONObject entry : snapshot) {
+                String em = entry.optString("email", "");
+                String rl = entry.optString("role", "manager");
+                int mm = entry.optInt("max_premium_months", 12);
+                JSONArray pa = entry.optJSONArray("permissions");
+                List<String> pList = new ArrayList<>();
+                if (pa != null) for (int k = 0; k < pa.length(); k++) pList.add(pa.optString(k));
+                boolean isAdminRow = "admin".equals(rl);
+                LinearLayout c = cardBox();
+                c.addView(labelRaw((isAdminRow ? "🛡 ADMIN · " : "👤 MANAGER · ") + em, 15.5f, isAdminRow ? GOLD : TEXT, true));
+                StringBuilder sb = new StringBuilder();
+                for (int k = 0; k < pList.size(); k++) {
+                    if (k > 0) sb.append(", ");
+                    sb.append(permLabel(pList.get(k)));
+                }
+                c.addView(labelRaw((sb.length() == 0 ? L("No permissions", "कोई परमिशन नहीं") : sb.toString())
+                        + "\n⭐ Max: " + mm + "m", 13f, MUTED, false));
+                boolean canEditRow = isOwnerActor || !isAdminRow;
+                if (canEditRow) {
+                    LinearLayout actRow = new LinearLayout(this);
+                    actRow.setOrientation(LinearLayout.HORIZONTAL);
+                    Button editBtn = compactButton("✎ " + L("Edit", "बदलो"));
+                    editBtn.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                    editBtn.setOnClickListener(v -> {
+                        staffEditorEmail = em;
+                        staffEditorRole = isAdminRow && isOwnerActor ? "admin" : "manager";
+                        staffEditorPerms.clear();
+                        staffEditorPerms.addAll(pList);
+                        staffEditorMaxMonths = Math.min(actorMaxMo, Math.max(1, mm));
+                        refreshInPlace(() -> showOwnerManagers(safeBack));
+                    });
+                    Button delBtn = compactButton("🗑 " + L("Remove", "हटाओ"));
+                    LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                    dlp.leftMargin = dp(8);
+                    delBtn.setLayoutParams(dlp);
+                    delBtn.setOnClickListener(v -> confirm(L("Remove member?", "सदस्य हटाएँ?"),
+                            em + L(" will lose access on all phones.", " का एक्सेस हर फोन से हट जाएगा।"),
+                            () -> mutateServerStaff("remove", em, rl, pList, mm, () -> showOwnerManagers(safeBack))));
+                    actRow.addView(editBtn);
+                    actRow.addView(delBtn);
+                    c.addView(actRow);
+                }
+                l.addView(c);
+            }
+        } else {
+            List<String> list = store.managers();
+            if (list.isEmpty()) {
+                l.addView(label(L("No team members yet.", "अभी कोई टीम सदस्य नहीं है।"), 14.5f, MUTED, false));
+            }
+            for (String m : list) {
+                LinearLayout c = cardBox();
+                c.addView(labelRaw("👤 " + m, 16f, TEXT, false));
+                Button del = compactButton("🗑 " + L("Remove", "हटाओ"));
+                del.setOnClickListener(v -> confirm("मैनेजर हटाएँ?", m + " हर फोन से हट जाएगा।",
+                        () -> mutateServerStaff("remove", m, "manager", new ArrayList<>(), 12, () -> showOwnerManagers(safeBack))));
+                c.addView(del);
+                l.addView(c);
+            }
         }
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
-        back.setOnClickListener(v -> showOwnerControl());
+        back.setOnClickListener(v -> safeBack.run());
         l.addView(back);
         setScreen(l, true);
-        backAction = this::showOwnerControl;
+        backAction = safeBack;
     }
-    private void showOwnerAds() {
-        if (!requireOwnerUnlocked()) return;
+    private void showOwnerAds() { showOwnerAds(this::showOwnerControl); }
+    private void showOwnerAds(Runnable backTo) {
+        if (store.isOwner()) { if (!requireOwnerUnlocked()) return; }
+        else if (!store.hasPermission("manage_ads")) { showHome(); return; }
+        final Runnable safeBack = backTo != null ? backTo : (store.isOwner() ? this::showOwnerControl : this::showManagerPanel);
         LinearLayout l = column();
         l.addView(label("📢 Ads / विज्ञापन", 24, TEXT, true));
         space(l, 8);
@@ -12551,39 +13149,62 @@ public class MainActivity extends Activity {
         l.addView(save);
         Button toggle = bigButton(store.adsOn() ? "📢 Ads: ON" : "📢 Ads: OFF", CARD, TEXT);
         toggle.setOnClickListener(v -> {
-            store.setAdsOn(!store.adsOn());
-            speak(store.adsOn() ? "विज्ञापन चालू रखे हैं। सर्वर लगने पर दिखेंगे।" : "विज्ञापन बंद।");
-            showOwnerAds();
+            boolean nxt = !store.adsOn();
+            store.setAdsOn(nxt);
+            playToggleSfx(nxt);
+            speak(nxt ? "विज्ञापन चालू रखे हैं। सर्वर लगने पर दिखेंगे।" : "विज्ञापन बंद।");
+            refreshInPlace(() -> showOwnerAds(safeBack));
         });
         l.addView(toggle);
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
-        back.setOnClickListener(v -> showOwnerControl());
+        back.setOnClickListener(v -> safeBack.run());
         l.addView(back);
         setScreen(l, true);
-        backAction = this::showOwnerControl;
+        backAction = safeBack;
     }
-    private void showAuditLog() {
-        if (!requireOwnerUnlocked()) return;
+    private void showAuditLog() { showAuditLog(this::showOwnerControl); }
+    private void showAuditLog(Runnable backTo) {
+        if (store.isOwner()) { if (!requireOwnerUnlocked()) return; }
+        else if (!store.hasPermission("view_audit")) { showHome(); return; }
+        final Runnable safeBack = backTo != null ? backTo : (store.isOwner() ? this::showOwnerControl : this::showManagerPanel);
         LinearLayout l = column();
         l.addView(label("📜 Audit Log", 24, TEXT, true));
+        space(l, 6);
+        if (!serverAuditStatus.isEmpty()) l.addView(labelRaw(serverAuditStatus, 13.5f, CYAN, true));
+        Button loadSrv = compactButton("↻ " + L("Load live server audit", "लाइव सर्वर ऑडिट लोड करो"));
+        loadSrv.setOnClickListener(v -> syncServerAuditLog(() -> refreshInPlace(() -> showAuditLog(safeBack))));
+        l.addView(loadSrv);
         space(l, 8);
+        List<JSONObject> srvLogs;
+        synchronized (serverAuditCache) { srvLogs = new ArrayList<>(serverAuditCache); }
+        if (!srvLogs.isEmpty()) {
+            l.addView(label(L("Cloud Audit", "क्लाउड ऑडिट"), 14f, CYAN, true));
+            for (JSONObject o : srvLogs) {
+                LinearLayout c = cardBox();
+                c.addView(labelRaw(o.optString("action") + " — " + o.optString("detail"), 14.5f, TEXT, false));
+                c.addView(labelRaw(o.optString("at") + "  •  " + o.optString("by"), 12.5f, MUTED, false));
+                l.addView(c);
+            }
+            space(l, 8);
+        }
+        l.addView(label(L("On-Device Audit", "इस फोन का ऑडिट"), 14f, GOLD, true));
         JSONArray a = store.auditLog();
-        if (a.length() == 0) l.addView(label("अभी कोई बदलाव दर्ज नहीं है।", 16, MUTED, false));
+        if (a.length() == 0) l.addView(label("अभी कोई बदलाव दर्ज नहीं है।", 15, MUTED, false));
         SimpleDateFormat df = new SimpleDateFormat("dd MMM hh:mm a", Locale.US);
         for (int i = a.length() - 1; i >= 0; i--) {
             JSONObject o = a.optJSONObject(i);
             if (o == null) continue;
             LinearLayout c = cardBox();
-            c.addView(labelRaw(o.optString("action") + " — " + o.optString("detail"), 15.5f, TEXT, false));
+            c.addView(labelRaw(o.optString("action") + " — " + o.optString("detail"), 14.5f, TEXT, false));
             c.addView(labelRaw(df.format(new Date(o.optLong("at"))) + "  •  " + o.optString("by"),
-                    13, MUTED, false));
+                    12.5f, MUTED, false));
             l.addView(c);
         }
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
-        back.setOnClickListener(v -> showOwnerControl());
+        back.setOnClickListener(v -> safeBack.run());
         l.addView(back);
         setScreen(l, true);
-        backAction = this::showOwnerControl;
+        backAction = safeBack;
     }
     private void showOwnerGuide() {
         if (!requireOwnerUnlocked()) return;
@@ -12618,13 +13239,59 @@ public class MainActivity extends Activity {
     }
     private void showManagerPanel() {
         if (!store.isOwner() && !store.isManager()) { showHome(); return; }
+        if (store.serverEntitlementStale() && hasValidGoogleToken()) {
+            fetchEntitlementToken(false, () -> refreshInPlace(this::showManagerPanel));
+        }
         LinearLayout l = column();
-        l.addView(label("🛡 Manager Panel", 24, TEXT, true));
+        l.addView(label("🛡 " + (store.isAdmin() ? L("Admin Panel", "एडमिन पैनल") : L("Manager Panel", "मैनेजर पैनल")), 24, TEXT, true));
         space(l, 6);
-        l.addView(label("तुम सपोर्ट जवाब और प्रीमियम चालू कर सकते हो।", 15, MUTED, false));
-        l.addView(rowButton("💬", "Support Inbox", "सपोर्ट मैसेज",
-                () -> showOwnerSupport(this::showManagerPanel, "")));
-        l.addView(rowButton("⭐", "Activate Premium", "प्रीमियम चालू करो", () -> showPremiumForm(true)));
+        l.addView(label(L("Server-verified permissions only. Owner Control is strictly for " + Store.OWNER_EMAIL + ".",
+                "सिर्फ़ सर्वर से मिली परमिशन ही दिखेंगी। Owner Control सिर्फ़ ओनर Gmail पर खुलता है।"), 14f, MUTED, false));
+        int count = 0;
+        if (store.hasPermission("support_reply")) {
+            l.addView(rowButton("💬", L("Support Inbox", "सपोर्ट इनबॉक्स"), L("Reply to users", "यूज़र को जवाब दो"),
+                    () -> showOwnerSupport(this::showManagerPanel, "")));
+            count++;
+        }
+        if (store.hasPermission("premium_grant") || store.hasPermission("premium_revoke") || store.hasPermission("premium_lifetime")) {
+            l.addView(rowButton("⭐", L("Manage Premium", "प्रीमियम कंट्रोल"),
+                    L("Max " + store.maxPremiumMonths() + " month(s)", "अधिकतम " + store.maxPremiumMonths() + " महीना"),
+                    () -> showPremiumForm(true)));
+            count++;
+        }
+        if (store.hasPermission("manage_staff")) {
+            l.addView(rowButton("🛡", L("Team & Permissions", "टीम और परमिशन"),
+                    L("Add or edit Managers within your access", "अपनी परमिशन में मैनेजर बनाओ"),
+                    () -> showOwnerManagers(this::showManagerPanel)));
+            count++;
+        }
+        if (store.hasPermission("manage_users")) {
+            l.addView(rowButton("👥", L("Users", "यूज़र"), L("On-device accounts", "इस फोन के अकाउंट"),
+                    () -> showOwnerUsers(this::showManagerPanel)));
+            count++;
+        }
+        if (store.hasPermission("manage_ads")) {
+            l.addView(rowButton("📢", L("Ads Config", "विज्ञापन सेटिंग"), L("AdSense / Ads toggle", "विज्ञापन ऑन/ऑफ"),
+                    () -> showOwnerAds(this::showManagerPanel)));
+            count++;
+        }
+        if (store.hasPermission("manage_updates")) {
+            l.addView(rowButton("⬆", L("Update Popup Control", "अपडेट पॉपअप सेटिंग"),
+                    L("Live APK / Play Store popup", "लाइव अपडेट पॉपअप"),
+                    () -> showOwnerVersionConfig(this::showManagerPanel)));
+            count++;
+        }
+        if (store.hasPermission("view_audit")) {
+            l.addView(rowButton("📜", L("Audit Log", "ऑडिट लॉग"), L("Server & device changes", "सर्वर और फोन बदलाव"),
+                    () -> showAuditLog(this::showManagerPanel)));
+            count++;
+        }
+        if (count == 0) {
+            l.addView(label(L("No permissions assigned yet. Ask Owner.", "अभी कोई परमिशन नहीं मिली है। ओनर से पूछो।"), 15f, GOLD, true));
+        }
+        Button refreshBtn = compactButton("↻ " + L("Refresh live permissions", "लाइव परमिशन रिफ्रेश करो"));
+        refreshBtn.setOnClickListener(v -> fetchEntitlementToken(true, () -> refreshInPlace(this::showManagerPanel)));
+        l.addView(refreshBtn);
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
         back.setOnClickListener(v -> showHome());
         l.addView(back);

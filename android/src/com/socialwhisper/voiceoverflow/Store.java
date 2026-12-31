@@ -202,13 +202,22 @@ public final class Store {
         p.edit().putString("session_email", norm).apply();
     }
     public String sessionEmail(){ return p.getString("session_email",""); }
-    public void signOut(){ p.edit().remove("session_email").apply(); }
+    public void signOut(){
+        p.edit().remove("session_email").apply();
+        clearServerEntitlement();
+        clearServerManager();
+    }
     public JSONObject currentUser(){
         String e=sessionEmail(); return e.isEmpty()? null : findUser(e);
     }
     public boolean isOwner(){ return OWNER_EMAIL.equalsIgnoreCase(sessionEmail()); }
     public boolean isManager(){
         String e=sessionEmail(); if(e.isEmpty()) return false;
+        String entEm=p.getString("server_ent_email","");
+        if(!entEm.isEmpty() && e.equalsIgnoreCase(entEm)){
+            String r=p.getString("server_ent_role","user");
+            return "manager".equals(r) || "admin".equals(r);
+        }
         String checked=p.getString("server_manager_email","");
         if(!checked.isEmpty() && e.equalsIgnoreCase(checked)){
             return p.getBoolean("server_manager_ok", false);
@@ -216,6 +225,113 @@ public final class Store {
         JSONArray m=arr("managers");
         for(int i=0;i<m.length();i++) if(e.equalsIgnoreCase(m.optString(i))) return true;
         return false;
+    }
+    public boolean isAdmin(){
+        if(isOwner()) return false;
+        String e=sessionEmail(); if(e.isEmpty()) return false;
+        if(!e.equalsIgnoreCase(p.getString("server_ent_email",""))) return false;
+        return "admin".equals(p.getString("server_ent_role","user"));
+    }
+    public boolean isServerStaff(){ return isOwner() || isAdmin() || isManager(); }
+    public String serverRole(){
+        if(isOwner()) return "owner";
+        String e=sessionEmail();
+        if(!e.isEmpty() && e.equalsIgnoreCase(p.getString("server_ent_email",""))){
+            return p.getString("server_ent_role","user");
+        }
+        return isManager() ? "manager" : "user";
+    }
+    public List<String> serverPermissions(){
+        List<String> out=new ArrayList<>();
+        String e=sessionEmail();
+        if(e.isEmpty() || !e.equalsIgnoreCase(p.getString("server_ent_email",""))) return out;
+        try{
+            JSONArray a=new JSONArray(p.getString("server_ent_perms","[]"));
+            for(int i=0;i<a.length();i++){
+                String s=a.optString(i,"").trim();
+                if(!s.isEmpty() && !out.contains(s)) out.add(s);
+            }
+        }catch(Exception ignored){}
+        return out;
+    }
+    public boolean hasPermission(String perm){
+        if(isOwner()) return true;
+        if(perm==null || perm.isEmpty()) return false;
+        String e=sessionEmail();
+        if(e.isEmpty()) return false;
+        if(e.equalsIgnoreCase(p.getString("server_ent_email",""))){
+            String r=p.getString("server_ent_role","user");
+            if("user".equals(r)) return false;
+            if("admin".equals(r) && "manage_staff".equals(perm)) return true;
+            return serverPermissions().contains(perm);
+        }
+        // Unverified legacy manager fallback before first server response
+        return isManager() && ("support_reply".equals(perm) || "premium_grant".equals(perm));
+    }
+    public int maxPremiumMonths(){
+        if(isOwner()) return 12;
+        String e=sessionEmail();
+        if(!e.isEmpty() && e.equalsIgnoreCase(p.getString("server_ent_email",""))){
+            int m=p.getInt("server_ent_max_months", 0);
+            if(m==1 || m==3 || m==6 || m==12) return m;
+            return hasPermission("premium_grant") ? 12 : 0;
+        }
+        return isManager() ? 12 : 0;
+    }
+    public void setServerEntitlement(String email, String role, List<String> perms,
+                                     int maxMonths, boolean premium, long premiumUntil,
+                                     String token, long expMs){
+        String norm=email==null?"":email.trim().toLowerCase(java.util.Locale.ROOT);
+        if(norm.isEmpty()) return;
+        String safeRole = ("owner".equals(role) || "admin".equals(role) || "manager".equals(role)) ? role : "user";
+        JSONArray pa = new JSONArray();
+        if(perms!=null){ for(String s: perms){ if(s!=null && !s.trim().isEmpty()) pa.put(s.trim()); } }
+        int safeMo = (maxMonths==1 || maxMonths==3 || maxMonths==6 || maxMonths==12) ? maxMonths : 0;
+        p.edit()
+                .putString("server_ent_email", norm)
+                .putString("server_ent_role", safeRole)
+                .putString("server_ent_perms", pa.toString())
+                .putInt("server_ent_max_months", safeMo)
+                .putBoolean("server_ent_premium", premium)
+                .putLong("server_ent_premium_until", premiumUntil)
+                .putString("server_ent_token", token==null?"":token)
+                .putLong("server_ent_exp_ms", expMs)
+                .putLong("server_ent_at", System.currentTimeMillis())
+                .putBoolean("server_premium", premium)
+                .putString("server_manager_email", norm)
+                .putBoolean("server_manager_ok", "manager".equals(safeRole) || "admin".equals(safeRole))
+                .putLong("server_manager_at", System.currentTimeMillis())
+                .apply();
+    }
+    public void clearServerEntitlement(){
+        p.edit()
+                .remove("server_ent_email")
+                .remove("server_ent_role")
+                .remove("server_ent_perms")
+                .remove("server_ent_max_months")
+                .remove("server_ent_premium")
+                .remove("server_ent_premium_until")
+                .remove("server_ent_token")
+                .remove("server_ent_exp_ms")
+                .remove("server_ent_at")
+                .remove("server_premium")
+                .apply();
+    }
+    public String serverEntitlementToken(){ return p.getString("server_ent_token",""); }
+    public long serverEntitlementExpMs(){ return p.getLong("server_ent_exp_ms", 0L); }
+    public boolean serverEntitlementStale(){
+        String e=sessionEmail();
+        if(e.isEmpty() || !e.equalsIgnoreCase(p.getString("server_ent_email",""))) return true;
+        long exp=p.getLong("server_ent_exp_ms", 0L);
+        if(exp>0 && System.currentTimeMillis() > exp) return true;
+        return System.currentTimeMillis() - p.getLong("server_ent_at", 0L) > 240000L;
+    }
+    public boolean serverPremiumActive(){
+        String e=sessionEmail();
+        if(e.isEmpty() || !e.equalsIgnoreCase(p.getString("server_ent_email",""))) return false;
+        if(!p.getBoolean("server_ent_premium", false)) return false;
+        long until=p.getLong("server_ent_premium_until", 0L);
+        return until == -1L || until > System.currentTimeMillis();
     }
     public void setServerManager(String email, boolean ok){
         String norm=email==null?"":email.trim().toLowerCase(java.util.Locale.ROOT);
@@ -257,6 +373,10 @@ public final class Store {
     }
     public long pinLockRemainingMs(){
         return Math.max(0, p.getLong("pin_lock_until",0)-System.currentTimeMillis());
+    }
+    public int pinAttemptsLeft(){
+        if(pinLockRemainingMs()>0) return 0;
+        return Math.max(0, 5 - p.getInt("pin_fails",0));
     }
     public boolean verifyPin(String pin){
         if(pinLockRemainingMs()>0) return false;
@@ -329,10 +449,23 @@ public final class Store {
     }
     public boolean isPremium(String email){
         if(email==null||email.isEmpty()) return false;
-        return obj("premium").optLong(email.toLowerCase(java.util.Locale.ROOT),0) > System.currentTimeMillis();
+        String norm=email.trim().toLowerCase(java.util.Locale.ROOT);
+        if(norm.equalsIgnoreCase(p.getString("server_ent_email",""))){
+            return serverPremiumActive();
+        }
+        return obj("premium").optLong(norm,0) > System.currentTimeMillis();
     }
     public String premiumLabel(String email){
-        long exp=obj("premium").optLong(email==null?"":email.toLowerCase(java.util.Locale.ROOT),0);
+        String norm=email==null?"":email.trim().toLowerCase(java.util.Locale.ROOT);
+        if(!norm.isEmpty() && norm.equalsIgnoreCase(p.getString("server_ent_email",""))){
+            if(!p.getBoolean("server_ent_premium", false)) return "Free";
+            long until=p.getLong("server_ent_premium_until", 0L);
+            if(until==-1L) return "Premium Lifetime";
+            if(until<=System.currentTimeMillis()) return "Free";
+            long days=(until-System.currentTimeMillis())/(24L*3600*1000);
+            return "Premium ("+days+" दिन बाकी)";
+        }
+        long exp=obj("premium").optLong(norm,0);
         if(exp<=System.currentTimeMillis()) return "Free";
         if(exp==Long.MAX_VALUE) return "Premium Lifetime";
         long days=(exp-System.currentTimeMillis())/(24L*3600*1000);
