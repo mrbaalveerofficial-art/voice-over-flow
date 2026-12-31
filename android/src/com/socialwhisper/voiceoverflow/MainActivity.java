@@ -10,6 +10,7 @@ import android.content.ClipboardManager;
 import android.content.pm.ResolveInfo;
 import android.hardware.SensorPrivacyManager;
 import android.media.AudioDeviceInfo;
+import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.media.AudioRecordingConfiguration;
 import android.app.AlertDialog;
@@ -37,6 +38,7 @@ import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaPlayer;
 import android.media.MediaRecorder;
+import android.media.SoundPool;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -45,7 +47,11 @@ import android.content.res.AssetFileDescriptor;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.VibrationEffect;
+import android.os.VibrationAttributes;
 import android.os.Vibrator;
+import android.os.VibratorManager;
+import android.view.KeyEvent;
+import android.view.inputmethod.EditorInfo;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
@@ -195,7 +201,8 @@ public class MainActivity extends Activity {
     private File pendingInstallApk = null;
     private boolean verCfgBusy = false;
     private String verCfgStatus = "";
-    private int verCfgLatest = 42;
+    private boolean verCfgPublished = false;
+    private int verCfgLatest = 0;
     private int verCfgMin = 1;
     private String verCfgMsgHi = "";
     private String verCfgMsgEn = "";
@@ -398,6 +405,10 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         store = new Store(this);
         loadAccountPrefs();
+        if (prefs != null && !prefs.getBoolean("ui_sounds_v43_init", false)) {
+            prefs.edit().putBoolean("ui_sounds", true).putBoolean("ui_sounds_v43_init", true).apply();
+        }
+        initSfxPool();
         loadBundledFonts();
         tts = new TextToSpeech(this, status -> {
             if (status == TextToSpeech.SUCCESS) {
@@ -460,6 +471,7 @@ public class MainActivity extends Activity {
         stopDiagLive();
         stopPlayer();
         releaseSfxPlayer();
+        if (sfxPool != null) { try { sfxPool.autoPause(); } catch (Exception ignored) {} }
         try { if (tts != null) tts.stop(); } catch (Exception ignored) {}
         if (!lines.isEmpty()) {
             try { saveSessionState(); } catch (Exception ignored) {}
@@ -518,6 +530,12 @@ public class MainActivity extends Activity {
         if (mediaTempFile != null) { mediaTempFile.delete(); mediaTempFile = null; }
         stopPlayer();
         releaseSfxPlayer();
+        if (sfxPool != null) {
+            try { sfxPool.release(); } catch (Exception ignored) {}
+            sfxPool = null;
+            sfxIds.clear();
+            sfxLoaded.clear();
+        }
         if (recognizer != null) { try { recognizer.destroy(); } catch (Exception ignored) {} recognizer = null; }
         try { lineProcessor.shutdownNow(); } catch (Exception ignored) {}
         if (tts != null) {
@@ -1526,11 +1544,53 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) { /* local support thread already saved */ }
         }).start();
     }
+    private SoundPool sfxPool;
+    private final Map<String, Integer> sfxIds = new HashMap<>();
+    private final Set<String> sfxLoaded = new HashSet<>();
     private MediaPlayer sfxPlayer;
     private void releaseSfxPlayer() {
         if (sfxPlayer != null) {
             try { sfxPlayer.release(); } catch (Exception ignored) {}
             sfxPlayer = null;
+        }
+    }
+    private void initSfxPool() {
+        try {
+            if (sfxPool != null) return;
+            AudioAttributes attrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build();
+            SoundPool pool = new SoundPool.Builder()
+                    .setMaxStreams(4)
+                    .setAudioAttributes(attrs)
+                    .build();
+            pool.setOnLoadCompleteListener((sp, sampleId, status) -> {
+                if (status != 0) return;
+                synchronized (sfxLoaded) {
+                    for (Map.Entry<String, Integer> e : sfxIds.entrySet()) {
+                        if (e.getValue() == sampleId) {
+                            sfxLoaded.add(e.getKey());
+                            break;
+                        }
+                    }
+                }
+            });
+            sfxPool = pool;
+            String[] names = {"click", "toggle", "tap", "open", "close", "next", "error", "pass", "fail", "success", "warn", "save", "delete", "finish"};
+            for (String n : names) {
+                AssetFileDescriptor afd = null;
+                try {
+                    afd = getAssets().openFd("sfx/" + n + ".wav");
+                    int id = pool.load(afd, 1);
+                    sfxIds.put(n, id);
+                } catch (Exception ignored) {
+                } finally {
+                    if (afd != null) { try { afd.close(); } catch (Exception ignored) {} }
+                }
+            }
+        } catch (Exception ignored) {
+            sfxPool = null;
         }
     }
     private void playSfx(String name) {
@@ -1539,14 +1599,30 @@ public class MainActivity extends Activity {
                 || "count1".equals(name) || "count2".equals(name) || "count3".equals(name)) {
             return; // mic tap, lock, countdown & stop are strictly silent
         }
-        if (!prefs.getBoolean("ui_sounds", true)) return; // ON by default for options (separate from TalkBack)
+        if (prefs == null || !prefs.getBoolean("ui_sounds", true)) return; // ON by default for options (separate from TalkBack)
+        float vol = "click".equals(name) ? 0.68f
+                : ("toggle".equals(name) || "open".equals(name) || "close".equals(name) ? 0.52f : 0.42f);
         try {
-            releaseSfxPlayer(); // one at a time: rapid taps cannot pile up players
-            AssetFileDescriptor afd = getAssets().openFd("sfx/" + name + ".wav");
+            if (sfxPool == null) initSfxPool();
+            Integer sid = sfxIds.get(name);
+            boolean ready;
+            synchronized (sfxLoaded) { ready = sid != null && sfxLoaded.contains(name); }
+            if (sfxPool != null && sid != null && ready) {
+                int streamId = sfxPool.play(sid, vol, vol, 1, 0, 1.0f);
+                if (streamId != 0) return;
+            }
+        } catch (Exception ignored) {}
+        AssetFileDescriptor afd = null;
+        try {
+            releaseSfxPlayer();
+            afd = getAssets().openFd("sfx/" + name + ".wav");
             MediaPlayer mp = new MediaPlayer();
             sfxPlayer = mp;
+            mp.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build());
             mp.setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getLength());
-            float vol = "click".equals(name) ? 0.45f : ("toggle".equals(name) || "open".equals(name) || "close".equals(name) ? 0.36f : 0.30f);
             mp.setVolume(vol, vol);
             mp.setOnCompletionListener(p -> {
                 if (sfxPlayer == p) sfxPlayer = null;
@@ -1557,9 +1633,13 @@ public class MainActivity extends Activity {
                 try { p.release(); } catch (Exception ignored) {}
                 return true;
             });
-            mp.prepare(); mp.start();
-            afd.close();
-        } catch (Exception ignored) { releaseSfxPlayer(); }
+            mp.prepare();
+            mp.start();
+        } catch (Exception ignored) {
+            releaseSfxPlayer();
+        } finally {
+            if (afd != null) { try { afd.close(); } catch (Exception ignored) {} }
+        }
     }
     private void playToggleSfx(boolean on) { playSfx("toggle"); }
 
@@ -11549,12 +11629,32 @@ public class MainActivity extends Activity {
     /** Vibrate strictly on wrong Owner PIN/password only — nowhere else in the app. */
     private void vibrateWrongPin() {
         try {
-            Vibrator vib = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+            Vibrator vib = null;
+            if (Build.VERSION.SDK_INT >= 31) {
+                VibratorManager vm = (VibratorManager) getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                if (vm != null) vib = vm.getDefaultVibrator();
+            }
+            if (vib == null) {
+                vib = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+            }
             if (vib == null || !vib.hasVibrator()) return;
-            if (Build.VERSION.SDK_INT >= 26) {
-                vib.vibrate(VibrationEffect.createOneShot(200L, VibrationEffect.DEFAULT_AMPLITUDE));
+            long[] timings = new long[]{0L, 95L, 50L, 120L};
+            int[] amps = new int[]{0, 255, 0, 255};
+            if (Build.VERSION.SDK_INT >= 33) {
+                VibrationEffect fx = VibrationEffect.createWaveform(timings, amps, -1);
+                VibrationAttributes attrs = new VibrationAttributes.Builder()
+                        .setUsage(VibrationAttributes.USAGE_ALARM)
+                        .build();
+                vib.vibrate(fx, attrs);
+            } else if (Build.VERSION.SDK_INT >= 26) {
+                VibrationEffect fx = VibrationEffect.createWaveform(timings, amps, -1);
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build();
+                vib.vibrate(fx, attrs);
             } else {
-                vib.vibrate(200L);
+                vib.vibrate(timings, -1);
             }
         } catch (Exception ignored) {}
     }
@@ -11579,6 +11679,10 @@ public class MainActivity extends Activity {
         EditText pin = inputField(store.pinSet() ? L("Enter Owner password / PIN", "Owner पासवर्ड / PIN डालो")
                 : L("Create new Owner password (6+ chars)", "नया Owner पासवर्ड बनाओ (6+ अक्षर)"),
                 true, false);
+        final GradientDrawable pinBg = (pin.getBackground() instanceof GradientDrawable)
+                ? (GradientDrawable) pin.getBackground() : null;
+        pin.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        pin.setSingleLine(true);
         pin.setEnabled(!lockedOut);
         l.addView(pin);
         TextView pinError = label("", 14.5f, RED, true);
@@ -11661,11 +11765,27 @@ public class MainActivity extends Activity {
                             "गलत पासवर्ड · " + left + " कोशिशें बाकी"));
                 }
                 pinError.setVisibility(View.VISIBLE);
-                ObjectAnimator.ofFloat(pin, "translationX", 0f, -18f, 18f, -12f, 12f, -6f, 6f, 0f)
-                        .setDuration(320L).start();
+                if (pinBg != null) {
+                    pinBg.setStroke(dp(2), RED);
+                    ui.postDelayed(() -> {
+                        try { pinBg.setStroke(dp(1), BORDER); } catch (Exception ignored) {}
+                    }, 1200L);
+                }
+                ObjectAnimator.ofFloat(pin, "translationX", 0f, -24f, 24f, -18f, 18f, -10f, 10f, 0f)
+                        .setDuration(380L).start();
+                ObjectAnimator.ofFloat(pinError, "translationX", 0f, -14f, 14f, -8f, 8f, 0f)
+                        .setDuration(340L).start();
                 vibrateWrongPin();
                 speak(L("Wrong password.", "गलत पासवर्ड।"));
             }
+        });
+        pin.setOnEditorActionListener((tv, actionId, ev) -> {
+            if (actionId == EditorInfo.IME_ACTION_DONE || actionId == EditorInfo.IME_ACTION_GO
+                    || (ev != null && ev.getKeyCode() == KeyEvent.KEYCODE_ENTER && ev.getAction() == KeyEvent.ACTION_DOWN)) {
+                if (go.isEnabled()) go.performClick();
+                return true;
+            }
+            return false;
         });
         l.addView(go);
         if (store.pinSet()) {
@@ -12378,7 +12498,7 @@ public class MainActivity extends Activity {
             if (android.os.Build.VERSION.SDK_INT >= 28) return (int) pi.getLongVersionCode();
             return pi.versionCode;
         } catch (Exception e) {
-            return 42;
+            return 43;
         }
     }
     private void checkForAppUpdate(boolean forceRecheck) {
@@ -12399,7 +12519,8 @@ public class MainActivity extends Activity {
                 JSONObject r = readJson(c);
                 c.disconnect();
                 if (r == null || !r.optBoolean("ok", false)) return;
-                int latestVc = r.optInt("latestVersionCode", myVc);
+                boolean published = r.optBoolean("updatePublished", false);
+                int latestVc = r.optInt("latestVersionCode", 0);
                 int minVc = r.optInt("minSupportedVersionCode", 1);
                 boolean forceFlag = r.optBoolean("forceUpdate", false);
                 String msgHi = r.optString("updateMessageHi", r.optString("updateMessage", ""));
@@ -12409,7 +12530,8 @@ public class MainActivity extends Activity {
                 String apkUrl = r.optString("updateUrl", "");
                 int deferredVc = prefs.getInt("update_later_vc", -1);
                 long deferredAt = prefs.getLong("update_later_at_ms", 0L);
-                UpdateLogic.Action act = UpdateLogic.decide(myVc, latestVc, minVc, forceFlag,
+                UpdateLogic.Action act = UpdateLogic.decidePublished(published, playUrl, apkUrl,
+                        myVc, latestVc, minVc, forceFlag,
                         deferredVc, deferredAt, System.currentTimeMillis());
                 if (act == UpdateLogic.Action.NONE) {
                     ui.post(() -> forceUpdateBlocking = false);
@@ -12703,15 +12825,20 @@ public class MainActivity extends Activity {
                 JSONObject r = readJson(c);
                 c.disconnect();
                 if (r != null && r.optBoolean("ok", false)) {
-                    verCfgLatest = r.optInt("latestVersionCode", currentVersionCode());
+                    verCfgPublished = r.optBoolean("updatePublished", false);
+                    int lv = r.optInt("latestVersionCode", 0);
+                    verCfgLatest = lv > 0 ? lv : currentVersionCode();
                     verCfgMin = r.optInt("minSupportedVersionCode", 1);
                     verCfgUrl = r.optString("updateUrl", "");
                     verCfgPlayUrl = r.optString("playStoreUrl", "");
                     verCfgMsgHi = r.optString("updateMessageHi", "");
                     verCfgMsgEn = r.optString("updateMessageEn", "");
                     verCfgForce = r.optBoolean("forceUpdate", false);
-                    verCfgStatus = L("Loaded live config (latest vc " + verCfgLatest + ")",
-                            "लाइव सेटिंग लोड हो गई (latest vc " + verCfgLatest + ")");
+                    verCfgStatus = verCfgPublished
+                            ? L("LIVE update popup ON (latest vc " + verCfgLatest + ")",
+                                "लाइव अपडेट पॉपअप चालू है (latest vc " + verCfgLatest + ")")
+                            : L("Update popup is OFF (hidden from all users)",
+                                "अपडेट पॉपअप बंद है (किसी को नहीं दिख रहा)");
                 }
             } catch (Exception e) {
                 verCfgStatus = L("Offline — could not load live config.", "ऑफ़लाइन — सेटिंग लोड नहीं हुई।");
@@ -12734,16 +12861,22 @@ public class MainActivity extends Activity {
         if (!verCfgStatus.isEmpty()) {
             l.addView(labelRaw(verCfgStatus, 13.5f, CYAN, true));
         }
+        l.addView(label(verCfgPublished
+                ? L("● Status: PUBLISHED (users with older versionCode see popup)",
+                    "● स्थिति: चालू (पुराने ऐप वालों को अपडेट दिखेगा)")
+                : L("○ Status: OFF (hidden — first-time & current users see no popup)",
+                    "○ स्थिति: बंद (किसी भी नए यूज़र को अपडेट पॉपअप नहीं दिखेगा)"),
+                13.5f, verCfgPublished ? GREEN : MUTED, true));
         Button loadLive = compactButton("↻ " + L("Load live values", "लाइव वैल्यू लाओ"));
-        loadLive.setOnClickListener(v -> syncVersionConfigFromServer(() -> refreshInPlace(this::showOwnerVersionConfig)));
+        loadLive.setOnClickListener(v -> syncVersionConfigFromServer(() -> refreshInPlace(() -> showOwnerVersionConfig(safeBack))));
         l.addView(loadLive);
         space(l, 8);
 
         l.addView(label(L("Latest versionCode (current app = " + currentVersionCode() + ")",
                 "नया versionCode (अभी का ऐप = " + currentVersionCode() + ")"), 13.5f, TEXT, true));
-        EditText latestEt = inputField("e.g. 40", false, false);
+        EditText latestEt = inputField("e.g. " + currentVersionCode(), false, false);
         latestEt.setInputType(InputType.TYPE_CLASS_NUMBER);
-        latestEt.setText(String.valueOf(verCfgLatest));
+        latestEt.setText(String.valueOf(verCfgLatest > 0 ? verCfgLatest : currentVersionCode()));
         l.addView(latestEt);
 
         l.addView(label(L("Minimum supported versionCode", "कम से कम ज़रूरी versionCode"), 13.5f, TEXT, true));
@@ -12785,11 +12918,11 @@ public class MainActivity extends Activity {
             verCfgMsgEn = enEt.getText().toString();
             verCfgUrl = urlEt.getText().toString();
             verCfgPlayUrl = playEt.getText().toString();
-            refreshInPlace(this::showOwnerVersionConfig);
+            refreshInPlace(() -> showOwnerVersionConfig(safeBack));
         });
         l.addView(forceBtn);
 
-        Button save = bigButton("💾  " + L("Save live to all phones", "सभी फोन पर लाइव सेव करो"), CYAN, DARK_ON_CYAN);
+        Button save = bigButton("⬆  " + L("Push Update Live to All Phones", "सभी फोन पर अपडेट लाइव पुश करो"), CYAN, DARK_ON_CYAN);
         save.setOnClickListener(v -> {
             if (!hasValidGoogleToken()) {
                 toast(L("Refresh Google Sign-In first.", "पहले Google साइन-इन रिफ्रेश करो।"));
@@ -12810,12 +12943,18 @@ public class MainActivity extends Activity {
                 toast(L("Invalid Play Store URL.", "सही Play Store लिंक डालो।"));
                 return;
             }
+            if (uApk.isEmpty() && uPlay.isEmpty()) {
+                toast(L("Add an APK https:// link or Play Store link before pushing an update.",
+                        "अपडेट पुश करने से पहले APK https:// लिंक या Play Store लिंक डालो।"));
+                return;
+            }
             verCfgLatest = lvc; verCfgMin = mvc; verCfgMsgHi = mHi; verCfgMsgEn = mEn;
             verCfgUrl = uApk; verCfgPlayUrl = uPlay;
             final String tok = googleAccessToken();
             new Thread(() -> {
                 try {
                     JSONObject req = new JSONObject();
+                    req.put("updatePublished", true);
                     req.put("latestVersionCode", lvc);
                     req.put("minSupportedVersionCode", mvc);
                     req.put("updateMessageHi", mHi);
@@ -12826,23 +12965,24 @@ public class MainActivity extends Activity {
                     JSONObject r = httpJsonWithAuth(ADMIN_VERSION_CONFIG_ENDPOINT, "POST", req.toString(), tok);
                     int code = r.optInt("_http_status", 0);
                     if (code == 200 && r.optBoolean("ok", false)) {
+                        verCfgPublished = true;
                         boolean dur = r.optBoolean("durable", false);
                         verCfgStatus = dur
-                                ? L("Saved live to VOF_KV ✓ (latest vc " + lvc + ")",
-                                    "लाइव सेव हो गया ✓ (latest vc " + lvc + ")")
+                                ? L("Update PUBLISHED live ✓ (latest vc " + lvc + ")",
+                                    "अपडेट लाइव पुश हो गया ✓ (latest vc " + lvc + ")")
                                 : L("Saved (bind VOF_KV in Cloudflare for permanent storage)",
                                     "सेव हुआ (स्थायी सेव के लिए VOF_KV जोड़ो)");
                         ui.post(() -> {
-                            toast(L("Update popup saved live ✓", "अपडेट पॉपअप लाइव सेव हो गया ✓"));
-                            refreshInPlace(this::showOwnerVersionConfig);
+                            toast(L("Update pushed live ✓", "अपडेट लाइव पुश हो गया ✓"));
+                            refreshInPlace(() -> showOwnerVersionConfig(safeBack));
                         });
                     } else if (code == 401 || code == 403) {
                         clearGoogleToken();
-                        verCfgStatus = L("Google session expired — sign in again.", "Google सेशन समाप्त — फिर साइन-इन करो।");
-                        ui.post(() -> { toast(verCfgStatus); refreshInPlace(this::showOwnerVersionConfig); });
+                        verCfgStatus = L("Google session expired or not allowed.", "Google सेशन समाप्त या अनुमति नहीं।");
+                        ui.post(() -> { toast(verCfgStatus); refreshInPlace(() -> showOwnerVersionConfig(safeBack)); });
                     } else if (code == 404 || code == 405) {
                         verCfgStatus = L("Deploy updated web/_worker.js first.", "पहले नया web/_worker.js डिप्लॉय करो।");
-                        ui.post(() -> { toast(verCfgStatus); refreshInPlace(this::showOwnerVersionConfig); });
+                        ui.post(() -> { toast(verCfgStatus); refreshInPlace(() -> showOwnerVersionConfig(safeBack)); });
                     } else {
                         String err = r.optString("error", "error_" + code);
                         ui.post(() -> toast(L("Failed: " + err, "फेल: " + err)));
@@ -12853,6 +12993,41 @@ public class MainActivity extends Activity {
             }).start();
         });
         l.addView(save);
+
+        Button hideBtn = bigButton("🔕  " + L("Turn OFF / Hide Update Popup", "अपडेट पॉपअप बंद करो"), CARD, GOLD);
+        hideBtn.setOnClickListener(v -> {
+            if (!hasValidGoogleToken()) {
+                toast(L("Refresh Google Sign-In first.", "पहले Google साइन-इन रिफ्रेश करो।"));
+                startGoogleSignIn();
+                return;
+            }
+            final String tok = googleAccessToken();
+            new Thread(() -> {
+                try {
+                    JSONObject req = new JSONObject();
+                    req.put("updatePublished", false);
+                    req.put("forceUpdate", false);
+                    JSONObject r = httpJsonWithAuth(ADMIN_VERSION_CONFIG_ENDPOINT, "POST", req.toString(), tok);
+                    int code = r.optInt("_http_status", 0);
+                    if (code == 200 && r.optBoolean("ok", false)) {
+                        verCfgPublished = false;
+                        verCfgForce = false;
+                        verCfgStatus = L("Update popup turned OFF — hidden from all users ✓",
+                                "अपडेट पॉपअप बंद हो गया — अब किसी को नहीं दिखेगा ✓");
+                        ui.post(() -> {
+                            toast(verCfgStatus);
+                            refreshInPlace(() -> showOwnerVersionConfig(safeBack));
+                        });
+                    } else {
+                        String err = r.optString("error", "error_" + code);
+                        ui.post(() -> toast(L("Failed: " + err, "फेल: " + err)));
+                    }
+                } catch (Exception e) {
+                    ui.post(() -> toast(L("Offline — not updated.", "ऑफ़लाइन — अपडेट नहीं हुआ।")));
+                }
+            }).start();
+        });
+        l.addView(hideBtn);
 
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
         back.setOnClickListener(v -> safeBack.run());

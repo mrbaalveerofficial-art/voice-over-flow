@@ -26,6 +26,14 @@ public final class UpdateLogic {
         return Action.OPTIONAL;
     }
 
+    /** Only show an update popup when the Owner explicitly published it with a valid APK or Play Store URL. */
+    public static Action decidePublished(boolean updatePublished, String playStoreUrl, String updateUrl,
+                                         int currentVc, int latestVc, int minSupportedVc,
+                                         boolean forceFlag, int deferredVc, long deferredAtMs, long nowMs) {
+        if (!updatePublished || resolveTarget(playStoreUrl, updateUrl).isEmpty()) return Action.NONE;
+        return decide(currentVc, latestVc, minSupportedVc, forceFlag, deferredVc, deferredAtMs, nowMs);
+    }
+
     public static boolean isValidPlayUrl(String url) {
         if (url == null) return false;
         String u = url.trim();

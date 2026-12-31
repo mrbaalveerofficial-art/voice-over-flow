@@ -268,13 +268,14 @@ async function getVersionConfig(env) {
     const raw = await kvGet(env, 'version_config');
     if (raw) saved = JSON.parse(raw) || {};
   } catch (e) { saved = {}; }
-  const envLatest = parseInt((env && env.APP_LATEST_VERSION_CODE) || '42', 10) || 42;
+  const envLatestRaw = env && env.APP_LATEST_VERSION_CODE ? parseInt(env.APP_LATEST_VERSION_CODE, 10) : 0;
+  const envLatest = Number.isFinite(envLatestRaw) && envLatestRaw > 0 ? envLatestRaw : 0;
   const envMin = parseInt((env && env.APP_MIN_VERSION_CODE) || '1', 10) || 1;
   const latestVersionCode = typeof saved.latestVersionCode === 'number' && saved.latestVersionCode >= 1
     ? Math.round(saved.latestVersionCode) : envLatest;
   const rawMin = typeof saved.minSupportedVersionCode === 'number' && saved.minSupportedVersionCode >= 1
     ? Math.round(saved.minSupportedVersionCode) : envMin;
-  const minSupportedVersionCode = Math.min(latestVersionCode, rawMin);
+  const minSupportedVersionCode = latestVersionCode > 0 ? Math.min(latestVersionCode, rawMin) : 1;
   const updateUrl = typeof saved.updateUrl === 'string' && isSafeHttpsUrl(saved.updateUrl)
     ? saved.updateUrl.trim()
     : (isSafeHttpsUrl(env && env.APP_UPDATE_URL) ? env.APP_UPDATE_URL.trim() : '');
@@ -288,8 +289,15 @@ async function getVersionConfig(env) {
     ? saved.updateMessageEn.trim().slice(0, 500)
     : ((env && env.APP_UPDATE_MESSAGE_EN) || 'Update the app for new fixes and improved voice quality.');
   const forceUpdate = saved.forceUpdate !== undefined ? !!saved.forceUpdate : ((env && env.APP_FORCE_UPDATE) === '1');
+  const hasTarget = isSafePlayUrl(playStoreUrl) || isSafeHttpsUrl(updateUrl);
+  const explicitPublished = saved.updatePublished !== undefined
+    ? !!saved.updatePublished
+    : (envLatest > 0 && hasTarget);
+  const updatePublished = explicitPublished && latestVersionCode > 0 && hasTarget;
   return {
-    latestVersionCode,
+    updatePublished,
+    latestVersionCode: updatePublished ? latestVersionCode : 0,
+    savedLatestVersionCode: latestVersionCode,
     minSupportedVersionCode,
     updateUrl,
     playStoreUrl,
@@ -307,18 +315,22 @@ async function handleVersionCheck(request, env) {
   const vcRaw = url.searchParams.get('versionCode') || url.searchParams.get('vc') || '0';
   const yourVersionCode = parseInt(vcRaw, 10) || 0;
   const lang = (url.searchParams.get('lang') || 'en').trim().toLowerCase();
-  const updateAvailable = yourVersionCode > 0
-    ? yourVersionCode < cfg.latestVersionCode
-    : isNewerVersion(cfg.latest_version, yours);
+  // Only report an update when the Owner has explicitly published one with a valid URL
+  const updateAvailable = cfg.updatePublished && (
+    yourVersionCode > 0
+      ? yourVersionCode < cfg.latestVersionCode
+      : isNewerVersion(cfg.latest_version, yours)
+  );
   const mustUpdate = updateAvailable && (cfg.forceUpdate
     || (yourVersionCode > 0 && yourVersionCode < cfg.minSupportedVersionCode));
   const updateMessage = lang.startsWith('hi') ? cfg.updateMessageHi : cfg.updateMessageEn;
   return json({
     ok: true,
+    updatePublished: cfg.updatePublished,
     latest_version: cfg.latest_version,
     your_version: yours,
     yourVersionCode,
-    latestVersionCode: cfg.latestVersionCode,
+    latestVersionCode: cfg.updatePublished ? cfg.latestVersionCode : 0,
     minSupportedVersionCode: cfg.minSupportedVersionCode,
     updateUrl: cfg.updateUrl,
     playStoreUrl: cfg.playStoreUrl,
@@ -343,13 +355,15 @@ async function handleAdminVersionConfig(request, env) {
   let body = {};
   try { body = await request.json(); } catch (e) { return json({ ok: false, error: 'invalid_json' }, 400); }
   const cur = await getVersionConfig(env);
+  const wantPublished = body.updatePublished !== undefined ? !!body.updatePublished : true;
+  const fallbackLatest = cur.savedLatestVersionCode > 0 ? cur.savedLatestVersionCode : 1;
   const latestVersionCode = body.latestVersionCode !== undefined
-    ? Math.max(1, Math.min(1000000, Math.round(Number(body.latestVersionCode) || cur.latestVersionCode)))
-    : cur.latestVersionCode;
+    ? Math.max(0, Math.min(1000000, Math.round(Number(body.latestVersionCode) || 0)))
+    : (wantPublished ? fallbackLatest : cur.savedLatestVersionCode);
   const rawMin = body.minSupportedVersionCode !== undefined
     ? Math.max(1, Math.round(Number(body.minSupportedVersionCode) || cur.minSupportedVersionCode))
     : cur.minSupportedVersionCode;
-  const minSupportedVersionCode = Math.min(latestVersionCode, rawMin);
+  const minSupportedVersionCode = latestVersionCode > 0 ? Math.min(latestVersionCode, rawMin) : 1;
   let updateUrl = cur.updateUrl;
   if (typeof body.updateUrl === 'string') {
     const u = body.updateUrl.trim();
@@ -362,12 +376,21 @@ async function handleAdminVersionConfig(request, env) {
     if (p && !isSafePlayUrl(p)) return json({ ok: false, error: 'invalid_play_store_url' }, 400);
     playStoreUrl = p;
   }
+  if (wantPublished) {
+    if (latestVersionCode < 1) {
+      return json({ ok: false, error: 'invalid_latest_version_code' }, 400);
+    }
+    if (!isSafePlayUrl(playStoreUrl) && !isSafeHttpsUrl(updateUrl)) {
+      return json({ ok: false, error: 'update_url_required_to_publish' }, 400);
+    }
+  }
   const updateMessageHi = typeof body.updateMessageHi === 'string'
     ? body.updateMessageHi.trim().slice(0, 500) : cur.updateMessageHi;
   const updateMessageEn = typeof body.updateMessageEn === 'string'
     ? body.updateMessageEn.trim().slice(0, 500) : cur.updateMessageEn;
   const forceUpdate = typeof body.forceUpdate === 'boolean' ? body.forceUpdate : cur.forceUpdate;
   const next = {
+    updatePublished: wantPublished,
     latestVersionCode,
     minSupportedVersionCode,
     updateUrl,
@@ -379,7 +402,8 @@ async function handleAdminVersionConfig(request, env) {
     updatedBy: actor.email,
   };
   const backend = await kvPut(env, 'version_config', JSON.stringify(next), 31536000);
-  await appendServerAudit(env, 'version_config_update', 'latest=' + latestVersionCode + ' force=' + forceUpdate, actor.email);
+  await appendServerAudit(env, 'version_config_update',
+    'published=' + wantPublished + ' latest=' + latestVersionCode + ' force=' + forceUpdate, actor.email);
   return json({ ok: true, durable: backend === 'kv', config: next });
 }
 async function handleSupportSubmit(request, env) {
