@@ -202,6 +202,15 @@ public class MainActivity extends Activity {
     private boolean verCfgBusy = false;
     private String verCfgStatus = "";
     private boolean verCfgPublished = false;
+    private boolean serverLiveChatEnabled = false;
+    private final List<File> fullTakes = new ArrayList<>();
+    private int fullRetakeIndex = -1;
+    private int fullTakeCounter = 0;
+    private String supportCategory = "Recording / Mic";
+    private String supportScreenshotB64 = "";
+    private File supportScreenshotFile = null;
+    private String supportScreenshotName = "";
+    private static final int REQ_PICK_SCREENSHOT = 2044;
     private int verCfgLatest = 0;
     private int verCfgMin = 1;
     private String verCfgMsgHi = "";
@@ -1077,7 +1086,9 @@ public class MainActivity extends Activity {
                                 if (m == null) continue;
                                 if (store.mergeSupportMessage(em, m.optString("id", ""),
                                         m.optString("from", ""), m.optString("text", ""),
-                                        m.optBoolean("team", false))) merged++;
+                                        m.optBoolean("team", false),
+                                        m.optString("category", ""),
+                                        m.optString("screenshot_b64", ""))) merged++;
                             }
                         }
                     }
@@ -1429,6 +1440,9 @@ public class MainActivity extends Activity {
         }
         String otpFrom = r.optString("otp_sender", "");
         if (!otpFrom.isEmpty()) serverOtpSender = otpFrom;
+        if (r.has("live_chat_enabled")) {
+            serverLiveChatEnabled = r.optBoolean("live_chat_enabled", false);
+        }
         synchronized (remoteDisabledFeatures) {
             remoteDisabledFeatures.clear();
             JSONArray df = r.optJSONArray("disabled_features");
@@ -1524,24 +1538,36 @@ public class MainActivity extends Activity {
         }).start();
     }
     private void submitSupportToServer(String email, String text) {
+        submitSupportToServer(email, text, "", "");
+    }
+    private void submitSupportToServer(String email, String text, String category, String screenshotB64) {
         new Thread(() -> {
             try {
                 JSONObject req = new JSONObject();
-                req.put("email", email); req.put("text", text);
-                req.put("version", APP_VERSION);
+                req.put("email", email);
+                req.put("text", text);
+                req.put("version", APP_VERSION + " (vc" + currentVersionCode() + ")");
+                if (category != null && !category.trim().isEmpty()) req.put("category", category.trim());
+                if (screenshotB64 != null && !screenshotB64.isEmpty()) req.put("screenshot_b64", screenshotB64);
                 signRequest(req, "support-submit");
                 HttpURLConnection c = (HttpURLConnection) new URL(SUPPORT_SUBMIT_ENDPOINT).openConnection();
                 c.setRequestMethod("POST"); c.setDoOutput(true);
-                c.setConnectTimeout(8000); c.setReadTimeout(8000);
+                c.setConnectTimeout(10000); c.setReadTimeout(15000);
                 c.setRequestProperty("Content-Type", "application/json");
                 try (OutputStream os = c.getOutputStream()) {
                     os.write(req.toString().getBytes(StandardCharsets.UTF_8));
                 }
                 JSONObject r = readJson(c);
                 String ticket = r.optString("ticket", "");
-                if (!ticket.isEmpty()) ui.post(() -> toast(
-                        L("Ticket ", "टिकट ") + ticket));
-            } catch (Exception ignored) { /* local support thread already saved */ }
+                if (!ticket.isEmpty()) {
+                    ui.post(() -> toast(L("Feedback sent · Ticket " + ticket, "फीडबैक मिल गया · टिकट " + ticket)));
+                } else {
+                    String err = r.optString("error", "");
+                    if (!err.isEmpty()) ui.post(() -> toast(L("Server note: " + err, "सर्वर नोट: " + err)));
+                }
+            } catch (Exception ignored) {
+                ui.post(() -> toast(L("Saved on phone — will sync when online.", "फोन पर सेव — इंटरनेट आने पर भेज सकते हैं।")));
+            }
         }).start();
     }
     private SoundPool sfxPool;
@@ -2374,7 +2400,8 @@ public class MainActivity extends Activity {
             b.setSoundEffectsEnabled(false);
             ImageView iv = Icons.view(this, t[1], active ? CYAN : MUTED, 20);
             b.addView(iv, new LinearLayout.LayoutParams(dp(20), dp(20)));
-            TextView tv = label(Lang.t(t[0]), 10.5f, active ? CYAN : MUTED, active);
+            String tabLbl = Lang.t(t[0]);
+            TextView tv = label(tabLbl, tabLbl.length() > 9 ? 9.5f : 10.5f, active ? CYAN : MUTED, active);
             tv.setSingleLine(true);
             tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
             tv.setGravity(Gravity.CENTER);
@@ -4625,6 +4652,9 @@ public class MainActivity extends Activity {
         Arrays.fill(firstTry, true);
         current = 0;
         discardedTakes = 0;
+        fullTakes.clear();
+        fullRetakeIndex = -1;
+        fullTakeCounter = 0;
         clearPendingTakeAndVerdict();
         // v31: no stale processed/final from a previous session/script
         processedCache.clear(); processedKey.clear();
@@ -4670,7 +4700,7 @@ public class MainActivity extends Activity {
         List<String> hard = TextUtil.hardWords(script);
         StringBuilder rep = new StringBuilder();
         rep.append("कुल शब्द: ").append(words).append("  •  समय लगभग ").append(secs).append(" सेकंड\n");
-        rep.append("लाइनें: ").append(lines.size()).append("\n\n");
+        rep.append(fullScriptMode() ? "मोड: फुल स्क्रिप्ट (कितने भी नंबर्ड टेक ले सकते हो)\n\n" : "लाइनें: " + lines.size() + "\n\n");
         rep.append("🎣 हुक: ").append(hook).append("\n\n");
         rep.append("💥 पेऑफ़: ").append(payoff).append("\n\n");
         rep.append(hasCta ? "👍 सी टी ए है — वजह के साथ रखो, पेऑफ़ के बाद।\n"
@@ -4764,7 +4794,36 @@ public class MainActivity extends Activity {
         g.setStroke(dp(1), STUDIO_BORDER);
         return g;
     }
+    private boolean isFullMultiMode() {
+        return !practiceMode && lines.size() == 1
+                && (fullScriptMode() || TextUtil.wordCount(lines.get(0)) > 25);
+    }
+    private int fullTakeCount() {
+        int n = 0;
+        for (File f : fullTakes) if (f != null && f.exists()) n++;
+        return n;
+    }
+    private File newFullTakeFile() {
+        fullTakeCounter++;
+        return new File(takesDir(), "full_take_" + fullTakeCounter + "_" + System.currentTimeMillis() + ".wav");
+    }
     private String studioIdleHint() {
+        if (isFullMultiMode()) {
+            if (fullRetakeIndex >= 0 && fullRetakeIndex < fullTakes.size()) {
+                int num = fullRetakeIndex + 1;
+                return holdMode()
+                        ? L("Hold mic to replace Take #" + num + ", release to save",
+                            "टेक #" + num + " बदलने के लिए माइक दबाकर बोलो")
+                        : L("Tap mic to replace Take #" + num + ", tap again to save",
+                            "टेक #" + num + " बदलने के लिए माइक दबाओ");
+            }
+            int nextNum = fullTakes.size() + 1;
+            return holdMode()
+                    ? L("Hold mic to record Take #" + nextNum + " (unlimited takes)",
+                        "टेक #" + nextNum + " रिकॉर्ड करने के लिए माइक दबाकर बोलो")
+                    : L("Tap mic to record Take #" + nextNum + " (unlimited takes)",
+                        "टेक #" + nextNum + " रिकॉर्ड करने के लिए माइक दबाओ");
+        }
         return holdMode()
                 ? L("Hold anywhere on mic, speak, release to process.",
                     "माइक पर कहीं भी दबाकर रखो, बोलो, छोड़ते ही जाँच होगी")
@@ -4887,6 +4946,7 @@ public class MainActivity extends Activity {
         return b;
     }
     private int savedTakeCount() {
+        if (isFullMultiMode()) return fullTakeCount();
         int n = 0;
         for (File t : takes) if (t != null && t.exists()) n++;
         return n;
@@ -4970,11 +5030,15 @@ public class MainActivity extends Activity {
         LinearLayout progRow = new LinearLayout(this);
         progRow.setOrientation(LinearLayout.HORIZONTAL);
         progRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView lineOf = label(L("Line " + (current + 1) + " of " + lines.size()
+        boolean fullMultiHdr = isFullMultiMode();
+        TextView lineOf = label(fullMultiHdr
+                ? L("Full Script · " + fullTakeCount() + " takes saved",
+                    "फुल स्क्रिप्ट · " + fullTakeCount() + " टेक सेव")
+                : (L("Line " + (current + 1) + " of " + lines.size()
                         + " · " + savedTakeCount() + " saved",
                         "लाइन " + (current + 1) + " / " + lines.size()
                         + " · " + savedTakeCount() + " सेव")
-                + (practiceMode ? " • Practice" : ""), 15, MUTED, false);
+                    + (practiceMode ? " • Practice" : "")), 15, fullMultiHdr ? CYAN : MUTED, fullMultiHdr);
         lineOf.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         progRow.addView(lineOf);
@@ -5015,6 +5079,7 @@ public class MainActivity extends Activity {
                 android.R.attr.progressBarStyleHorizontal);
         progress.setMax(Math.max(1, lines.size()));
         progress.setProgress(current);
+        progress.setVisibility(fullMultiHdr ? View.GONE : View.VISIBLE);
         l.addView(progress, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(5)));
         space(l, 14);
@@ -5636,6 +5701,113 @@ public class MainActivity extends Activity {
         l.addView(paceLabel);
         space(l, 10);
 
+        // ---- Full Script Mode: unlimited numbered takes + retake replace + Produce Voice Over ----
+        if (isFullMultiMode()) {
+            if (fullRetakeIndex >= 0 && fullRetakeIndex < fullTakes.size()) {
+                LinearLayout retBanner = cardBox();
+                GradientDrawable rbBg = rounded(Color.parseColor("#332709"), 14);
+                rbBg.setStroke(dp(1), GOLD);
+                retBanner.setBackground(rbBg);
+                retBanner.addView(label(L("↻ Next recording will REPLACE Take #" + (fullRetakeIndex + 1),
+                        "↻ अगली रिकॉर्डिंग टेक #" + (fullRetakeIndex + 1) + " की जगह सेव होगी"), 14.5f, GOLD, true));
+                Button cancelRet = compactButton("✕ " + L("Cancel Retake", "रीटेक रद्द करो"));
+                cancelRet.setOnClickListener(v -> {
+                    fullRetakeIndex = -1;
+                    refreshInPlace(this::showStudio);
+                });
+                retBanner.addView(cancelRet);
+                l.addView(retBanner);
+                space(l, 8);
+            }
+            if (!fullTakes.isEmpty()) {
+                Button produceBtn = bigButton("🎙  " + L("Produce Voice Over (" + fullTakeCount() + " takes)",
+                        "फाइनल वॉइस ओवर बनाओ (" + fullTakeCount() + " टेक)"), GREEN, Color.parseColor("#04260F"));
+                produceBtn.setOnClickListener(v -> {
+                    if (recording || checking) return;
+                    stopPlayer();
+                    fullRetakeIndex = -1;
+                    saveSessionState();
+                    mergeAndShowFinal();
+                });
+                l.addView(produceBtn);
+                space(l, 10);
+            }
+            LinearLayout ftCard = cardBox();
+            ftCard.addView(label(L("Saved Takes (" + fullTakeCount() + ") · Unlimited",
+                    "सेव किए गए टेक (" + fullTakeCount() + ") · कोई लिमिट नहीं"), 15.5f, CYAN, true));
+            ftCard.addView(label(L("Record as many parts as you like. Retake any number to replace it in order, then tap Produce Voice Over.",
+                    "जितने चाहो उतने टेक लो। किसी भी नंबर को रीटेक करके वहीं बदल सकते हो, फिर फाइनल वॉइस ओवर दबाओ।"),
+                    13f, MUTED, false));
+            space(ftCard, 6);
+            if (fullTakes.isEmpty()) {
+                ftCard.addView(label(L("No takes yet — press the mic above to record Take #1.",
+                        "अभी कोई टेक नहीं — टेक #1 के लिए ऊपर माइक दबाओ।"), 14f, MUTED, false));
+            } else {
+                for (int ti = 0; ti < fullTakes.size(); ti++) {
+                    final int idx = ti;
+                    final File tf = fullTakes.get(ti);
+                    if (tf == null || !tf.exists()) continue;
+                    boolean armed = (fullRetakeIndex == idx);
+                    LinearLayout rowCard = new LinearLayout(this);
+                    rowCard.setOrientation(LinearLayout.VERTICAL);
+                    GradientDrawable rcBg = rounded(armed ? Color.parseColor("#2B230A") : CARD2, 12);
+                    rcBg.setStroke(dp(1), armed ? GOLD : BORDER);
+                    rowCard.setBackground(rcBg);
+                    rowCard.setPadding(dp(12), dp(10), dp(12), dp(10));
+                    LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    rlp.topMargin = dp(8);
+                    rowCard.setLayoutParams(rlp);
+                    long durMs = AudioUtil.durationMs(tf);
+                    rowCard.addView(labelRaw((armed ? "↻ " : "● ")
+                            + L("Take #" + (idx + 1), "टेक #" + (idx + 1))
+                            + "  ·  " + String.format(Locale.US, "%.1fs", durMs / 1000.0)
+                            + (armed ? L("  (Replacing…)", "  (रीटेक के लिए चुना)") : ""),
+                            15f, armed ? GOLD : TEXT, true));
+                    LinearLayout btns = new LinearLayout(this);
+                    btns.setOrientation(LinearLayout.HORIZONTAL);
+                    Button playT = smallButton("▶ " + L("Play", "सुनो"));
+                    playT.setOnClickListener(v -> { if (!recording && !checking) playFile(tf); });
+                    Button retakeT = smallButton("↻ " + L("Retake #" + (idx + 1), "रीटेक #" + (idx + 1)));
+                    retakeT.setOnClickListener(v -> {
+                        if (recording || checking) return;
+                        stopPlayer();
+                        fullRetakeIndex = idx;
+                        toast(L("Next recording will replace Take #" + (idx + 1),
+                                "अगली रिकॉर्डिंग टेक #" + (idx + 1) + " को बदलेगी"));
+                        speak(L("Ready to replace take " + (idx + 1) + ". Press the mic.",
+                                "टेक " + (idx + 1) + " बदलने के लिए तैयार। अब माइक दबाओ।"));
+                        refreshInPlace(this::showStudio);
+                        if (screenScroll != null) screenScroll.post(() -> screenScroll.smoothScrollTo(0, 0));
+                    });
+                    Button delT = smallButton("🗑");
+                    delT.setLayoutParams(new LinearLayout.LayoutParams(dp(48), ViewGroup.LayoutParams.WRAP_CONTENT));
+                    ((LinearLayout.LayoutParams) delT.getLayoutParams()).setMargins(dp(4), dp(8), 0, 0);
+                    delT.setTextColor(RED);
+                    delT.setOnClickListener(v -> {
+                        if (recording || checking) return;
+                        confirm(L("Delete Take #" + (idx + 1) + "?", "टेक #" + (idx + 1) + " हटाएँ?"),
+                                L("Remaining takes will stay in order.", "बाकी टेक सही क्रम में रहेंगे।"), () -> {
+                                    stopPlayer();
+                                    try { tf.delete(); } catch (Exception ignored) {}
+                                    if (idx < fullTakes.size()) fullTakes.remove(idx);
+                                    if (fullRetakeIndex == idx) fullRetakeIndex = -1;
+                                    else if (fullRetakeIndex > idx) fullRetakeIndex--;
+                                    saveSessionState();
+                                    refreshInPlace(this::showStudio);
+                                });
+                    });
+                    btns.addView(playT);
+                    btns.addView(retakeT);
+                    btns.addView(delT);
+                    rowCard.addView(btns);
+                    ftCard.addView(rowCard);
+                }
+            }
+            l.addView(ftCard);
+            space(l, 10);
+        }
+
         // ---- below card: Retake last line / Where am I / saved / Exit ----
         boolean canRetakeLast = current > 0
                 || (current < takes.length && takes[current] != null
@@ -5664,6 +5836,7 @@ public class MainActivity extends Activity {
             if (current > 0) current--;
             showStudio();
         });
+        retakeLast.setVisibility(isFullMultiMode() ? View.GONE : View.VISIBLE);
         l.addView(retakeLast);
         space(l, 10);
         Button where = new Button(this);
@@ -5697,6 +5870,7 @@ public class MainActivity extends Activity {
                     + " " + WhisperEar.stageReport());
             ui.postDelayed(() -> speakLine(lines.get(current)), 900);
         });
+        where.setVisibility(isFullMultiMode() ? View.GONE : View.VISIBLE);
         l.addView(where);
         space(l, 14);
         TextView savedStatus = label(L(discardedTakes + " takes discarded automatically"
@@ -6264,6 +6438,11 @@ public class MainActivity extends Activity {
             JSONArray ta = new JSONArray();
             for (File t : takes) ta.put(t != null && t.exists() ? t.getAbsolutePath() : "");
             o.put("takes", ta);
+            o.put("full_mode", fullScriptMode());
+            o.put("full_take_counter", fullTakeCounter);
+            JSONArray fta = new JSONArray();
+            for (File ft : fullTakes) if (ft != null && ft.exists()) fta.put(ft.getAbsolutePath());
+            o.put("full_takes", fta);
             prefs.edit().putString("session", o.toString()).apply();
         } catch (Exception ignored) {}
     }
@@ -7222,9 +7401,12 @@ public class MainActivity extends Activity {
         armProcessingCancel(seq);
         setStatus(L("Fast checking… 6s max (tap ✕ to cancel)",
                 "तेज़ जाँच हो रही है… 6 सेकंड में नतीजा (रद्द: ✕)"));
-        final File take = practiceMode ? new File(accountDir(), "practice.wav") : takeFile(lineIdx);
         final boolean isPractice = practiceMode;
-        final boolean waitForRec = concurrentEarOk();
+        final boolean isFullMulti = isFullMultiMode();
+        final int replaceSlot = isFullMulti ? fullRetakeIndex : -1;
+        final File take = isPractice ? new File(accountDir(), "practice.wav")
+                : (isFullMulti ? newFullTakeFile() : takeFile(lineIdx));
+        final boolean waitForRec = !isFullMulti && concurrentEarOk();
         new Thread(() -> {
             File rawPcm = needBgDecode ? finishRecordingToFile(false) : rawPcmImmediate;
             try {
@@ -7233,12 +7415,51 @@ public class MainActivity extends Activity {
                 if (rawPcm != null) rawPcm.delete();
                 ui.post(() -> {
                     if (epoch != accountEpoch || takeSeq != seq) return;
-                    rescueVerdict(seq, "रिकॉर्डिंग सेव नहीं हुई। फिर से बोलो।",
-                            "Recording could not be saved. Speak again.");
+                    if (isFullMulti) {
+                        if (verdictWatchdog != null) { ui.removeCallbacks(verdictWatchdog); verdictWatchdog = null; }
+                        checking = false;
+                        toast(L("Recording could not be saved. Try again.", "रिकॉर्डिंग सेव नहीं हुई। फिर बोलो।"));
+                        showStudio();
+                    } else {
+                        rescueVerdict(seq, "रिकॉर्डिंग सेव नहीं हुई। फिर से बोलो।",
+                                "Recording could not be saved. Speak again.");
+                    }
                 });
                 return;
             }
             if (rawPcm != null) rawPcm.delete();
+            if (isFullMulti) {
+                ui.post(() -> {
+                    if (epoch != accountEpoch || takeSeq != seq) return;
+                    if (verdictWatchdog != null) { ui.removeCallbacks(verdictWatchdog); verdictWatchdog = null; }
+                    checking = false;
+                    int savedNum;
+                    boolean replaced = false;
+                    if (replaceSlot >= 0 && replaceSlot < fullTakes.size()) {
+                        File oldF = fullTakes.get(replaceSlot);
+                        if (oldF != null && !oldF.equals(take)) { try { oldF.delete(); } catch (Exception ignored) {} }
+                        fullTakes.set(replaceSlot, take);
+                        savedNum = replaceSlot + 1;
+                        replaced = true;
+                    } else {
+                        fullTakes.add(take);
+                        savedNum = fullTakes.size();
+                    }
+                    fullRetakeIndex = -1;
+                    if (takes.length > 0) takes[0] = take;
+                    saveSessionState();
+                    playSfx("save");
+                    String msg = replaced
+                            ? L("Take #" + savedNum + " replaced ✓", "टेक #" + savedNum + " बदलकर सेव हो गया ✓")
+                            : L("Take #" + savedNum + " saved ✓", "टेक #" + savedNum + " सेव हो गया ✓");
+                    toast(msg);
+                    speak(replaced
+                            ? L("Take " + savedNum + " replaced.", "टेक " + savedNum + " बदल गया।")
+                            : L("Take " + savedNum + " saved.", "टेक " + savedNum + " सेव हो गया।"));
+                    refreshInPlace(this::showStudio);
+                });
+                return;
+            }
             ui.post(() -> {
                 if (epoch != accountEpoch || takeSeq != seq) return;
                 if (!isPractice && lineIdx >= 0 && lineIdx < takes.length) takes[lineIdx] = take;
@@ -7915,7 +8136,8 @@ public class MainActivity extends Activity {
         rawDl.setOnClickListener(v -> {
             rawDl.setEnabled(false);
             speak(L("Preparing raw audio…", "कच्ची आवाज़ तैयार हो रही है…"));
-            final List<File> takeSnap = new ArrayList<>(Arrays.asList(takes));
+            final List<File> takeSnap = isFullMultiMode() && !fullTakes.isEmpty()
+                    ? new ArrayList<>(fullTakes) : new ArrayList<>(Arrays.asList(takes));
             final File rawDlFile = new File(accountDir(), "voiceover_raw_dl.wav");
             new Thread(() -> {
                 try {
@@ -7945,7 +8167,9 @@ public class MainActivity extends Activity {
         speak("आख़िरी सफ़ाई हो रही है। थोड़ा रुको।");
 
         final long started = System.currentTimeMillis();
-        final List<File> takesSnapshot = new ArrayList<>(Arrays.asList(takes));
+        final boolean mergingFullMulti = isFullMultiMode() && !fullTakes.isEmpty();
+        final List<File> takesSnapshot = mergingFullMulti
+                ? new ArrayList<>(fullTakes) : new ArrayList<>(Arrays.asList(takes));
         final List<String> linesSnapshot = new ArrayList<>(lines);
         final String sidonUrl = prefs.getString("sidon_server_url", "");
         final String srvKey = prefs.getString("process_server_key", "");
@@ -7956,8 +8180,12 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             try {
                 List<Integer> gaps = new ArrayList<>();
-                for (int i = 0; i + 1 < linesSnapshot.size(); i++)
-                    gaps.add(TextUtil.gapKind(linesSnapshot.get(i)));
+                if (mergingFullMulti) {
+                    for (int i = 0; i + 1 < takesSnapshot.size(); i++) gaps.add(0);
+                } else {
+                    for (int i = 0; i + 1 < linesSnapshot.size(); i++)
+                        gaps.add(TextUtil.gapKind(linesSnapshot.get(i)));
+                }
                 // v31 ROOT FIX: final ALWAYS rebuilt from raw takes in
                 // order. Pre-v31 processed cache (buggy pipeline) is
                 // wiped once and never reused.
@@ -8767,8 +8995,14 @@ public class MainActivity extends Activity {
                 if (la != null && la.length() > 0) {
                     LinearLayout c = cardBox();
                     c.addView(label("⏸ " + L("Saved recording", "अधूरी रिकॉर्डिंग"), 17, GOLD, true));
-                    c.addView(label(L(la.length() + " lines · Stopped at line " + (o.optInt("current", 0) + 1),
-                            la.length() + " लाइनें · लाइन " + (o.optInt("current", 0) + 1) + " पर रुके थे।"), 15, MUTED, false));
+                    JSONArray prevFt = o.optJSONArray("full_takes");
+                    boolean prevFull = o.optBoolean("full_mode", false) || (la.length() == 1 && prevFt != null && prevFt.length() > 0);
+                    c.addView(label(prevFull
+                            ? L("Full Script · " + (prevFt == null ? 0 : prevFt.length()) + " take(s) saved",
+                                "फुल स्क्रिप्ट · " + (prevFt == null ? 0 : prevFt.length()) + " टेक सेव")
+                            : L(la.length() + " lines · Stopped at line " + (o.optInt("current", 0) + 1),
+                                la.length() + " लाइनें · लाइन " + (o.optInt("current", 0) + 1) + " पर रुके थे।"),
+                            15, MUTED, false));
                     LinearLayout row = new LinearLayout(this);
                     row.setOrientation(LinearLayout.HORIZONTAL);
                     Button cont = smallButton("▶ " + L("Continue", "जारी रखो"));
@@ -8909,6 +9143,21 @@ public class MainActivity extends Activity {
                 } catch (Exception e) { tf = null; }
                 takes[i] = tf;
             }
+            fullTakes.clear();
+            fullRetakeIndex = -1;
+            fullTakeCounter = o.optInt("full_take_counter", 0);
+            JSONArray fta = o.optJSONArray("full_takes");
+            if (fta != null) {
+                for (int i = 0; i < fta.length(); i++) {
+                    String fp = fta.optString(i, "");
+                    if (fp.isEmpty()) continue;
+                    File ff = new File(fp);
+                    try {
+                        if (ff.getCanonicalPath().startsWith(acctPath) && ff.exists()) fullTakes.add(ff);
+                    } catch (Exception ignored) {}
+                }
+            }
+            if (o.optBoolean("full_mode", false)) prefs.edit().putBoolean("full_script_mode", true).apply();
             failCounts = new int[lines.size()];
             firstTry = new boolean[lines.size()];
             Arrays.fill(firstTry, true);
@@ -9045,50 +9294,338 @@ public class MainActivity extends Activity {
         return L("Message received. Our team will reply soon.",
                 "मैसेज मिल गया। टीम जवाब देगी। तब तक ऐप चलाते रहो।");
     }
+    private Bitmap decodeScreenshotDataUrl(String dataUrl) {
+        if (dataUrl == null || !dataUrl.startsWith("data:image/")) return null;
+        try {
+            int comma = dataUrl.indexOf(',');
+            if (comma < 0) return null;
+            byte[] raw = Base64.decode(dataUrl.substring(comma + 1), Base64.DEFAULT);
+            return BitmapFactory.decodeByteArray(raw, 0, raw.length);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+    private void addScreenshotPreview(LinearLayout parent, String dataUrl) {
+        Bitmap bmp = decodeScreenshotDataUrl(dataUrl);
+        if (bmp == null) return;
+        ImageView iv = new ImageView(this);
+        iv.setImageBitmap(bmp);
+        iv.setAdjustViewBounds(true);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(160));
+        lp.topMargin = dp(8);
+        iv.setLayoutParams(lp);
+        iv.setOnClickListener(v -> {
+            ImageView full = new ImageView(this);
+            full.setImageBitmap(bmp);
+            full.setAdjustViewBounds(true);
+            full.setPadding(dp(12), dp(12), dp(12), dp(12));
+            new AlertDialog.Builder(this)
+                    .setTitle(L("Attached Screenshot", "जुड़ा स्क्रीनशॉट"))
+                    .setView(full)
+                    .setPositiveButton(L("Close", "बंद करो"), null)
+                    .show();
+        });
+        parent.addView(iv);
+    }
+    private void pickSupportScreenshot() {
+        try {
+            Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
+            pick.setType("image/*");
+            pick.addCategory(Intent.CATEGORY_OPENABLE);
+            startActivityForResult(Intent.createChooser(pick, L("Choose screenshot", "स्क्रीनशॉट चुनो")),
+                    REQ_PICK_SCREENSHOT);
+        } catch (Exception e) {
+            toast(L("Could not open gallery.", "गैलरी नहीं खुल सकी।"));
+        }
+    }
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_SCREENSHOT && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            final Uri uri = data.getData();
+            toast(L("Attaching screenshot…", "स्क्रीनशॉट जुड़ रहा है…"));
+            new Thread(() -> {
+                try {
+                    byte[] raw;
+                    try (java.io.InputStream is = getContentResolver().openInputStream(uri)) {
+                        if (is == null) return;
+                        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = is.read(buf)) > 0) {
+                            bos.write(buf, 0, n);
+                            if (bos.size() > 12 * 1024 * 1024) break;
+                        }
+                        raw = bos.toByteArray();
+                    }
+                    Bitmap srcBmp = BitmapFactory.decodeByteArray(raw, 0, raw.length);
+                    if (srcBmp == null) {
+                        ui.post(() -> toast(L("Could not read image.", "इमेज नहीं पढ़ी जा सकी।")));
+                        return;
+                    }
+                    int maxDim = 720;
+                    int w = srcBmp.getWidth(), h = srcBmp.getHeight();
+                    Bitmap scaled = srcBmp;
+                    if (w > maxDim || h > maxDim) {
+                        float ratio = Math.min((float) maxDim / w, (float) maxDim / h);
+                        scaled = Bitmap.createScaledBitmap(srcBmp, Math.max(1, Math.round(w * ratio)),
+                                Math.max(1, Math.round(h * ratio)), true);
+                    }
+                    int q = 72;
+                    java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                    scaled.compress(Bitmap.CompressFormat.JPEG, q, out);
+                    while (out.size() > 180000 && q > 42) {
+                        out.reset();
+                        q -= 12;
+                        scaled.compress(Bitmap.CompressFormat.JPEG, q, out);
+                    }
+                    if (out.size() > 195000) {
+                        Bitmap smaller = Bitmap.createScaledBitmap(scaled,
+                                Math.max(1, scaled.getWidth() * 3 / 4),
+                                Math.max(1, scaled.getHeight() * 3 / 4), true);
+                        out.reset();
+                        smaller.compress(Bitmap.CompressFormat.JPEG, 58, out);
+                        if (smaller != scaled) smaller.recycle();
+                    }
+                    byte[] jpeg = out.toByteArray();
+                    if (scaled != srcBmp) scaled.recycle();
+                    srcBmp.recycle();
+                    File shareDir = new File(getCacheDir(), "shares");
+                    if (!shareDir.exists()) shareDir.mkdirs();
+                    String fname = "feedback_shot_" + System.currentTimeMillis() + ".jpg";
+                    File f = new File(shareDir, fname);
+                    try (FileOutputStream fos = new FileOutputStream(f)) { fos.write(jpeg); }
+                    ShareProvider.registerSharedFile(fname, f);
+                    String b64 = "data:image/jpeg;base64," + Base64.encodeToString(jpeg, Base64.NO_WRAP);
+                    ui.post(() -> {
+                        supportScreenshotB64 = b64;
+                        supportScreenshotFile = f;
+                        supportScreenshotName = fname + " (" + Math.max(1, jpeg.length / 1024) + " KB)";
+                        toast(L("Screenshot attached ✓", "स्क्रीनशॉट जुड़ गया ✓"));
+                        if ("support".equals(currentTab)) refreshInPlace(this::showSupport);
+                    });
+                } catch (Exception e) {
+                    ui.post(() -> toast(L("Failed to attach screenshot.", "स्क्रीनशॉट नहीं जुड़ सका।")));
+                }
+            }).start();
+        }
+    }
+    private void sendSupportEmail(String category, String text, File shotFile) {
+        String subj = "[Voice Over Flow v" + APP_VERSION + "] " + category;
+        String body = "Feature / Option: " + category
+                + "\nApp: Voice Over Flow v" + APP_VERSION + " (vc" + currentVersionCode() + ")"
+                + "\nUser: " + store.sessionEmail()
+                + "\n\nDetails:\n" + text;
+        try {
+            if (shotFile != null && shotFile.exists()) {
+                ShareProvider.registerSharedFile(shotFile.getName(), shotFile);
+                Uri uri = Uri.parse("content://" + getPackageName() + ".share/" + shotFile.getName());
+                Intent send = new Intent(Intent.ACTION_SEND);
+                send.setType("image/jpeg");
+                send.putExtra(Intent.EXTRA_EMAIL, new String[]{"support@voiceoverflow.wwxx.uk"});
+                send.putExtra(Intent.EXTRA_SUBJECT, subj);
+                send.putExtra(Intent.EXTRA_TEXT, body);
+                send.putExtra(Intent.EXTRA_STREAM, uri);
+                send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivity(Intent.createChooser(send, L("Send email with screenshot", "स्क्रीनशॉट के साथ ईमेल भेजो")));
+            } else {
+                Intent mail = new Intent(Intent.ACTION_SENDTO);
+                mail.setData(Uri.parse("mailto:support@voiceoverflow.wwxx.uk"));
+                mail.putExtra(Intent.EXTRA_EMAIL, new String[]{"support@voiceoverflow.wwxx.uk"});
+                mail.putExtra(Intent.EXTRA_SUBJECT, subj);
+                mail.putExtra(Intent.EXTRA_TEXT, body);
+                startActivity(Intent.createChooser(mail, L("Send email", "ईमेल भेजो")));
+            }
+        } catch (Exception e) {
+            toast(L("No email app found — send feedback in-app or write to support@voiceoverflow.wwxx.uk",
+                    "ईमेल ऐप नहीं मिला — यहीं फीडबैक भेजो या support@voiceoverflow.wwxx.uk पर मेल करो।"));
+        }
+    }
+    private String supportDraftText = "";
     private void showSupport() {
         currentTab = "support";
         LinearLayout l = column();
-        l.addView(label("💬 " + Lang.t("support"), 24, TEXT, true));
-        space(l, 6);
-        l.addView(label(L("Ask a question or report an issue.", "सवाल लिखो, तुरंत जवाब मिलेगा।"), 15, MUTED, false));
-        space(l, 8);
-        JSONArray msgs = store.mySupportMessages();
-        String me = store.sessionEmail();
-        for (int i = 0; i < msgs.length(); i++) {
-            JSONObject o = msgs.optJSONObject(i);
-            if (o == null) continue;
-            boolean team = o.optBoolean("team");
-            LinearLayout c = cardBox();
-            c.setBackground(rounded(team ? CARD2 : CARD, 14));
-            c.addView(labelRaw(team ? "🛟 Support Team" : "👤 " + o.optString("from"),
-                    13.5f, CYAN, true));
-            c.addView(labelRaw(o.optString("text"), 16, TEXT, false));
-            Button hear = compactButton("🔊 " + L("Listen", "सुनो"));
-            hear.setOnClickListener(v -> speakRaw(o.optString("text")));
-            c.addView(hear);
-            l.addView(c);
+        l.addView(label("🛟 " + Lang.t("support"), 24, TEXT, true));
+        space(l, 4);
+        l.addView(label(L("Get help, report a bug with screenshot, or email our team.",
+                "मदद लो, स्क्रीनशॉट के साथ दिक्कत बताओ, या सीधे ईमेल करो।"), 14.5f, MUTED, false));
+        space(l, 10);
+
+        // 1. Live Chat card (Coming Soon — disabled until Owner turns live_chat_enabled ON)
+        LinearLayout liveCard = cardBox();
+        LinearLayout liveHead = new LinearLayout(this);
+        liveHead.setOrientation(LinearLayout.HORIZONTAL);
+        liveHead.setGravity(Gravity.CENTER_VERTICAL);
+        TextView liveTitle = label("💬 " + L("Live Chat", "लाइव चैट"), 16.5f, TEXT, true);
+        liveTitle.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        liveHead.addView(liveTitle);
+        TextView csBadge = label(serverLiveChatEnabled ? L("LIVE", "चालू") : L("COMING SOON", "जल्द आ रहा है"),
+                11f, serverLiveChatEnabled ? GREEN : GOLD, true);
+        GradientDrawable csBg = rounded(serverLiveChatEnabled ? Color.parseColor("#0B3A2C") : Color.parseColor("#332709"), 999);
+        csBg.setStroke(dp(1), serverLiveChatEnabled ? Color.parseColor("#145E47") : Color.parseColor("#6B4D0C"));
+        csBadge.setBackground(csBg);
+        csBadge.setPadding(dp(10), dp(4), dp(10), dp(4));
+        liveHead.addView(csBadge);
+        liveCard.addView(liveHead);
+        liveCard.addView(label(serverLiveChatEnabled
+                ? L("Real-time chat is enabled.", "लाइव चैट अभी चालू है।")
+                : L("Direct live chat will open soon. Use Report / Feedback or Email below right now.",
+                    "लाइव चैट जल्द चालू होगी। अभी नीचे फीडबैक या ईमेल का इस्तेमाल करो।"), 13.5f, MUTED, false));
+        Button liveBtn = bigButton(serverLiveChatEnabled
+                ? "💬 " + L("Open Live Chat", "लाइव चैट खोलो")
+                : "💬 " + L("Live Chat (Coming Soon)", "लाइव चैट (जल्द आ रहा है)"),
+                CARD2, serverLiveChatEnabled ? CYAN : MUTED);
+        liveBtn.setEnabled(false); // stays disabled until live chat backend is launched
+        liveBtn.setAlpha(0.6f);
+        liveCard.addView(liveBtn);
+        l.addView(liveCard);
+        space(l, 10);
+
+        // 2. Report a Problem / Feedback Card (Category + Description + Screenshot + Feedback OR Email)
+        LinearLayout fbCard = cardBox();
+        fbCard.addView(label("🐞 " + L("Report a Problem / Send Feedback", "दिक्कत बताओ / फीडबैक भेजो"), 16.5f, TEXT, true));
+        space(fbCard, 4);
+        fbCard.addView(label(L("Which option has the issue?", "किस ऑप्शन में दिक्कत आ रही है?"), 13.5f, CYAN, true));
+        String[] cats = {
+            "Recording / Mic", "Script / Full Script",
+            "Line Check / Accuracy", "Final Audio / Enhance",
+            "Login / OTP", "Updates / Settings",
+            "Other"
+        };
+        String[] catHi = {
+            "रिकॉर्डिंग / माइक", "स्क्रिप्ट / फुल स्क्रिप्ट",
+            "लाइन जाँच / एक्यूरेसी", "फाइनल ऑडियो / सफ़ाई",
+            "लॉगिन / OTP", "अपडेट / सेटिंग",
+            "अन्य"
+        };
+        final EditText input = inputField(L("Describe what happened…", "बताओ क्या दिक्कत आ रही है…"), false, true);
+        input.setMinLines(3);
+        input.setText(supportDraftText);
+        for (int i = 0; i < cats.length; i += 2) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.topMargin = dp(6);
+            row.setLayoutParams(rlp);
+            for (int j = i; j < Math.min(cats.length, i + 2); j++) {
+                final String cKey = cats[j];
+                final String cDisp = L(cats[j], catHi[j]);
+                boolean sel = cKey.equals(supportCategory);
+                Button cb = compactButton((sel ? "● " : "○ ") + cDisp);
+                cb.setTextColor(sel ? DARK_ON_CYAN : TEXT);
+                GradientDrawable cbg = rounded(sel ? CYAN : CARD2, 10);
+                cbg.setStroke(dp(1), sel ? CYAN : BORDER);
+                cb.setBackground(cbg);
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                if (j == i + 1) clp.leftMargin = dp(6);
+                cb.setLayoutParams(clp);
+                cb.setOnClickListener(v -> {
+                    supportDraftText = input.getText().toString();
+                    supportCategory = cKey;
+                    playToggleSfx(true);
+                    refreshInPlace(this::showSupport);
+                });
+                row.addView(cb);
+            }
+            fbCard.addView(row);
         }
-        EditText input = inputField(Lang.t("type_message") + "…", false, true);
-        input.setMinLines(2);
-        l.addView(input);
-        Button send = bigButton("➤  " + Lang.t("send"), CYAN, DARK_ON_CYAN);
-        send.setOnClickListener(v -> {
+        space(fbCard, 6);
+        fbCard.addView(input);
+
+        // Screenshot attach / preview
+        space(fbCard, 6);
+        if (!supportScreenshotB64.isEmpty()) {
+            fbCard.addView(labelRaw("📎 " + supportScreenshotName, 13f, GREEN, true));
+            addScreenshotPreview(fbCard, supportScreenshotB64);
+            Button rmShot = compactButton("🗑 " + L("Remove screenshot", "स्क्रीनशॉट हटाओ"));
+            rmShot.setOnClickListener(v -> {
+                supportDraftText = input.getText().toString();
+                supportScreenshotB64 = "";
+                supportScreenshotName = "";
+                supportScreenshotFile = null;
+                refreshInPlace(this::showSupport);
+            });
+            fbCard.addView(rmShot);
+        } else {
+            Button attachShot = compactButton("🖼 " + L("Attach Screenshot (optional)", "स्क्रीनशॉट जोड़ो (वैकल्पिक)"));
+            attachShot.setOnClickListener(v -> {
+                supportDraftText = input.getText().toString();
+                pickSupportScreenshot();
+            });
+            fbCard.addView(attachShot);
+        }
+
+        space(fbCard, 8);
+        String me = store.sessionEmail();
+        Button sendFb = bigButton("➤  " + L("Send Feedback", "फीडबैक भेजो"), CYAN, DARK_ON_CYAN);
+        sendFb.setOnClickListener(v -> {
             String text = input.getText().toString().trim();
-            if (text.isEmpty()) { speak(L("Type a message first.", "पहले मैसेज लिखो।")); return; }
-            store.addSupport(me, text, false);
-            submitSupportToServer(me, text);
+            if (text.isEmpty()) {
+                toast(L("Describe the problem first.", "पहले दिक्कत लिखो।"));
+                speak(L("Type a message first.", "पहले मैसेज लिखो।"));
+                return;
+            }
+            String shotToSend = supportScreenshotB64;
+            String catToSend = supportCategory;
+            store.addSupportFeedback(me, text, catToSend, shotToSend);
+            submitSupportToServer(me, text, catToSend, shotToSend);
             String reply = supportAutoReply(text);
             store.addSupport("support", reply, true);
+            supportDraftText = "";
+            supportScreenshotB64 = "";
+            supportScreenshotName = "";
+            supportScreenshotFile = null;
             if (talkBackMode()) speakRaw(reply);
-            showSupport();
+            toast(L("Feedback sent ✓", "फीडबैक भेज दिया ✓"));
+            refreshInPlace(this::showSupport);
         });
-        l.addView(send);
+        fbCard.addView(sendFb);
+
+        Button sendMail = bigButton("✉  " + L("Send via Email", "ईमेल से भेजो"), CARD2, TEXT);
+        sendMail.setOnClickListener(v -> {
+            String text = input.getText().toString().trim();
+            if (text.isEmpty()) {
+                toast(L("Describe the problem first.", "पहले दिक्कत लिखो।"));
+                return;
+            }
+            sendSupportEmail(supportCategory, text, supportScreenshotFile);
+        });
+        fbCard.addView(sendMail);
+        l.addView(fbCard);
+        space(l, 10);
+
+        // 3. Past feedback & Team replies
+        JSONArray msgs = store.mySupportMessages();
+        if (msgs.length() > 0) {
+            l.addView(label(L("Your Messages & Replies", "तुम्हारे मैसेज और जवाब"), 15f, CYAN, true));
+            for (int i = msgs.length() - 1; i >= 0; i--) {
+                JSONObject o = msgs.optJSONObject(i);
+                if (o == null) continue;
+                boolean team = o.optBoolean("team");
+                LinearLayout c = cardBox();
+                c.setBackground(rounded(team ? CARD2 : CARD, 14));
+                String cat = o.optString("category", "");
+                c.addView(labelRaw((team ? "🛟 Help Center Team" : "👤 " + o.optString("from"))
+                        + (!cat.isEmpty() ? "  ·  " + cat : ""), 13f, CYAN, true));
+                c.addView(labelRaw(o.optString("text"), 15.5f, TEXT, false));
+                String shot = o.optString("screenshot_b64", "");
+                if (!shot.isEmpty()) addScreenshotPreview(c, shot);
+                Button hear = compactButton("🔊 " + L("Listen", "सुनो"));
+                hear.setOnClickListener(v -> speakRaw(o.optString("text")));
+                c.addView(hear);
+                l.addView(c);
+            }
+        }
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
         back.setOnClickListener(v -> showHome());
         l.addView(back);
         setScreen(l, true);
-        guide("support", L("Support. Write your message and tap Send.",
-                "ये मदद वाला हिस्सा है। सवाल लिखकर भेजो, तुरंत जवाब मिलेगा।"));
+        backAction = this::showHome;
+        guide("support", L("Help Center. Pick an option, attach a screenshot, and send feedback or email.",
+                "ये हेल्प सेंटर है। दिक्कत वाला ऑप्शन चुनो, स्क्रीनशॉट जोड़ो, और फीडबैक या ईमेल भेजो।"));
         if (hasValidGoogleToken() && System.currentTimeMillis() - lastMySupportFetchMs > 8000L) {
             syncMySupportFromServer(() -> {
                 if ("support".equals(currentTab)) refreshInPlace(this::showSupport);
@@ -11962,7 +12499,7 @@ public class MainActivity extends Activity {
             refreshInPlace(this::showOwnerControl);
         });
         l.addView(signups);
-        l.addView(rowButton("💬", "Support Inbox", "सपोर्ट मैसेज",
+        l.addView(rowButton("💬", L("Help Center Inbox", "हेल्प सेंटर इनबॉक्स"), L("User feedback & screenshots", "यूज़र फीडबैक और स्क्रीनशॉट"),
                 () -> showOwnerSupport(this::showOwnerControl, "")));
         l.addView(rowButton("👥", "Users", "यूज़र + प्रीमियम", this::showOwnerUsers));
         l.addView(rowButton("🛡", L("Team & Permissions", "टीम और परमिशन"), L("Admins, Managers & month limits", "एडमिन, मैनेजर और महीने लिमिट"), () -> showOwnerManagers(this::showOwnerControl)));
@@ -12180,7 +12717,7 @@ public class MainActivity extends Activity {
                 : (!store.isOwner() ? this::showManagerPanel : this::showOwnerControl);
         final String role = store.isOwner() ? "owner" : (store.isAdmin() ? "admin" : "manager");
         LinearLayout l = column();
-        l.addView(label("💬 Support Inbox", 24, TEXT, true));
+        l.addView(label("💬 " + L("Help Center Inbox", "हेल्प सेंटर इनबॉक्स"), 24, TEXT, true));
         if (!supportSyncStatus.isEmpty()) {
             l.addView(labelRaw(supportSyncStatus, 13, MUTED, false));
         }
@@ -12210,9 +12747,13 @@ public class MainActivity extends Activity {
                 JSONObject o = msgs.optJSONObject(i);
                 if (o == null) continue;
                 LinearLayout c = cardBox();
-                c.addView(labelRaw((o.optBoolean("team") ? "🛟 Team (" + o.optString("from") + ")" : "👤 " + o.optString("from")),
+                String cat = o.optString("category", "");
+                c.addView(labelRaw((o.optBoolean("team") ? "🛟 Team (" + o.optString("from") + ")" : "👤 " + o.optString("from"))
+                        + (!cat.isEmpty() ? "  ·  " + cat : ""),
                         13.5f, CYAN, true));
                 c.addView(labelRaw(o.optString("text"), 16, TEXT, false));
+                String shot = o.optString("screenshot_b64", "");
+                if (!shot.isEmpty()) addScreenshotPreview(c, shot);
                 l.addView(c);
             }
             EditText reply = inputField("टीम का जवाब लिखो…", false, true);
@@ -13040,7 +13581,7 @@ public class MainActivity extends Activity {
     }
     private String staffPanelSummary() {
         List<String> parts = new ArrayList<>();
-        if (store.hasPermission("support_reply")) parts.add(L("Support", "सपोर्ट"));
+        if (store.hasPermission("support_reply")) parts.add(L("Help Center", "हेल्प सेंटर"));
         if (store.hasPermission("premium_grant") || store.hasPermission("premium_revoke"))
             parts.add(L("Premium", "प्रीमियम"));
         if (store.hasPermission("manage_staff")) parts.add(L("Team", "टीम"));
@@ -13049,7 +13590,7 @@ public class MainActivity extends Activity {
     }
     private String permLabel(String perm) {
         switch (perm) {
-            case "support_reply": return L("Support Inbox", "सपोर्ट जवाब");
+            case "support_reply": return L("Help Center Inbox", "हेल्प सेंटर जवाब");
             case "premium_grant": return L("Grant Premium", "प्रीमियम देना");
             case "premium_revoke": return L("Revoke Premium", "प्रीमियम हटाना");
             case "premium_lifetime": return L("Lifetime Premium", "लाइफटाइम प्रीमियम");
@@ -13424,7 +13965,7 @@ public class MainActivity extends Activity {
                 "सिर्फ़ सर्वर से मिली परमिशन ही दिखेंगी। Owner Control सिर्फ़ ओनर Gmail पर खुलता है।"), 14f, MUTED, false));
         int count = 0;
         if (store.hasPermission("support_reply")) {
-            l.addView(rowButton("💬", L("Support Inbox", "सपोर्ट इनबॉक्स"), L("Reply to users", "यूज़र को जवाब दो"),
+            l.addView(rowButton("💬", L("Help Center Inbox", "हेल्प सेंटर इनबॉक्स"), L("Reply to users & view screenshots", "यूज़र जवाब और स्क्रीनशॉट"),
                     () -> showOwnerSupport(this::showManagerPanel, "")));
             count++;
         }

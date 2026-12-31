@@ -528,6 +528,10 @@ public final class Store {
         return arr(ukey("support"));
     }
     public void addSupportTo(String targetEmail, String from, String text, boolean fromTeam){
+        addSupportTo(targetEmail, from, text, fromTeam, "", "");
+    }
+    public void addSupportTo(String targetEmail, String from, String text, boolean fromTeam,
+                             String category, String screenshotB64){
         String key = (targetEmail==null || targetEmail.trim().isEmpty())
                 ? ukey("support") : accountKeyFor(targetEmail, "support");
         if(!isOwner() && !isManager()) key = ukey("support");
@@ -535,6 +539,8 @@ public final class Store {
         try{
             JSONObject m=new JSONObject();
             m.put("from",from); m.put("text",text); m.put("team",fromTeam);
+            if(category!=null && !category.trim().isEmpty()) m.put("category", category.trim());
+            if(screenshotB64!=null && !screenshotB64.isEmpty()) m.put("screenshot_b64", screenshotB64);
             m.put("at",System.currentTimeMillis());
             s.put(m);
         }catch(Exception ignored){}
@@ -542,11 +548,19 @@ public final class Store {
     }
     public void addSupport(String from, String text, boolean fromTeam){
         // Scoped to current session's own thread by default (prevents misrouted replies).
-        addSupportTo(sessionEmail(), from, text, fromTeam);
+        addSupportTo(sessionEmail(), from, text, fromTeam, "", "");
+    }
+    public void addSupportFeedback(String from, String text, String category, String screenshotB64){
+        addSupportTo(sessionEmail(), from, text, false, category, screenshotB64);
     }
     /** Merge a server support message into targetEmail's thread without duplicates. */
     public boolean mergeSupportMessage(String targetEmail, String serverId, String from,
                                        String text, boolean fromTeam){
+        return mergeSupportMessage(targetEmail, serverId, from, text, fromTeam, "", "");
+    }
+    public boolean mergeSupportMessage(String targetEmail, String serverId, String from,
+                                       String text, boolean fromTeam,
+                                       String category, String screenshotB64){
         if(targetEmail==null || targetEmail.trim().isEmpty() || text==null || text.trim().isEmpty())
             return false;
         String key = accountKeyFor(targetEmail, "support");
@@ -568,6 +582,8 @@ public final class Store {
             m.put("from", from==null?"":from);
             m.put("text", text.trim());
             m.put("team", fromTeam);
+            if(category!=null && !category.trim().isEmpty()) m.put("category", category.trim());
+            if(screenshotB64!=null && !screenshotB64.isEmpty()) m.put("screenshot_b64", screenshotB64);
             m.put("at", System.currentTimeMillis());
             s.put(m);
         }catch(Exception ignored){}

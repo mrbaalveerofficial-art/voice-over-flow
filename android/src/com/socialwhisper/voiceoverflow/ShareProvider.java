@@ -60,8 +60,13 @@ public class ShareProvider extends ContentProvider {
     }
 
     private String mimeFor(File f) {
-        if (f != null && f.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".apk"))
-            return "application/vnd.android.package-archive";
+        if (f != null) {
+            String n = f.getName().toLowerCase(java.util.Locale.ROOT);
+            if (n.endsWith(".apk")) return "application/vnd.android.package-archive";
+            if (n.endsWith(".jpg") || n.endsWith(".jpeg")) return "image/jpeg";
+            if (n.endsWith(".png")) return "image/png";
+            if (n.endsWith(".webp")) return "image/webp";
+        }
         return "audio/wav";
     }
 

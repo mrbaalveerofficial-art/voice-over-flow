@@ -196,6 +196,7 @@ async function handleAppConfig(request, env) {
     config_revision: typeof live.config_revision === 'number' ? live.config_revision : 1,
     otp_enabled: otpEnabled(env),
     otp_sender: otpSenderEmail(env),
+    live_chat_enabled: live.live_chat_enabled === true,
     your_version: url.searchParams.get('version') || '',
     server_time: new Date().toISOString(),
   });
@@ -216,6 +217,7 @@ async function handleAdminConfigUpdate(request, env) {
   const next = { ...cur };
   if (typeof body.maintenance === 'boolean') next.maintenance = body.maintenance;
   if (typeof body.ads === 'boolean') next.ads = body.ads;
+  if (typeof body.live_chat_enabled === 'boolean') next.live_chat_enabled = body.live_chat_enabled;
   if (typeof body.message === 'string') next.message = body.message.slice(0, 300);
   if (typeof body.latest_version === 'string') next.latest_version = body.latest_version.slice(0, 16);
   if (typeof body.min_version === 'string') next.min_version = body.min_version.slice(0, 16);
@@ -414,20 +416,32 @@ async function handleSupportSubmit(request, env) {
   const email = body && typeof body.email === 'string' ? body.email.trim().slice(0, 120) : '';
   const text = body && typeof body.text === 'string' ? body.text.trim().slice(0, 2000) : '';
   const version = body && typeof body.version === 'string' ? body.version.trim().slice(0, 32) : '';
+  const category = body && typeof body.category === 'string' ? body.category.trim().slice(0, 64) : '';
+  const rawShot = body && typeof body.screenshot_b64 === 'string' ? body.screenshot_b64.trim() : '';
+  let screenshot_b64 = '';
+  if (rawShot) {
+    if (rawShot.length > 280000) return json({ error: 'screenshot_too_large' }, 400);
+    if (!/^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(rawShot)) {
+      return json({ error: 'invalid_screenshot_format' }, 400);
+    }
+    screenshot_b64 = rawShot;
+  }
   if (!text) return json({ error: 'missing_text' }, 400);
   if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return json({ error: 'invalid_email' }, 400);
   const ticket = 'VOF-' + Date.now().toString(36).toUpperCase() + '-' +
     Math.random().toString(36).slice(2, 6).toUpperCase();
-  const stored = { ticket, email, text, version, at: new Date().toISOString() };
+  const at = new Date().toISOString();
+  const has_screenshot = !!screenshot_b64;
+  const stored = { ticket, email, text, version, category, has_screenshot, screenshot_b64, at };
   const backend = await kvPut(env, 'support:' + ticket, JSON.stringify(stored), 2592000);
   try {
     const rawIdx = await kvGet(env, 'support_index');
     const idx = rawIdx ? JSON.parse(rawIdx) : [];
     const list = Array.isArray(idx) ? idx : [];
-    list.unshift(stored);
+    list.unshift({ ticket, email, text, version, category, has_screenshot, at });
     await kvPut(env, 'support_index', JSON.stringify(list.slice(0, 100)), 31536000);
   } catch (e) {}
-  return json({ ok: true, ticket, durable: backend === 'kv' });
+  return json({ ok: true, ticket, has_screenshot, category, durable: backend === 'kv' });
 }
 
 // ---- v1.0 server system: signed-lite requests, rate limit, audit-safe log ----
@@ -903,11 +917,34 @@ async function handleAdminSupport(request, env) {
     tickets = Array.isArray(parsed) ? parsed : [];
   } catch (e) {}
   const byEmail = {};
+  let shotsLoaded = 0;
   for (const t of tickets.slice(0, 60)) {
     if (!t || !t.email || !isValidEmailStr(t.email)) continue;
     const em = t.email.trim().toLowerCase();
     if (!byEmail[em]) byEmail[em] = [];
-    byEmail[em].push({ id: t.ticket || '', from: em, text: String(t.text || ''), team: false, at: t.at || '' });
+    let shot = '';
+    if (t.has_screenshot && t.ticket && shotsLoaded < 10) {
+      try {
+        const rawFull = await kvGet(env, 'support:' + t.ticket);
+        if (rawFull) {
+          const parsedFull = JSON.parse(rawFull);
+          if (parsedFull && typeof parsedFull.screenshot_b64 === 'string') {
+            shot = parsedFull.screenshot_b64;
+            shotsLoaded++;
+          }
+        }
+      } catch (e) {}
+    }
+    byEmail[em].push({
+      id: t.ticket || '',
+      from: em,
+      text: String(t.text || ''),
+      category: typeof t.category === 'string' ? t.category : '',
+      has_screenshot: !!t.has_screenshot,
+      screenshot_b64: shot,
+      team: false,
+      at: t.at || '',
+    });
   }
   const emails = Object.keys(byEmail).slice(0, 30);
   const threads = [];

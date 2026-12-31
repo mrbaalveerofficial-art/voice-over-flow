@@ -28,7 +28,7 @@ p("home","Home","घर","ہوم","হোম","முகப்பு","హోమ
 p("previous","Previous","पिछला","پچھلا","আগের","முந்தைய","గతం","मागील","પાછલું","ਪਿਛਲਾ","Anterior","Anterior","Précédent","السابق","Sebelumnya");
 p("dictionary","Dictionary","शब्दकोश","لغت","অভিধান","அகராதி","నిఘంటువు","शब्दकोश","શબ્દકોશ","ਸ਼ਬਦਕੋਸ਼","Diccionario","Dicionário","Dictionnaire","القاموس","Kamus");
 p("snippets","Snippets","छोटे हिस्से","ٹکڑے","স্নিপেট","துணுக்குகள்","స్నిప్పెట్లు","तुकडे","સ્નિપેટ્સ","ਟੁਕੜੇ","Fragmentos","Trechos","Extraits","مقتطفات","Cuplikan");
-p("support","Support","मदद","مدد","সহায়তা","ஆதரவு","మద్దతు","मदत","મદદ","ਮਦਦ","Soporte","Suporte","Assistance","الدعم","Dukungan");
+p("support","Help Center","हेल्प सेंटर","ہیلپ سینٹر","হেল্প সেন্টার","உதவி மையம்","సహాయ కేంద్రం","मदत केंद्र","મદદ કેન્દ્ર","ਮਦਦ ਕੇਂਦਰ","Centro de ayuda","Central de ajuda","Centre d'aide","مركز المساعدة","Pusat Bantuan");
 p("settings","Settings","सेटिंग","ترتیبات","সেটিংস","அமைப்புகள்","సెట్టింగులు","सेटिंग्ज","સેટિંગ્સ","ਸੈਟਿੰਗਾਂ","Ajustes","Configurações","Paramètres","الإعدادات","Pengaturan");
 p("add_script","Add Script","स्क्रिप्ट डालो","اسکرپٹ شامل کریں","স্ক্রিপ্ট যোগ করুন","ஸ்கிரிப்ட் சேர்","స్క్రిప్ట్ జోడించు","स्क्रिप्ट टाका","સ્ક્રિપ્ટ ઉમેરો","ਸਕ੍ਰਿਪਟ ਪਾਓ","Añadir guion","Adicionar roteiro","Ajouter un script","إضافة نص","Tambah Naskah");
 p("tools","Tools","टूल्स","اوزار","টুলস","கருவிகள்","సాధనాలు","टूल्स","ટૂલ્સ","ਟੂਲ","Herramientas","Ferramentas","Outils","الأدوات","Alat");
