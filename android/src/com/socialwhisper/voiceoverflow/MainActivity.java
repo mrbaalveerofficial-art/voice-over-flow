@@ -124,9 +124,10 @@ public class MainActivity extends Activity {
     static final String MY_SUPPORT_ENDPOINT = "https://voiceoverflow.pages.dev/api/my-support";
     static final String OTP_SEND_ENDPOINT = "https://voiceoverflow.pages.dev/api/otp/send";
     static final String OTP_VERIFY_ENDPOINT = "https://voiceoverflow.pages.dev/api/otp/verify";
-    // Founder signing cert (public hash) for tamper self-check.
+    static final String OTP_VERIFY_TOKEN_ENDPOINT = "https://voiceoverflow.pages.dev/api/otp/verify-token";
+    // Founder real release signing cert (public SHA-256 hash) for tamper self-check.
     static final String EXPECTED_CERT_SHA256 =
-            "1cfbe35989d72c76dc77d8ed564b651dc86c241aa37da9292634f280a4aa5f23";
+            "aa58c9914f2b850118d29b60466b29cbcd64cec5bff3afcf085c17650580b56e";
     static final String VERSION_CHECK_ENDPOINT = "https://voiceoverflow.pages.dev/api/version-check";
     static final String APP_VERSION = "1.0";
     static final String APP_DEEP_LINK_SCHEME = "com.socialwhisper.voiceoverflow";
@@ -2722,6 +2723,17 @@ public class MainActivity extends Activity {
 
     // ---------------- Google OAuth PKCE ----------------
     private void finishLocalEmailSignup(String em, String pw) {
+        finishLocalEmailSignup(em, pw, "");
+    }
+    private void finishLocalEmailSignup(String em, String pw, String verificationToken) {
+        if (!OtpLogic.canCompleteEmailSignup(serverOtpEnabled, em, verificationToken)) {
+            String msg = L("Email OTP verification token missing or invalid.",
+                    "ईमेल OTP वेरिफिकेशन टोकन गायब या गलत है।");
+            speakEssential(msg);
+            toast(msg);
+            showAuth();
+            return;
+        }
         String err = store.signUpEmail("", em, pw);
         if (err != null) {
             String clean = Lang.ui(err);
@@ -2853,9 +2865,39 @@ public class MainActivity extends Activity {
                     JSONObject r = httpJsonWithAuth(OTP_VERIFY_ENDPOINT, "POST", req.toString(), "");
                     int status = r.optInt("_http_status", 0);
                     if (status == 200 && r.optBoolean("ok", false) && r.optBoolean("verified", false)) {
+                        String vTok = r.optString("verification_token", "").trim();
+                        if (!OtpLogic.hasValidTokenFormat(vTok)) {
+                            ui.post(() -> {
+                                otpBusy = false;
+                                verifyBtn.setEnabled(true);
+                                String m = L("Server did not return a valid verification token.",
+                                        "सर्वर से सही वेरिफिकेशन टोकन नहीं मिला।");
+                                errLabel.setText(m);
+                                speakEssential(m);
+                            });
+                            return;
+                        }
+                        JSONObject tReq = new JSONObject();
+                        tReq.put("email", email);
+                        tReq.put("verification_token", vTok);
+                        signRequest(tReq, "otp-verify-token");
+                        JSONObject tRes = httpJsonWithAuth(OTP_VERIFY_TOKEN_ENDPOINT, "POST", tReq.toString(), "");
+                        if (tRes.optInt("_http_status", 0) != 200 || !tRes.optBoolean("valid", false)
+                                || !email.equalsIgnoreCase(tRes.optString("email", ""))) {
+                            ui.post(() -> {
+                                otpBusy = false;
+                                verifyBtn.setEnabled(true);
+                                String m = L("Verification token check failed. Retry OTP.",
+                                        "वेरिफिकेशन टोकन जाँच फेल हुई। फिर से OTP डालो।");
+                                errLabel.setText(m);
+                                speakEssential(m);
+                            });
+                            return;
+                        }
+                        final String fTok = vTok;
                         ui.post(() -> {
                             otpBusy = false;
-                            finishLocalEmailSignup(email, pw);
+                            finishLocalEmailSignup(email, pw, fTok);
                         });
                         return;
                     }
@@ -11942,7 +11984,7 @@ public class MainActivity extends Activity {
             if (android.os.Build.VERSION.SDK_INT >= 28) return (int) pi.getLongVersionCode();
             return pi.versionCode;
         } catch (Exception e) {
-            return 39;
+            return 41;
         }
     }
     private void checkForAppUpdate(boolean forceRecheck) {

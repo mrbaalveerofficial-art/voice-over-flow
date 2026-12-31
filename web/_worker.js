@@ -265,7 +265,7 @@ async function getVersionConfig(env) {
     const raw = await kvGet(env, 'version_config');
     if (raw) saved = JSON.parse(raw) || {};
   } catch (e) { saved = {}; }
-  const envLatest = parseInt((env && env.APP_LATEST_VERSION_CODE) || '39', 10) || 39;
+  const envLatest = parseInt((env && env.APP_LATEST_VERSION_CODE) || '41', 10) || 41;
   const envMin = parseInt((env && env.APP_MIN_VERSION_CODE) || '1', 10) || 1;
   const latestVersionCode = typeof saved.latestVersionCode === 'number' && saved.latestVersionCode >= 1
     ? Math.round(saved.latestVersionCode) : envLatest;
@@ -802,6 +802,11 @@ export default {
       if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
       return handleOtpVerify(request, env);
     }
+    if (url.pathname === '/api/otp/verify-token') {
+      if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+      if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
+      return handleOtpVerifyToken(request, env);
+    }
     return env.ASSETS.fetch(request);
   },
 };
@@ -833,6 +838,70 @@ function timingSafeEqualHex(a, b) {
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
 }
+function toBase64Url(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function fromBase64Url(str) {
+  const pad = str.length % 4 === 0 ? '' : '='.repeat(4 - (str.length % 4));
+  const bin = atob(str.replace(/-/g, '+').replace(/_/g, '/') + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+async function ipHashKey(request) {
+  const cfIp = (request.headers.get('CF-Connecting-IP') || '').trim();
+  const xff = (request.headers.get('X-Forwarded-For') || '').split(',')[0].trim();
+  const raw = cfIp || xff || 'unknown';
+  return (await sha256hex('vof-ip-rl|' + raw)).slice(0, 20);
+}
+async function otpSigningKeyBytes(env) {
+  const explicit = env && typeof env.OTP_TOKEN_SECRET === 'string' && env.OTP_TOKEN_SECRET.trim().length >= 16
+    ? env.OTP_TOKEN_SECRET.trim() : '';
+  const base = explicit || ((env && typeof env.BREVO_API_KEY === 'string' ? env.BREVO_API_KEY.trim() : '') + '|vof-otp-proof-v1');
+  if (!explicit && (!env || !env.BREVO_API_KEY || env.BREVO_API_KEY.trim().length < 16)) {
+    throw new Error('otp_signing_secret_missing');
+  }
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(base));
+  return new Uint8Array(digest);
+}
+async function signOtpVerificationToken(env, email) {
+  const now = Date.now();
+  const payload = {
+    email: email.trim().toLowerCase(),
+    purpose: 'email_signup_verified',
+    iat: now,
+    exp: now + 600000, // 10 minutes
+    nonce: randomHex(8),
+  };
+  const payloadB64 = toBase64Url(new TextEncoder().encode(JSON.stringify(payload)));
+  const rawKey = await otpSigningKeyBytes(env);
+  const key = await crypto.subtle.importKey('raw', rawKey, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sigBuf = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payloadB64));
+  const sigB64 = toBase64Url(new Uint8Array(sigBuf));
+  return payloadB64 + '.' + sigB64;
+}
+async function verifyOtpVerificationToken(env, token, expectedEmail) {
+  if (typeof token !== 'string' || typeof expectedEmail !== 'string') return { ok: false, error: 'missing_token' };
+  const parts = token.trim().split('.');
+  if (parts.length !== 2 || parts[0].length < 12 || parts[1].length < 32) return { ok: false, error: 'malformed_token' };
+  let rawKey;
+  try { rawKey = await otpSigningKeyBytes(env); } catch (e) { return { ok: false, error: 'server_not_configured' }; }
+  const key = await crypto.subtle.importKey('raw', rawKey, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const expectBuf = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(parts[0]));
+  const expectB64 = toBase64Url(new Uint8Array(expectBuf));
+  if (!timingSafeEqualHex(parts[1], expectB64)) return { ok: false, error: 'bad_token_signature' };
+  let payload;
+  try { payload = JSON.parse(new TextDecoder().decode(fromBase64Url(parts[0]))); } catch (e) {
+    return { ok: false, error: 'malformed_payload' };
+  }
+  if (!payload || payload.purpose !== 'email_signup_verified') return { ok: false, error: 'wrong_purpose' };
+  if (typeof payload.exp !== 'number' || Date.now() > payload.exp) return { ok: false, error: 'token_expired' };
+  const normWant = expectedEmail.trim().toLowerCase();
+  if (payload.email !== normWant) return { ok: false, error: 'email_mismatch' };
+  return { ok: true, email: payload.email, exp: payload.exp };
+}
 async function handleOtpSend(request, env) {
   const g = await guard(request, env, 'otp-send', 'otp_send_ip', 20);
   if (g.error) return g.error;
@@ -847,6 +916,13 @@ async function handleOtpSend(request, env) {
     return errJson('owner_google_only', 'Owner account uses Google sign-in only.', 400);
   }
   const now = Date.now();
+  const hourBucket = Math.floor(now / 3600000);
+  // Hourly rate limit per IP (hashed — never stores raw IP; max 10/hr per IP)
+  const ipKey = 'otp_hr_ip:' + (await ipHashKey(request)) + ':' + hourBucket;
+  const ipCnt = parseInt((await kvGet(env, ipKey)) || '0', 10) || 0;
+  if (ipCnt >= 10) {
+    return errJson('ip_rate_limited', 'Too many OTP requests from this network. Try again in an hour.', 429);
+  }
   const cdRaw = await kvGet(env, 'otp_cd:' + email);
   if (cdRaw) {
     const waitUntil = parseInt(cdRaw, 10) || 0;
@@ -857,7 +933,6 @@ async function handleOtpSend(request, env) {
     }
   }
   // Hourly rate limit per email (max 5/hr)
-  const hourBucket = Math.floor(now / 3600000);
   const emKey = 'otp_hr_em:' + (await sha256hex(email)).slice(0, 20) + ':' + hourBucket;
   const emCnt = parseInt((await kvGet(env, emKey)) || '0', 10) || 0;
   if (emCnt >= 5) {
@@ -919,6 +994,7 @@ async function handleOtpSend(request, env) {
     hash, salt, exp, attempts: 0, locked: false, createdAt: new Date(now).toISOString(),
   }), 600);
   await kvPut(env, 'otp_cd:' + email, String(now + 60000), 65);
+  await kvPut(env, ipKey, String(ipCnt + 1), 3700);
   await kvPut(env, emKey, String(emCnt + 1), 3700);
   if (devKey) await kvPut(env, devKey, String(devCnt + 1), 3700);
   return json({ ok: true, otp_required: true, expires_in_sec: 600,
@@ -930,6 +1006,16 @@ async function handleOtpVerify(request, env) {
   if (!otpEnabled(env)) {
     return json({ ok: true, otp_required: false, verified: true });
   }
+  const now = Date.now();
+  const hourBucket = Math.floor(now / 3600000);
+  // Hourly verify rate limit per IP (hashed; max 30/hr per IP)
+  const ipKey = 'otp_vfy_ip:' + (await ipHashKey(request)) + ':' + hourBucket;
+  const ipCnt = parseInt((await kvGet(env, ipKey)) || '0', 10) || 0;
+  if (ipCnt >= 30) {
+    return errJson('ip_rate_limited', 'Too many verification attempts from this network. Try again later.', 429);
+  }
+  await kvPut(env, ipKey, String(ipCnt + 1), 3700);
+
   const email = g.body && typeof g.body.email === 'string'
     ? g.body.email.trim().toLowerCase() : '';
   const code = g.body && typeof g.body.code === 'string' ? g.body.code.trim() : '';
@@ -943,7 +1029,6 @@ async function handleOtpVerify(request, env) {
     await kvDel(env, 'otp:' + email);
     return errJson('otp_missing_or_expired', 'OTP expired. Request a new code.', 400);
   }
-  const now = Date.now();
   if (now > rec.exp) {
     await kvDel(env, 'otp:' + email);
     return errJson('otp_expired', 'OTP expired (10 minutes passed). Request a new code.', 400);
@@ -966,5 +1051,30 @@ async function handleOtpVerify(request, env) {
       error_detail: { code: 'otp_invalid', message: 'Wrong OTP. ' + left + ' attempts left.' } }, 400);
   }
   await kvDel(env, 'otp:' + email);
-  return json({ ok: true, verified: true, email, server_time: new Date(now).toISOString() });
+  const verification_token = await signOtpVerificationToken(env, email);
+  return json({
+    ok: true,
+    verified: true,
+    email,
+    verification_token,
+    verification_token_expires_in_sec: 600,
+    server_time: new Date(now).toISOString(),
+  });
+}
+async function handleOtpVerifyToken(request, env) {
+  const g = await guard(request, env, 'otp-verify-token', 'otp_tok_ip', 40);
+  if (g.error) return g.error;
+  if (!otpEnabled(env)) {
+    return json({ ok: true, valid: true, otp_required: false });
+  }
+  const email = g.body && typeof g.body.email === 'string'
+    ? g.body.email.trim().toLowerCase() : '';
+  const token = g.body && typeof g.body.verification_token === 'string'
+    ? g.body.verification_token.trim() : '';
+  if (!isValidEmailStr(email)) return errJson('invalid_email', 'Invalid email.', 400);
+  const check = await verifyOtpVerificationToken(env, token, email);
+  if (!check.ok) {
+    return json({ ok: false, valid: false, error: check.error }, 401);
+  }
+  return json({ ok: true, valid: true, email: check.email, exp: check.exp });
 }
