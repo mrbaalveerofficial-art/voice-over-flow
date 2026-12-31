@@ -206,7 +206,7 @@ public class MainActivity extends Activity {
     private final List<File> fullTakes = new ArrayList<>();
     private int fullRetakeIndex = -1;
     private int fullTakeCounter = 0;
-    private String serverSupportEmail = "support@voiceoverflow.wwxx.uk";
+    private String serverSupportEmail = "socialwhisper88@gmail.com";
     private String supportCategory = "Recording & Mic";
     private String supportScreenshotB64 = "";
     private File supportScreenshotFile = null;
@@ -1413,7 +1413,7 @@ public class MainActivity extends Activity {
         String hiMode = r.optString("whisper_hindi_mode", "ur");
         WhisperEar.setRemoteHindiMode(hiMode);
         double passThr = r.optDouble("pass_threshold", 0.50);
-        double noEndThr = r.optDouble("no_end_pass_threshold", 0.68);
+        double noEndThr = r.optDouble("no_end_pass_threshold", 0.72);
         double fillerPen = r.optDouble("filler_penalty", 0.35);
         Map<String, List<String>> aliases = new HashMap<>();
         JSONObject aObj = r.optJSONObject("extra_aliases");
@@ -3882,6 +3882,14 @@ public class MainActivity extends Activity {
         setScreen(l, true);
         backAction = safeBack;
     }
+    private void openExternalUrl(String url) {
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            startActivity(i);
+        } catch (Exception e) {
+            toast(L("Could not open link: ", "लिंक नहीं खुल पाया: ") + url);
+        }
+    }
     private void showAbout() { showAbout(this::showHome); }
     private void showAbout(Runnable backTo) {
         final Runnable safeBack = backTo != null ? backTo : this::showHome;
@@ -3915,9 +3923,27 @@ public class MainActivity extends Activity {
         l.addView(label(Lang.t("info_legal"), 11.5f, CYAN, true));
         l.addView(rowButtonIcon("sparkles", CYAN, Color.parseColor("#112C45"),
                 "Social Whisper", Lang.t("publisher_role"),
-                () -> toast("Social Whisper · mrbaalveerofficial@gmail.com")));
+                () -> sendSupportEmail("General", "", null)));
         l.addView(rowButtonIcon("mail", Color.parseColor("#34D399"), Color.parseColor("#0B3A2C"),
+                L("Contact Email", "संपर्क ईमेल"), "socialwhisper88@gmail.com",
+                () -> sendSupportEmail("General", "", null)));
+        l.addView(rowButtonIcon("chat", CYAN, Color.parseColor("#112C45"),
                 Lang.t("support"), Lang.t("desc_support_about"), this::showSupport));
+
+        space(l, 14);
+        l.addView(label(L("FOLLOW US", "सोशल मीडिया"), 11.5f, CYAN, true));
+        l.addView(rowButtonIcon("youtube", Color.parseColor("#FF4D4D"), Color.parseColor("#331015"),
+                "YouTube", "@SocialWhisper_Official",
+                () -> openExternalUrl("https://www.youtube.com/@SocialWhisper_Official")));
+        l.addView(rowButtonIcon("instagram", Color.parseColor("#E879F9"), Color.parseColor("#2E1233"),
+                "Instagram", "@social__whisper",
+                () -> openExternalUrl("https://www.instagram.com/social__whisper")));
+        l.addView(rowButtonIcon("facebook", Color.parseColor("#60A5FA"), Color.parseColor("#142B4F"),
+                "Facebook", "SocialWhisperOfficial",
+                () -> openExternalUrl("https://facebook.com/SocialWhisperOfficial")));
+
+        space(l, 14);
+        l.addView(label(L("LEGAL", "नियम और लाइसेंस"), 11.5f, CYAN, true));
         l.addView(rowButtonIcon("shield", Color.parseColor("#60A5FA"), Color.parseColor("#142B4F"),
                 Lang.t("privacy"), Lang.t("desc_privacy"), () -> showPrivacy(() -> showAbout(safeBack))));
         l.addView(rowButtonIcon("file_text", Color.parseColor("#A78BFA"), Color.parseColor("#211A3D"),
@@ -3946,7 +3972,7 @@ public class MainActivity extends Activity {
     }
     private String privacyText() {
         if (Lang.isHindi()) return "प्राइवेसी पॉलिसी — Voice Over Flow\nप्रकाशक: Social Whisper\nलागू तारीख़: 26 दिसंबर 2026\n\n"
-            + "1. हम कौन हैं\nVoice Over Flow, Social Whisper द्वारा बनाया गया वॉइस-ओवर रिकॉर्डिंग ऐप है। संपर्क: mrbaalveerofficial@gmail.com\n\n"
+            + "1. हम कौन हैं\nVoice Over Flow, Social Whisper द्वारा बनाया गया वॉइस-ओवर रिकॉर्डिंग ऐप है। संपर्क: socialwhisper88@gmail.com\n\n"
             + "2. ऐप क्या करता है\nतुम स्क्रिप्ट डालते हो, लाइन-बाय-लाइन अपनी आवाज़ रिकॉर्ड करते हो, ऐप हर लाइन जाँचता है और आख़िर में एक तैयार वॉइस-ओवर ऑडियो बनाता है।\n\n"
             + "3. माइक्रोफ़ोन इजाज़त — क्यों माँगते हैं\nमाइक की इजाज़त सिर्फ़ तुम्हारी आवाज़ रिकॉर्ड करने के लिए है, और सिर्फ़ तब जब तुम खुद माइक बटन दबाओ। ऐप पीछे से (बैकग्राउंड में) कभी रिकॉर्ड नहीं करता। इजाज़त न दो तो रिकॉर्डिंग नहीं होगी, बाकी ऐप चलता रहेगा।\n\n"
             + "4. तुम्हारा डेटा कहाँ रहता है\nतुम्हारी स्क्रिप्ट, रिकॉर्डिंग, प्रोजेक्ट, डिक्शनरी और सेटिंग डिफ़ॉल्ट रूप से तुम्हारे फोन में ही रहती हैं। डाउनलोड किया ऑडियो तुम्हारे फोन के डाउनलोड फोल्डर में जाता है।\n\n"
@@ -3958,9 +3984,9 @@ public class MainActivity extends Activity {
             + "10. बच्चे\nये ऐप 13 साल से कम उम्र के बच्चों के लिए नहीं बनाया गया है।\n\n"
             + "11. सुरक्षा\nपासवर्ड और पिन हैश के रूप में, कुंजी छिपाकर रखी जाती है। फिर भी अपने फोन और अकाउंट की सुरक्षा तुम्हारी ज़िम्मेदारी है; मज़बूत पासवर्ड और टू-स्टेप चालू रखो।\n\n"
             + "12. बदलाव\nपॉलिसी बदले तो नया रूप इसी पेज पर और voiceoverflow.eu.org पर प्रकाशित होगा।\n\n"
-            + "संपर्क: mrbaalveerofficial@gmail.com";
+            + "संपर्क: socialwhisper88@gmail.com";
         return "Privacy Policy — Voice Over Flow\nPublisher: Social Whisper\nEffective date: 26 December 2026\n\n"
-            + "1. Who we are\nVoice Over Flow is a voice-over recording app published by Social Whisper. Contact: mrbaalveerofficial@gmail.com\n\n"
+            + "1. Who we are\nVoice Over Flow is a voice-over recording app published by Social Whisper. Contact: socialwhisper88@gmail.com\n\n"
             + "2. What the app does\nYou paste a script, record your voice line by line, the app checks each line, and finally produces one ready voice-over audio file.\n\n"
             + "3. Microphone permission — why we ask\nMicrophone permission is used only to record your voice, and only when you tap the mic button yourself. The app never records in the background. If you deny permission, recording will not work but the rest of the app still opens.\n\n"
             + "4. Where your data stays\nYour scripts, recordings, projects, dictionary and settings stay on your phone by default. Downloaded audio goes to your phone's Downloads folder.\n\n"
@@ -3972,7 +3998,7 @@ public class MainActivity extends Activity {
             + "10. Children\nThis app is not directed at children under 13.\n\n"
             + "11. Security\nPasswords and PINs are stored as hashes and API keys are stored obfuscated. You remain responsible for your phone and account security; use a strong password and two-step verification.\n\n"
             + "12. Changes\nIf this policy changes, the new version will be published on this page and at voiceoverflow.eu.org.\n\n"
-            + "Contact: mrbaalveerofficial@gmail.com";
+            + "Contact: socialwhisper88@gmail.com";
     }
     private String termsText() {
         if (Lang.isHindi()) return "शर्तें — Voice Over Flow\nप्रकाशक: Social Whisper\nलागू तारीख़: 26 दिसंबर 2026\n\n"
@@ -3982,7 +4008,7 @@ public class MainActivity extends Activity {
             + "4. प्रीमियम और विज्ञापन ओनर के ज़रिए चलते हैं; सर्वर वाले फ़ीचर सर्वर लगने पर आएंगे।\n"
             + "5. Gemini फ़ीचर तुम्हारी अपनी कुंजी से चलते हैं; Google की शर्तें और सीमा लागू होंगी।\n"
             + "6. ऐप जैसा है वैसा दिया जाता है; ज़रूरी ऑडियो का अपना बैकअप रखो।\n"
-            + "संपर्क: mrbaalveerofficial@gmail.com";
+            + "संपर्क: socialwhisper88@gmail.com";
         return "Terms — Voice Over Flow\nPublisher: Social Whisper\nEffective date: 26 December 2026\n\n"
             + "1. Use the app to record your own voice-overs.\n"
             + "2. Your recordings and scripts belong to you.\n"
@@ -3990,7 +4016,7 @@ public class MainActivity extends Activity {
             + "4. Premium and ads run through the owner; server features arrive with the server.\n"
             + "5. Gemini features run with your own API key; Google's terms and limits apply.\n"
             + "6. The app is provided as-is; keep your own backup of important audio.\n"
-            + "Contact: mrbaalveerofficial@gmail.com";
+            + "Contact: socialwhisper88@gmail.com";
     }
     private void speakLong(String text) {
         // speak in sentence chunks so long policy text is fully read
@@ -7621,7 +7647,10 @@ public class MainActivity extends Activity {
         }
         for (String heard : candidates) {
             TextUtil.Match m = TextUtil.matchDict(line, heard, dict);
-            if (best == null || m.percent > best.percent) { best = m; bestHeard = heard; }
+            if (best == null || (m.pass && !best.pass)
+                    || (m.pass == best.pass && m.percent > best.percent)) {
+                best = m; bestHeard = heard;
+            }
         }
         if (!bestHeard.isEmpty()) lastRecognizerDiag = "heard: " + bestHeard;
         AudioUtil.Stats st = lastTakeStats;
@@ -7857,8 +7886,19 @@ public class MainActivity extends Activity {
                             .append(" \"").append(wText).append("\" ")
                             .append(m.matched).append("/").append(m.total)
                             .append(" ").append(m.percent).append("%");
-                    if (best == null || m.percent > best.percent) {
+                    if (best == null || (m.pass && !best.pass)
+                            || (m.pass == best.pass && m.percent > best.percent)) {
                         best = m; bestHeard = wText;
+                    }
+                    // Safe two-ear ensemble: if neither ear passed alone, combine aligned per-word hits.
+                    if (best != null && !best.pass && localHeard != null && !localHeard.trim().isEmpty()) {
+                        TextUtil.Match comb = TextUtil.matchCombined(line, localHeard, wText, dict);
+                        if (comb.pass || comb.percent > best.percent) {
+                            best = comb;
+                            if (m.percent >= (localBest == null ? 0 : localBest.percent)) bestHeard = wText;
+                            ears.append(" | ensemble-comb ").append(comb.matched)
+                                    .append("/").append(comb.total).append(" ").append(comb.percent).append("%");
+                        }
                     }
                 } else {
                     ears.append(ears.length() > 0 ? " | " : "")
@@ -9510,7 +9550,7 @@ public class MainActivity extends Activity {
     }
     private void sendSupportEmail(String category, String text, File shotFile) {
         String toEmail = (serverSupportEmail != null && isValidEmail(serverSupportEmail))
-                ? serverSupportEmail.trim() : "support@voiceoverflow.wwxx.uk";
+                ? serverSupportEmail.trim() : "socialwhisper88@gmail.com";
         String subj = "[Voice Over Flow v" + APP_VERSION + "] " + category;
         String body = "Topic: " + category
                 + "\nApp: Voice Over Flow v" + APP_VERSION + " (vc" + currentVersionCode() + ")"

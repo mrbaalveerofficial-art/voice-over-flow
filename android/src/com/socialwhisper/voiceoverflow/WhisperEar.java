@@ -456,11 +456,15 @@ public final class WhisperEar {
                                         java.util.Map<String, java.util.List<String>> dict,
                                         int maxMs) {
         String baseLang = TextUtil.whisperLanguage(expectedLine);
+        String firstLang;
+        String altLang;
         if (!"hi".equals(baseLang)) {
-            return transcribeWithLang(wav, baseLang, maxMs);
+            firstLang = baseLang;
+            altLang = "ur";
+        } else {
+            firstLang = "hi".equals(remoteHindiMode) ? "hi" : "ur";
+            altLang = "ur".equals(firstLang) ? "hi" : "ur";
         }
-        String firstLang = "hi".equals(remoteHindiMode) ? "hi" : "ur";
-        String altLang = "ur".equals(firstLang) ? "hi" : "ur";
         long t0 = System.currentTimeMillis();
         String firstText = transcribeWithLang(wav, firstLang, maxMs);
         if (firstText != null && !firstText.isEmpty()) {
@@ -475,7 +479,8 @@ public final class WhisperEar {
                 return firstText;
             }
             TextUtil.Match altMatch = TextUtil.matchDict(expectedLine, altText, dict);
-            if (altMatch.percent > firstMatch.percent || (altMatch.pass && !firstMatch.pass)) {
+            if ((altMatch.pass && !firstMatch.pass)
+                    || (altMatch.pass == firstMatch.pass && altMatch.percent > firstMatch.percent)) {
                 return altText;
             }
             lastTranscript = firstText;

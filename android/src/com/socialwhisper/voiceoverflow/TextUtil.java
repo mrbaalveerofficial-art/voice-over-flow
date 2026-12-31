@@ -117,11 +117,17 @@ public final class TextUtil {
                 || (c >= '\u064B' && c <= '\u065F') || c == '\u0670';
     }
 
+    private static final java.util.regex.Pattern NOISE_TAGS = java.util.regex.Pattern.compile(
+            "(?i)(\\[\\s*(music|silence|blank_audio|applause|laughter|noise|sound|inaudible|संगीत|मौन|शोर)\\s*\\]"
+                    + "|\\(\\s*(music|silence|blank_audio|applause|laughter|noise|sound|inaudible|संगीत|मौन|शोर)\\s*\\)"
+                    + "|[♪♫]+)");
+
     public static List<String> normalizeWords(String s) {
         List<String> out = new ArrayList<>();
         if (s == null) return out;
+        String cleaned = NOISE_TAGS.matcher(s).replaceAll(" ");
         StringBuilder sb = new StringBuilder();
-        for (char c : s.toLowerCase(java.util.Locale.ROOT).toCharArray()) {
+        for (char c : cleaned.toLowerCase(java.util.Locale.ROOT).toCharArray()) {
             c = foldDigit(c);
             if (FOLD.containsKey(c)) c = FOLD.get(c);
             if (isSilentJoinOrDiacritic(c)) continue; // keep words intact (no splitting on ZWJ/nukta/harakat)
@@ -149,13 +155,45 @@ public final class TextUtil {
             if (c >= '\u0600' && c <= '\u06FF') urdu = true;
         }
         String raw = dev ? devanagariToRoman(w) : urdu ? urduToRoman(w) : w;
+        // Distinguish Hindi "साथ" (with/together) from "साठ" (60) BEFORE numberKey().
+        if (dev && "saath".equals(raw)) {
+            if (w.indexOf('ठ') >= 0) return "#60";
+            return "sath";
+        }
         // Check exact numbers & pre-fold aliases BEFORE romanFold so cases like
-        // fifteen, zero, three, seven, eight, saat vs saath, thi/tha/video stay reachable.
+        // fifteen, zero, three, seven, eight, saat, thi/tha/video stay reachable.
         String num = numberKey(raw);
         if (num != null) return num;
-        // Urdu script "میں" transliterates to "min" (ya-e-majhool); map only Urdu input
-        // so English "min" (minimum/minute) is untouched.
-        if (urdu && "min".equals(raw)) return "men";
+        // Urdu script "میں" transliterates to "min", "ہیں" -> "hin", etc.; guard behind `urdu`
+        // so English words like "min", "hin", "pr", "hr", "sb" are never disturbed.
+        if (urdu) {
+            switch (raw) {
+                case "min": return "men";
+                case "hin": return "hai";
+                case "wh": return "wo";
+                case "yh": return "ye";
+                case "ge": return "gaye";
+                case "hmin": return "hamen";
+                case "tmhin": case "tmahin": return "tumhen";
+                case "anhin": return "unhen";
+                case "inhin": return "inhen";
+                case "kch": case "kchh": return "kuch";
+                case "sb": return "sab";
+                case "gr": return "gar";
+                case "fr": return "fir";
+                case "tb": return "tab";
+                case "jb": return "jab";
+                case "pr": return "par";
+                case "hr": return "har";
+                case "hm": return "ham";
+                case "tm": return "tum";
+                case "as": return "is";
+                case "shih": return "sahi";
+                case "sroa": return "suru";
+                case "pndrh": return "#15";
+                default: break;
+            }
+        }
         switch (raw) {
             case "x": return "eks";
             case "alien": return "eliyan";
@@ -239,6 +277,35 @@ public final class TextUtil {
             case "achcha": case "accha": case "acha": return "acha";
             case "ham": case "hm": return "ham";
             case "tum": case "tm": return "tum";
+            case "wh": case "woh": case "wo": return "wo";
+            case "saat": return "#7";
+            case "saath": case "sath": return "sath";
+            case "hin": return "hai";
+            case "gia": return "gaya";
+            case "gie": case "gaye": case "gae": return "gaye";
+            case "hoie": case "hoe": case "hue": return "hue";
+            case "hoi": case "hui": return "hui";
+            case "hoa": case "hua": return "hua";
+            case "dia": case "diya": return "diya";
+            case "lia": case "liya": return "liya";
+            case "nia": case "naya": return "naya";
+            case "mire": case "mie": case "mere": return "mere";
+            case "tire": case "tere": return "tere";
+            case "diko": case "deko": return "deko";
+            case "kmat": case "kmt": case "kamate": case "kamat": return "kamat";
+            case "kais": case "kaise": case "kese": case "kise": return "kese";
+            case "jais": case "jaise": case "jese": case "jise": return "jese";
+            case "pais": case "paise": case "pese": case "pise": return "pese";
+            case "waise": case "wese": case "wise": return "wese";
+            case "ais": case "aise": case "ese": return "ese";
+            case "jrori": case "jaruri": case "zaruri": return "jaruri";
+            case "jndgi": case "jindagi": case "zindagi": return "jindagi";
+            case "kion": return "kyun";
+            case "kionk": case "kyonki": case "kyunki": return "kyunki";
+            case "sroa": case "suru": return "suru";
+            case "pndrh": return "#15";
+            case "share": case "seyr": case "seyar": case "seiar": case "sher": return "share";
+            case "folo": return "folo";
             default: return r;
         }
     }
@@ -314,7 +381,7 @@ public final class TextUtil {
             case "tees": case "tis": case "thirty": return "#30";
             case "chalis": case "chaalis": case "forty": return "#40";
             case "pachas": case "pachaas": case "fifty": return "#50";
-            case "saath": case "sixty": return "#60";
+            case "sixty": return "#60";
             case "sattar": case "seventy": return "#70";
             case "assi": case "eighty": return "#80";
             case "nabbe": case "ninety": return "#90";
@@ -539,7 +606,16 @@ public final class TextUtil {
             "chota","choti","naya","nayi","purana","pehla","dusra","teesra",
             "aaya","aayi","mila","mili","bola","boli","dekha","dekhi",
             "suna","suni","kiya","diya","liya","rakha","bana","bani","chal",
-            "ruk","jao","aao","bolo","samjho","socho","jaano","maano"));
+            "ruk","jao","aao","bolo","samjho","socho","jaano","maano",
+            "dost","yaar","yar","apna","apni","apne","hamara","humara","tumhara",
+            "aap","aapka","aapki","aapko","hum","ham","tum","hamen","tumhen",
+            "unhen","inhen","log","logon","baat","cheez","kaam","naam","samay",
+            "waqt","duniya","zindagi","paise","paisa","shuru","khatam","bilkul",
+            "zaroor","shayad","wahi","yahi","waise","jaise","kitna","itna",
+            "magar","hamesha","poora","pura","sara","saara","bas","sakta","sakti",
+            "sakte","chuka","chuki","chuke","karega","karegi","karenge","honge",
+            "rahega","rahegi","batane","sunne","dekhne","karne","hone","jane",
+            "aane","lene","dene","lagta","lagti","lagte","bhai","behen"));
     private static final java.util.Set<String> ENGLISH_WORDS =
             new java.util.HashSet<>(java.util.Arrays.asList(
             "the","and","you","your","yours","this","that","with","for","have",
@@ -615,6 +691,16 @@ public final class TextUtil {
         for(String w:normalizeWords(s)){ if(sb.length()>0)sb.append(' '); sb.append(w); }
         return sb.toString();
     }
+    private static int editDist(String a, String b) {
+        int la=a.length(), lb=b.length();
+        int[][] d=new int[la+1][lb+1];
+        for(int i=0;i<=la;i++)d[i][0]=i;
+        for(int j=0;j<=lb;j++)d[0][j]=j;
+        for(int i=1;i<=la;i++)for(int j=1;j<=lb;j++)
+            d[i][j]=Math.min(Math.min(d[i-1][j]+1,d[i][j-1]+1),
+                    d[i-1][j-1]+(a.charAt(i-1)==b.charAt(j-1)?0:1));
+        return d[la][lb];
+    }
     static double wordSimilarity(String a,String b){
         if(wordsMatch(a,b)) return 1.0;
         if(a.startsWith("#")||b.startsWith("#")) return 0;
@@ -628,12 +714,20 @@ public final class TextUtil {
             d[i][j]=Math.min(Math.min(d[i-1][j]+1,d[i][j-1]+1),
                     d[i-1][j-1]+(a.charAt(i-1)==b.charAt(j-1)?0:1));
         double sim=1.0-(double)d[la][lb]/Math.max(la,lb);
-        return sim<0.55?0:sim;
+        if(sim>=0.55) return sim;
+        // Consonant-skeleton fallback for Hindi/Urdu words where Whisper alters vowels
+        // plus one consonant (e.g. "kmat"/"kamat", "jrori"/"jaruri").
+        String sa=skeleton(a), sb=skeleton(b);
+        if(sa.length()>=3 && sb.length()>=3 && sa.charAt(0)==sb.charAt(0)
+                && Math.abs(sa.length()-sb.length())<=1 && editDist(sa,sb)<=1) {
+            return Math.max(sim, 0.72);
+        }
+        return 0;
     }
 
     // ---------- Remote hot-fix config (bounded, offline-safe defaults) ----------
     private static volatile double remotePassThreshold = 0.50;
-    private static volatile double remoteNoEndPassThreshold = 0.68;
+    private static volatile double remoteNoEndPassThreshold = 0.72;
     private static volatile double remoteFillerPenalty = 0.35;
     private static volatile Map<String, List<String>> remoteAliases = java.util.Collections.emptyMap();
 
@@ -782,6 +876,76 @@ public final class TextUtil {
     /** dict: word -> heardAs list. Supports multi-word phrases via longest-match n-gram replacement. */
     public static Match matchDict(String line,String heard,Map<String,List<String>> dict){
         return match(line, applyDict(heard, dict));
+    }
+    /** Per-word DP max alignment across two independent ears (e.g. Android SpeechRecognizer
+     *  + on-device Whisper). Never passes two unrelated garbage transcripts: requires at least
+     *  one ear >= 0.30, endReached from either ear, and combined coverage >= 0.70. */
+    public static Match matchCombined(String line, String heardA, String heardB,
+                                      Map<String,List<String>> dict) {
+        String a = heardA == null ? "" : heardA.trim();
+        String b = heardB == null ? "" : heardB.trim();
+        Match ma = matchDict(line, a, dict);
+        if (b.isEmpty()) return ma;
+        Match mb = matchDict(line, b, dict);
+        if (a.isEmpty()) return mb;
+        Match bestSingle = (mb.pass && !ma.pass) || (mb.pass == ma.pass && mb.percent > ma.percent) ? mb : ma;
+        if (bestSingle.pass) return bestSingle;
+        if (Math.max(ma.similarity, mb.similarity) < 0.30) return bestSingle;
+        List<String> want = normalizeWords(line);
+        int n = want.size();
+        if (n == 0) return bestSingle;
+        double[] wScoreA = alignedWordScores(want, normalizeWords(applyDict(a, dict)));
+        double[] wScoreB = alignedWordScores(want, normalizeWords(applyDict(b, dict)));
+        double sum = 0;
+        for (int i = 0; i < n; i++) sum += Math.max(wScoreA[i], wScoreB[i]);
+        Match comb = new Match();
+        comb.total = n;
+        comb.matched = Math.min(n, (int) Math.round(sum));
+        comb.similarity = Math.min(1.0, sum / Math.max(1.0, n));
+        comb.percent = (int) Math.round(comb.similarity * 100);
+        comb.endReached = ma.endReached || mb.endReached;
+        comb.pass = comb.endReached && comb.similarity >= 0.70;
+        return comb.pass || comb.percent > bestSingle.percent ? comb : bestSingle;
+    }
+    private static double[] alignedWordScores(List<String> want, List<String> got) {
+        int n = want.size(), g = got.size();
+        double[] scores = new double[n];
+        if (n == 0 || g == 0) return scores;
+        double[][] dp = new double[n + 1][g + 1];
+        for (int i = n - 1; i >= 0; i--) for (int j = g - 1; j >= 0; j--) {
+            double take = wordSimilarity(want.get(i), got.get(j)) + dp[i + 1][j + 1];
+            if (i + 1 < n && !want.get(i).startsWith("#") && !want.get(i + 1).startsWith("#")
+                    && !got.get(j).startsWith("#") && got.get(j).length() >= 4) {
+                double ms = wordSimilarity(want.get(i) + want.get(i + 1), got.get(j));
+                if (ms >= 0.72) take = Math.max(take, 2.0 * ms + dp[i + 2][j + 1]);
+            }
+            if (j + 1 < g && !want.get(i).startsWith("#") && !got.get(j).startsWith("#")
+                    && !got.get(j + 1).startsWith("#") && want.get(i).length() >= 4) {
+                double ms = wordSimilarity(want.get(i), got.get(j) + got.get(j + 1));
+                if (ms >= 0.72) take = Math.max(take, ms + dp[i + 1][j + 2]);
+            }
+            dp[i][j] = Math.max(take, Math.max(dp[i + 1][j], dp[i][j + 1]));
+        }
+        int i = 0, j = 0;
+        while (i < n && j < g) {
+            double sim = wordSimilarity(want.get(i), got.get(j));
+            if (Math.abs(dp[i][j] - (sim + dp[i + 1][j + 1])) < 1e-6) {
+                scores[i] = sim; i++; j++;
+            } else if (i + 1 < n && !want.get(i).startsWith("#") && !want.get(i + 1).startsWith("#")
+                    && !got.get(j).startsWith("#") && got.get(j).length() >= 4
+                    && wordSimilarity(want.get(i) + want.get(i + 1), got.get(j)) >= 0.72
+                    && Math.abs(dp[i][j] - (2.0 * wordSimilarity(want.get(i) + want.get(i + 1), got.get(j)) + dp[i + 2][j + 1])) < 1e-6) {
+                double ms = wordSimilarity(want.get(i) + want.get(i + 1), got.get(j));
+                scores[i] = ms; scores[i + 1] = ms; i += 2; j++;
+            } else if (j + 1 < g && !want.get(i).startsWith("#") && !got.get(j).startsWith("#")
+                    && !got.get(j + 1).startsWith("#") && want.get(i).length() >= 4
+                    && wordSimilarity(want.get(i), got.get(j) + got.get(j + 1)) >= 0.72
+                    && Math.abs(dp[i][j] - (wordSimilarity(want.get(i), got.get(j) + got.get(j + 1)) + dp[i + 1][j + 2])) < 1e-6) {
+                scores[i] = wordSimilarity(want.get(i), got.get(j) + got.get(j + 1)); i++; j += 2;
+            } else if (dp[i + 1][j] >= dp[i][j + 1]) i++;
+            else j++;
+        }
+        return scores;
     }
     private static String stripDisplayPunct(String raw){
         if(raw==null) return "";

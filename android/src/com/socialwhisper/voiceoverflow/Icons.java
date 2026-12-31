@@ -456,6 +456,28 @@ public final class Icons {
                     c.drawLine(6.5f, 6.5f, 17.5f, 17.5f, p);
                     c.drawLine(17.5f, 6.5f, 6.5f, 17.5f, p);
                     break;
+                case "youtube":
+                    c.drawRoundRect(new RectF(2.8f, 5.5f, 21.2f, 18.5f), 4f, 4f, p);
+                    path.moveTo(10f, 9f); path.lineTo(15.6f, 12f); path.lineTo(10f, 15f); path.close();
+                    c.drawPath(path, fill);
+                    break;
+                case "instagram":
+                    c.drawRoundRect(new RectF(3.5f, 3.5f, 20.5f, 20.5f), 5f, 5f, p);
+                    c.drawCircle(12f, 12f, 3.8f, p);
+                    c.drawCircle(17.1f, 6.9f, 1.05f, fill);
+                    break;
+                case "facebook":
+                    c.drawCircle(12f, 12f, 9.2f, p);
+                    path.moveTo(13.2f, 20.8f); path.lineTo(13.2f, 12.2f);
+                    path.lineTo(15.6f, 12.2f);
+                    c.drawPath(path, p);
+                    path.reset();
+                    path.moveTo(13.2f, 12.2f); path.lineTo(13.2f, 9.8f);
+                    path.quadTo(13.2f, 7.6f, 15.6f, 7.6f);
+                    path.lineTo(16.2f, 7.6f);
+                    c.drawPath(path, p);
+                    c.drawLine(10.6f, 12.2f, 13.2f, 12.2f, p);
+                    break;
                 default:
                     c.drawCircle(12f, 12f, 6.5f, p);
                     break;

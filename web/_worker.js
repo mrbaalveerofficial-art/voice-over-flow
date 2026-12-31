@@ -187,7 +187,7 @@ async function handleAppConfig(request, env) {
     whisper_hindi_mode: (live.whisper_hindi_mode === 'hi' || live.whisper_hindi_mode === 'ur' || live.whisper_hindi_mode === 'auto')
       ? live.whisper_hindi_mode : (env.WHISPER_HINDI_MODE || 'ur'),
     pass_threshold: typeof live.pass_threshold === 'number' ? live.pass_threshold : 0.50,
-    no_end_pass_threshold: typeof live.no_end_pass_threshold === 'number' ? live.no_end_pass_threshold : 0.68,
+    no_end_pass_threshold: typeof live.no_end_pass_threshold === 'number' ? live.no_end_pass_threshold : 0.72,
     filler_penalty: typeof live.filler_penalty === 'number' ? live.filler_penalty : 0.35,
     silence_stop_ms: typeof live.silence_stop_ms === 'number' ? live.silence_stop_ms : 1900,
     noise_mult: typeof live.noise_mult === 'number' ? live.noise_mult : 1.0,
@@ -198,7 +198,7 @@ async function handleAppConfig(request, env) {
     otp_sender: otpSenderEmail(env),
     live_chat_enabled: live.live_chat_enabled === true,
     support_email: isValidEmailStr(live.support_email) ? live.support_email.trim()
-      : (isValidEmailStr(env && env.SUPPORT_EMAIL) ? env.SUPPORT_EMAIL.trim() : otpSenderEmail(env)),
+      : (isValidEmailStr(env && env.SUPPORT_EMAIL) ? env.SUPPORT_EMAIL.trim() : 'socialwhisper88@gmail.com'),
     your_version: url.searchParams.get('version') || '',
     server_time: new Date().toISOString(),
   });
