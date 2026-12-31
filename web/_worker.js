@@ -237,12 +237,143 @@ async function handleAdminConfigUpdate(request, env) {
   const backend = await kvPut(env, 'live_config', JSON.stringify(next), 31536000);
   return json({ ok: true, durable: backend === 'kv', config: next });
 }
-function handleVersionCheck(request, env) {
+function isSafeHttpsUrl(u) {
+  if (typeof u !== 'string') return false;
+  const s = u.trim();
+  if (!s) return false;
+  try {
+    const parsed = new URL(s);
+    return parsed.protocol === 'https:' && parsed.hostname.includes('.');
+  } catch (e) { return false; }
+}
+function isSafePlayUrl(u) {
+  if (typeof u !== 'string') return false;
+  const s = u.trim();
+  if (!s) return false;
+  if (s.startsWith('market://')) return s.length > 12;
+  try {
+    const parsed = new URL(s);
+    return parsed.protocol === 'https:'
+      && (parsed.hostname === 'play.google.com' || parsed.hostname.endsWith('.play.google.com'));
+  } catch (e) { return false; }
+}
+async function getVersionConfig(env) {
+  let saved = {};
+  try {
+    const raw = await kvGet(env, 'version_config');
+    if (raw) saved = JSON.parse(raw) || {};
+  } catch (e) { saved = {}; }
+  const envLatest = parseInt((env && env.APP_LATEST_VERSION_CODE) || '39', 10) || 39;
+  const envMin = parseInt((env && env.APP_MIN_VERSION_CODE) || '1', 10) || 1;
+  const latestVersionCode = typeof saved.latestVersionCode === 'number' && saved.latestVersionCode >= 1
+    ? Math.round(saved.latestVersionCode) : envLatest;
+  const rawMin = typeof saved.minSupportedVersionCode === 'number' && saved.minSupportedVersionCode >= 1
+    ? Math.round(saved.minSupportedVersionCode) : envMin;
+  const minSupportedVersionCode = Math.min(latestVersionCode, rawMin);
+  const updateUrl = typeof saved.updateUrl === 'string' && isSafeHttpsUrl(saved.updateUrl)
+    ? saved.updateUrl.trim()
+    : (isSafeHttpsUrl(env && env.APP_UPDATE_URL) ? env.APP_UPDATE_URL.trim() : '');
+  const playStoreUrl = typeof saved.playStoreUrl === 'string' && isSafePlayUrl(saved.playStoreUrl)
+    ? saved.playStoreUrl.trim()
+    : (isSafePlayUrl(env && env.APP_PLAY_STORE_URL) ? env.APP_PLAY_STORE_URL.trim() : '');
+  const updateMessageHi = typeof saved.updateMessageHi === 'string' && saved.updateMessageHi.trim()
+    ? saved.updateMessageHi.trim().slice(0, 500)
+    : ((env && env.APP_UPDATE_MESSAGE_HI) || 'नए सुधार और बेहतर आवाज़ क्वालिटी के लिए ऐप अपडेट करें।');
+  const updateMessageEn = typeof saved.updateMessageEn === 'string' && saved.updateMessageEn.trim()
+    ? saved.updateMessageEn.trim().slice(0, 500)
+    : ((env && env.APP_UPDATE_MESSAGE_EN) || 'Update the app for new fixes and improved voice quality.');
+  const forceUpdate = saved.forceUpdate !== undefined ? !!saved.forceUpdate : ((env && env.APP_FORCE_UPDATE) === '1');
+  return {
+    latestVersionCode,
+    minSupportedVersionCode,
+    updateUrl,
+    playStoreUrl,
+    updateMessageHi,
+    updateMessageEn,
+    forceUpdate,
+    latest_version: (env && env.APP_LATEST_VERSION) || '1.0',
+    updatedAt: saved.updatedAt || '',
+  };
+}
+async function handleVersionCheck(request, env) {
   const url = new URL(request.url);
-  const latest = env.APP_LATEST_VERSION || '1.0';
+  const cfg = await getVersionConfig(env);
   const yours = (url.searchParams.get('version') || '').trim();
-  return json({ ok: true, latest_version: latest, your_version: yours,
-    update_available: isNewerVersion(latest, yours) });
+  const vcRaw = url.searchParams.get('versionCode') || url.searchParams.get('vc') || '0';
+  const yourVersionCode = parseInt(vcRaw, 10) || 0;
+  const lang = (url.searchParams.get('lang') || 'en').trim().toLowerCase();
+  const updateAvailable = yourVersionCode > 0
+    ? yourVersionCode < cfg.latestVersionCode
+    : isNewerVersion(cfg.latest_version, yours);
+  const mustUpdate = updateAvailable && (cfg.forceUpdate
+    || (yourVersionCode > 0 && yourVersionCode < cfg.minSupportedVersionCode));
+  const updateMessage = lang.startsWith('hi') ? cfg.updateMessageHi : cfg.updateMessageEn;
+  return json({
+    ok: true,
+    latest_version: cfg.latest_version,
+    your_version: yours,
+    yourVersionCode,
+    latestVersionCode: cfg.latestVersionCode,
+    minSupportedVersionCode: cfg.minSupportedVersionCode,
+    updateUrl: cfg.updateUrl,
+    playStoreUrl: cfg.playStoreUrl,
+    updateMessage,
+    updateMessageHi: cfg.updateMessageHi,
+    updateMessageEn: cfg.updateMessageEn,
+    forceUpdate: cfg.forceUpdate,
+    mustUpdate,
+    update_available: updateAvailable,
+    updatedAt: cfg.updatedAt,
+    server_time: new Date().toISOString(),
+  });
+}
+async function handleAdminVersionConfig(request, env) {
+  const actor = await verifyRole(request, env, false);
+  if (!actor) return json({ ok: false, error: 'unauthorized_owner_only' }, 401);
+  if (request.method === 'GET') {
+    const cfg = await getVersionConfig(env);
+    return json({ ok: true, config: cfg, server_time: new Date().toISOString() });
+  }
+  let body = {};
+  try { body = await request.json(); } catch (e) { return json({ ok: false, error: 'invalid_json' }, 400); }
+  const cur = await getVersionConfig(env);
+  const latestVersionCode = body.latestVersionCode !== undefined
+    ? Math.max(1, Math.min(1000000, Math.round(Number(body.latestVersionCode) || cur.latestVersionCode)))
+    : cur.latestVersionCode;
+  const rawMin = body.minSupportedVersionCode !== undefined
+    ? Math.max(1, Math.round(Number(body.minSupportedVersionCode) || cur.minSupportedVersionCode))
+    : cur.minSupportedVersionCode;
+  const minSupportedVersionCode = Math.min(latestVersionCode, rawMin);
+  let updateUrl = cur.updateUrl;
+  if (typeof body.updateUrl === 'string') {
+    const u = body.updateUrl.trim();
+    if (u && !isSafeHttpsUrl(u)) return json({ ok: false, error: 'invalid_update_url_https_required' }, 400);
+    updateUrl = u;
+  }
+  let playStoreUrl = cur.playStoreUrl;
+  if (typeof body.playStoreUrl === 'string') {
+    const p = body.playStoreUrl.trim();
+    if (p && !isSafePlayUrl(p)) return json({ ok: false, error: 'invalid_play_store_url' }, 400);
+    playStoreUrl = p;
+  }
+  const updateMessageHi = typeof body.updateMessageHi === 'string'
+    ? body.updateMessageHi.trim().slice(0, 500) : cur.updateMessageHi;
+  const updateMessageEn = typeof body.updateMessageEn === 'string'
+    ? body.updateMessageEn.trim().slice(0, 500) : cur.updateMessageEn;
+  const forceUpdate = typeof body.forceUpdate === 'boolean' ? body.forceUpdate : cur.forceUpdate;
+  const next = {
+    latestVersionCode,
+    minSupportedVersionCode,
+    updateUrl,
+    playStoreUrl,
+    updateMessageHi,
+    updateMessageEn,
+    forceUpdate,
+    updatedAt: new Date().toISOString(),
+    updatedBy: actor.email,
+  };
+  const backend = await kvPut(env, 'version_config', JSON.stringify(next), 31536000);
+  return json({ ok: true, durable: backend === 'kv', config: next });
 }
 async function handleSupportSubmit(request, env) {
   let body = {};
@@ -621,6 +752,12 @@ export default {
       if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
       if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
       return handleAdminConfigUpdate(request, env);
+    }
+    if (url.pathname === '/api/admin/version-config') {
+      if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+      if (request.method !== 'GET' && request.method !== 'POST')
+        return json({ error: 'method_not_allowed' }, 405);
+      return handleAdminVersionConfig(request, env);
     }
     if (url.pathname === '/api/manager-status') {
       if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });

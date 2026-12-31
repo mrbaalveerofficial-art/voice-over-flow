@@ -117,6 +117,7 @@ public class MainActivity extends Activity {
     static final String ASSISTANT_ROUTE_ENDPOINT = "https://voiceoverflow.pages.dev/api/assistant-route";
     static final String MANAGER_STATUS_ENDPOINT = "https://voiceoverflow.pages.dev/api/manager-status";
     static final String ADMIN_MANAGERS_ENDPOINT = "https://voiceoverflow.pages.dev/api/admin/managers";
+    static final String ADMIN_VERSION_CONFIG_ENDPOINT = "https://voiceoverflow.pages.dev/api/admin/version-config";
     static final String ADMIN_PREMIUM_ENDPOINT = "https://voiceoverflow.pages.dev/api/admin/premium";
     static final String ADMIN_SUPPORT_ENDPOINT = "https://voiceoverflow.pages.dev/api/admin/support";
     static final String ADMIN_SUPPORT_REPLY_ENDPOINT = "https://voiceoverflow.pages.dev/api/admin/support-reply";
@@ -176,6 +177,20 @@ public class MainActivity extends Activity {
     private long lastManagersFetchMs = 0L;
     private long lastSupportFetchMs = 0L;
     private long lastMySupportFetchMs = 0L;
+    private int activeMicPointerId = -1;
+    private AlertDialog updateDialog = null;
+    private boolean updateCheckDone = false;
+    private boolean forceUpdateBlocking = false;
+    private File pendingInstallApk = null;
+    private boolean verCfgBusy = false;
+    private String verCfgStatus = "";
+    private int verCfgLatest = 39;
+    private int verCfgMin = 1;
+    private String verCfgMsgHi = "";
+    private String verCfgMsgEn = "";
+    private String verCfgUrl = "";
+    private String verCfgPlayUrl = "";
+    private boolean verCfgForce = false;
     private View drawerScrim = null;
     private View drawerPanel = null;
     private Runnable backAction = null;
@@ -377,6 +392,7 @@ public class MainActivity extends Activity {
             if (prevCrashHandler != null) prevCrashHandler.uncaughtException(t, e);
         });
         fetchAppConfig();
+        checkForAppUpdate(false);
         // Internal ear: unpack + load bundled model using ApplicationContext (no Activity leak).
         final android.content.Context appCtx = getApplicationContext();
         new Thread(() -> WhisperEar.prepare(appCtx)).start();
@@ -429,6 +445,15 @@ public class MainActivity extends Activity {
         super.onResume();
         // Returning from the browser: check the server result off the main thread.
         if (oauthPolling) new Thread(this::checkOAuthResultOnce).start();
+        if (pendingInstallApk != null && pendingInstallApk.exists()) {
+            boolean canInstall = android.os.Build.VERSION.SDK_INT < 26
+                    || getPackageManager().canRequestPackageInstalls();
+            if (canInstall) {
+                File apk = pendingInstallApk;
+                pendingInstallApk = null;
+                launchApkInstall(apk);
+            }
+        }
         if (prefs != null && prefs.getBoolean("gemini_key_return_pending", false)
                 && !store.sessionEmail().isEmpty()) {
             prefs.edit().remove("gemini_key_return_pending").apply();
@@ -2417,6 +2442,10 @@ public class MainActivity extends Activity {
         ui.postDelayed(splashRunnable, 1300);
     }
     private void routeAfterSplash() {
+        if (forceUpdateBlocking) {
+            checkForAppUpdate(true);
+            return;
+        }
         if (store.sessionEmail().isEmpty()) {
             showAuth();
             return;
@@ -4165,8 +4194,8 @@ public class MainActivity extends Activity {
     }
     private String studioIdleHint() {
         return holdMode()
-                ? L("Hold mic, speak, release to check. Slide up to lock.",
-                    "माइक दबाकर रखो, लाइन बोलो, छोड़ो तो जाँच होगी")
+                ? L("Hold anywhere on mic, speak, release to process.",
+                    "माइक पर कहीं भी दबाकर रखो, बोलो, छोड़ते ही जाँच होगी")
                 : L("Tap the mic, speak the line, tap again",
                     "माइक दबाओ, लाइन बोलो, फिर माइक दबाओ");
     }
@@ -4600,38 +4629,63 @@ public class MainActivity extends Activity {
         micModeLabel = labelRaw(holdMode() ? L("Hold", "होल्ड") : L("Tap", "टैप"),
                 21, Color.parseColor("#083344"), true);
         micButton.addView(micModeLabel);
+        // Ensure child views never steal touch events from the mic area
+        iconWrap.setClickable(false);
+        wave.setClickable(false);
+        micModeLabel.setClickable(false);
+        holdLocked = false;
+        micLp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+        micLp.topMargin = dp(8);
+        micButton.setLayoutParams(micLp);
+
+        View.OnTouchListener micTouch;
         if (holdMode()) {
-            micButton.setOnTouchListener((v, ev) -> {
+            micTouch = (v, ev) -> {
                 if (checking) return true;
-                // v23 root fix: ScrollView was intercepting thumb-move and
-                // sending ACTION_CANCEL, which stopped recording. Claim
-                // the gesture, ignore moves, never stop on CANCEL.
-                if (v.getParent() != null)
-                    v.getParent().requestDisallowInterceptTouchEvent(true);
-                switch (ev.getActionMasked()) {
+                // Claim parent AND ScrollView immediately so first tap always lands
+                // and thumb movement NEVER cancels or locks the hold.
+                if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
+                if (screenScroll != null) screenScroll.requestDisallowInterceptTouchEvent(true);
+                int act = ev.getActionMasked();
+                int idx = ev.getActionIndex();
+                int pid = ev.getPointerId(idx);
+                switch (act) {
                     case MotionEvent.ACTION_DOWN:
+                        activeMicPointerId = pid;
+                        holdLocked = false;
                         stopSpeaking();
                         releaseSfxPlayer();
-                        holdDownY = ev.getRawY();
-                        if (holdLocked && recording) {
-                            holdLocked = false;
-                            stopAndCheck(); // tap locked mic to stop
-                        } else if (!recording) startRecording();
+                        micButton.animate().scaleX(0.96f).scaleY(0.96f).setDuration(80).start();
+                        if (!recording) startRecording();
                         break;
                     case MotionEvent.ACTION_MOVE:
-                        // thumb wiggle ignored; slide UP far = lock hands-free
-                        if (recording && !holdLocked
-                                && holdDownY - ev.getRawY() > dp(90)) {
-                            holdLocked = true;
-                            if (micModeLabel != null)
-                                micModeLabel.setText("🔒 " + L("Locked", "लॉक"));
-                            if (studioHint != null) studioHint.setText(L(
-                                "Locked — recording hands-free. Tap mic to stop.",
-                                "लॉक हो गया — हाथ हटाकर बोलो। माइक दबाकर बंद करो।"));
+                        // Hold stays ON no matter how far thumb moves; NO hold-to-lock!
+                        break;
+                    case MotionEvent.ACTION_POINTER_UP:
+                        if (pid != activeMicPointerId) break;
+                        activeMicPointerId = -1;
+                        holdLocked = false;
+                        micButton.animate().scaleX(1f).scaleY(1f).setDuration(80).start();
+                        if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(false);
+                        if (screenScroll != null) screenScroll.requestDisallowInterceptTouchEvent(false);
+                        if (recording) stopAndCheck();
+                        else {
+                            for (Runnable r : countdownRunnables) ui.removeCallbacks(r);
+                            countdownRunnables.clear();
+                            if (countdownRunnable != null) {
+                                ui.removeCallbacks(countdownRunnable);
+                                countdownRunnable = null;
+                            }
+                            setStatus("");
+                            if (studioHint != null) studioHint.setText(studioIdleHint());
                         }
                         break;
                     case MotionEvent.ACTION_UP:
-                        if (holdLocked) break; // stay recording hands-free
+                        activeMicPointerId = -1;
+                        holdLocked = false;
+                        micButton.animate().scaleX(1f).scaleY(1f).setDuration(80).start();
+                        if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(false);
+                        if (screenScroll != null) screenScroll.requestDisallowInterceptTouchEvent(false);
                         if (recording) stopAndCheck();
                         else {
                             for (Runnable r : countdownRunnables) ui.removeCallbacks(r);
@@ -4645,36 +4699,58 @@ public class MainActivity extends Activity {
                         }
                         break;
                     case MotionEvent.ACTION_CANCEL:
-                        // Do NOT leave a zombie hot mic recording if the OS cancels the gesture
-                        // (e.g., incoming call or notification shade). Stop and preserve audio.
-                        if (!holdLocked) {
-                            if (recording) {
-                                stopAndCheck();
-                            } else {
-                                for (Runnable r : countdownRunnables) ui.removeCallbacks(r);
-                                countdownRunnables.clear();
-                                if (countdownRunnable != null) {
-                                    ui.removeCallbacks(countdownRunnable);
-                                    countdownRunnable = null;
-                                }
-                                setStatus("");
-                                if (studioHint != null) studioHint.setText(studioIdleHint());
+                        // Only OS-level cancels (incoming call/notification shade) arrive here.
+                        activeMicPointerId = -1;
+                        holdLocked = false;
+                        micButton.animate().scaleX(1f).scaleY(1f).setDuration(80).start();
+                        if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(false);
+                        if (screenScroll != null) screenScroll.requestDisallowInterceptTouchEvent(false);
+                        if (recording) stopAndCheck();
+                        else {
+                            for (Runnable r : countdownRunnables) ui.removeCallbacks(r);
+                            countdownRunnables.clear();
+                            if (countdownRunnable != null) {
+                                ui.removeCallbacks(countdownRunnable);
+                                countdownRunnable = null;
                             }
+                            setStatus("");
+                            if (studioHint != null) studioHint.setText(studioIdleHint());
                         }
                         break;
                     default: break;
                 }
                 return true;
-            });
+            };
         } else {
-            micButton.setOnClickListener(v -> {
-                stopSpeaking();
-                releaseSfxPlayer();
-                if (checking) return;
-                if (recording) stopAndCheck();
-                else startRecording();
-            });
+            micTouch = (v, ev) -> {
+                if (checking) return true;
+                if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
+                if (screenScroll != null) screenScroll.requestDisallowInterceptTouchEvent(true);
+                switch (ev.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        micButton.animate().scaleX(0.96f).scaleY(0.96f).setDuration(80).start();
+                        break;
+                    case MotionEvent.ACTION_UP:
+                        micButton.animate().scaleX(1f).scaleY(1f).setDuration(80).start();
+                        if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(false);
+                        if (screenScroll != null) screenScroll.requestDisallowInterceptTouchEvent(false);
+                        stopSpeaking();
+                        releaseSfxPlayer();
+                        if (recording) stopAndCheck();
+                        else startRecording();
+                        break;
+                    case MotionEvent.ACTION_CANCEL:
+                        micButton.animate().scaleX(1f).scaleY(1f).setDuration(80).start();
+                        if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(false);
+                        if (screenScroll != null) screenScroll.requestDisallowInterceptTouchEvent(false);
+                        break;
+                    default: break;
+                }
+                return true;
+            };
         }
+        micButton.setOnTouchListener(micTouch);
+        micWrap.setOnTouchListener(micTouch);
         micWrap.addView(micButton);
         // red round Cancel badge overlapping pill top-right (reference)
         cancelButton = new Button(this);
@@ -11118,6 +11194,16 @@ public class MainActivity extends Activity {
                         + " · पास=" + (int) Math.round(TextUtil.passThreshold() * 100) + "% · उपनाम="
                         + TextUtil.remoteAliasCount()),
                 () -> { fetchAppConfig(true); refreshInPlace(this::showOwnerControl); }));
+        l.addView(rowButtonIcon("refresh", CYAN, Color.parseColor("#112C45"),
+                L("Update Popup Control", "अपडेट पॉपअप सेटिंग"),
+                L("Edit updateMessage, updateUrl, playStoreUrl & forceUpdate",
+                    "मैसेज, APK लिंक, Play Store लिंक और Force Update बदलो"),
+                () -> {
+                    showOwnerVersionConfig();
+                    syncVersionConfigFromServer(() -> {
+                        if (backAction != null) refreshInPlace(this::showOwnerVersionConfig);
+                    });
+                }));
         l.addView(rowButton("📖", "Owner Guide", "बोलकर गाइड + लॉन्च चेकलिस्ट", this::showOwnerGuide));
         Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
         back.setOnClickListener(v -> showSettings());
@@ -11565,6 +11651,493 @@ public class MainActivity extends Activity {
                         "ऑफ़लाइन — इंटरनेट जाँचकर फिर कोशिश करो।")));
             }
         }).start();
+    }
+    private int currentVersionCode() {
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (android.os.Build.VERSION.SDK_INT >= 28) return (int) pi.getLongVersionCode();
+            return pi.versionCode;
+        } catch (Exception e) {
+            return 39;
+        }
+    }
+    private void checkForAppUpdate(boolean forceRecheck) {
+        if (updateCheckDone && !forceRecheck) return;
+        updateCheckDone = true;
+        final int myVc = currentVersionCode();
+        final boolean isHi = Lang.current == 1;
+        final String langCode = isHi ? "hi" : "en";
+        new Thread(() -> {
+            try {
+                String u = VERSION_CHECK_ENDPOINT
+                        + "?version=" + APP_VERSION
+                        + "&versionCode=" + myVc
+                        + "&lang=" + langCode;
+                HttpURLConnection c = (HttpURLConnection) new URL(u).openConnection();
+                c.setConnectTimeout(6000);
+                c.setReadTimeout(6000);
+                JSONObject r = readJson(c);
+                c.disconnect();
+                if (r == null || !r.optBoolean("ok", false)) return;
+                int latestVc = r.optInt("latestVersionCode", myVc);
+                int minVc = r.optInt("minSupportedVersionCode", 1);
+                boolean forceFlag = r.optBoolean("forceUpdate", false);
+                String msgHi = r.optString("updateMessageHi", r.optString("updateMessage", ""));
+                String msgEn = r.optString("updateMessageEn", r.optString("updateMessage", ""));
+                String msg = UpdateLogic.pickMessage(isHi, msgHi, msgEn, r.optString("updateMessage", ""));
+                String playUrl = r.optString("playStoreUrl", "");
+                String apkUrl = r.optString("updateUrl", "");
+                int deferredVc = prefs.getInt("update_later_vc", -1);
+                long deferredAt = prefs.getLong("update_later_at_ms", 0L);
+                UpdateLogic.Action act = UpdateLogic.decide(myVc, latestVc, minVc, forceFlag,
+                        deferredVc, deferredAt, System.currentTimeMillis());
+                if (act == UpdateLogic.Action.NONE) {
+                    ui.post(() -> forceUpdateBlocking = false);
+                    return;
+                }
+                final boolean forced = (act == UpdateLogic.Action.FORCE);
+                ui.post(() -> {
+                    forceUpdateBlocking = forced;
+                    if (isFinishing() || isDestroyed()) return;
+                    showUpdatePopup(latestVc, msg, playUrl, apkUrl, forced);
+                });
+            } catch (Exception ignored) {}
+        }).start();
+    }
+    private void showUpdatePopup(int latestVc, String message, String playUrl, String apkUrl, boolean forced) {
+        if (updateDialog != null && updateDialog.isShowing()) {
+            try { updateDialog.dismiss(); } catch (Exception ignored) {}
+        }
+        String title = L("New update available", "नया update आया है");
+        String bodyText = message + "\n\n" + L("Version 1.0 · Build " + latestVc,
+                "वर्ज़न 1.0 · बिल्ड " + latestVc);
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackgroundColor(CARD);
+        box.setPadding(dp(22), dp(22), dp(22), dp(18));
+
+        TextView tView = label(title, 21, TEXT, true);
+        box.addView(tView);
+        space(box, 8);
+        TextView mView = labelRaw(bodyText, 15.5f, MUTED, false);
+        mView.setLineSpacing(dp(4), 1f);
+        box.addView(mView);
+        space(box, 12);
+
+        // Progress UI (shown during direct APK download)
+        final LinearLayout progWrap = new LinearLayout(this);
+        progWrap.setOrientation(LinearLayout.VERTICAL);
+        progWrap.setVisibility(View.GONE);
+        final ProgressBar pb = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        pb.setMax(100);
+        pb.setProgress(0);
+        progWrap.addView(pb, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8)));
+        space(progWrap, 6);
+        final TextView pctText = label("0%", 13.5f, CYAN, true);
+        pctText.setGravity(Gravity.CENTER);
+        progWrap.addView(pctText);
+        box.addView(progWrap);
+        space(box, 10);
+
+        final Button updateBtn = bigButton("⬆  " + L("Update", "अपडेट करो"), CYAN, DARK_ON_CYAN);
+        box.addView(updateBtn);
+
+        LinearLayout subRow = new LinearLayout(this);
+        subRow.setOrientation(LinearLayout.HORIZONTAL);
+        subRow.setGravity(Gravity.CENTER_VERTICAL);
+        Button hearBtn = compactButton("🔊 " + L("Listen", "सुनें"));
+        hearBtn.setOnClickListener(v -> speakRaw(title + "। " + message));
+        subRow.addView(hearBtn);
+
+        if (!forced) {
+            View sp = new View(this);
+            sp.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1f));
+            subRow.addView(sp);
+            Button laterBtn = compactButton(L("Later", "बाद में"));
+            laterBtn.setOnClickListener(v -> {
+                prefs.edit().putInt("update_later_vc", latestVc)
+                        .putLong("update_later_at_ms", System.currentTimeMillis()).apply();
+                if (updateDialog != null) updateDialog.dismiss();
+            });
+            subRow.addView(laterBtn);
+        }
+        box.addView(subRow);
+
+        AlertDialog.Builder b = new AlertDialog.Builder(this).setView(box);
+        AlertDialog dlg = b.create();
+        dlg.setCancelable(!forced);
+        dlg.setCanceledOnTouchOutside(!forced);
+        if (forced) {
+            dlg.setOnKeyListener((d, code, ev) -> code == android.view.KeyEvent.KEYCODE_BACK);
+        }
+        updateBtn.setOnClickListener(v -> {
+            if (UpdateLogic.isValidPlayUrl(playUrl)) {
+                try {
+                    Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(playUrl.trim()));
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                } catch (Exception e) {
+                    toast(L("Could not open Play Store.", "Play Store नहीं खुल सका।"));
+                }
+                return;
+            }
+            if (UpdateLogic.isValidHttpsApkUrl(apkUrl)) {
+                updateBtn.setEnabled(false);
+                progWrap.setVisibility(View.VISIBLE);
+                pctText.setText(L("Starting download… 0%", "डाउनलोड शुरू हो रहा है… 0%"));
+                startApkDownloadAndInstall(apkUrl.trim(), latestVc, pb, pctText, updateBtn, forced);
+                return;
+            }
+            toast(L("Update link is not configured yet.", "अपडेट लिंक अभी सेट नहीं है।"));
+        });
+        updateDialog = dlg;
+        dlg.show();
+        speak(title + "। " + message);
+    }
+    private void notifyUpdateProgress(int pct, String text, boolean done, Intent tapIntent) {
+        try {
+            android.app.NotificationManager nm =
+                    (android.app.NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            String chId = "vof_updates";
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                android.app.NotificationChannel ch = new android.app.NotificationChannel(
+                        chId, "App Updates", android.app.NotificationManager.IMPORTANCE_LOW);
+                nm.createNotificationChannel(ch);
+            }
+            android.app.Notification.Builder nb = android.os.Build.VERSION.SDK_INT >= 26
+                    ? new android.app.Notification.Builder(this, chId)
+                    : new android.app.Notification.Builder(this);
+            nb.setSmallIcon(done ? android.R.drawable.stat_sys_download_done
+                            : android.R.drawable.stat_sys_download)
+                    .setContentTitle("Voice Over Flow Update")
+                    .setContentText(text)
+                    .setOngoing(!done)
+                    .setAutoCancel(done);
+            if (!done) {
+                nb.setProgress(100, Math.max(0, pct), pct < 0);
+            } else {
+                nb.setProgress(0, 0, false);
+                if (tapIntent != null) {
+                    int flags = android.app.PendingIntent.FLAG_UPDATE_CURRENT;
+                    if (android.os.Build.VERSION.SDK_INT >= 23) flags |= android.app.PendingIntent.FLAG_IMMUTABLE;
+                    nb.setContentIntent(android.app.PendingIntent.getActivity(this, 1001, tapIntent, flags));
+                }
+            }
+            nm.notify(1001, nb.build());
+        } catch (Throwable ignored) {
+            // Safe even if POST_NOTIFICATIONS denied on Android 13+
+        }
+    }
+    private void startApkDownloadAndInstall(String apkUrl, int latestVc,
+                                            ProgressBar pb, TextView pctText,
+                                            Button updateBtn, boolean forced) {
+        notifyUpdateProgress(0, L("Downloading update… 0%", "अपडेट डाउनलोड हो रहा है… 0%"), false, null);
+        new Thread(() -> {
+            File sharesDir = new File(getCacheDir(), "shares");
+            if (!sharesDir.exists()) sharesDir.mkdirs();
+            File part = new File(sharesDir, "VoiceOverFlow-vc" + latestVc + ".apk.part");
+            File dest = new File(sharesDir, "VoiceOverFlow-vc" + latestVc + ".apk");
+            HttpURLConnection c = null;
+            try {
+                String curUrl = apkUrl;
+                int code = 0;
+                for (int hop = 0; hop < 6; hop++) {
+                    if (!UpdateLogic.isValidHttpsApkUrl(curUrl))
+                        throw new Exception("HTTPS URL required");
+                    c = (HttpURLConnection) new URL(curUrl).openConnection();
+                    c.setInstanceFollowRedirects(false);
+                    c.setConnectTimeout(15000);
+                    c.setReadTimeout(30000);
+                    code = c.getResponseCode();
+                    if (code >= 300 && code < 400) {
+                        String loc = c.getHeaderField("Location");
+                        c.disconnect();
+                        if (loc == null || loc.trim().isEmpty()) throw new Exception("Empty redirect");
+                        curUrl = new URL(new URL(curUrl), loc.trim()).toString();
+                        continue;
+                    }
+                    break;
+                }
+                if (code != 200) throw new Exception("HTTP " + code);
+                long total = c.getContentLengthLong();
+                long readTotal = 0;
+                int lastPct = -2;
+                long lastUiAt = 0;
+                byte[] buf = new byte[16384];
+                byte[] head = new byte[4];
+                int headLen = 0;
+                try (java.io.InputStream in = c.getInputStream();
+                     java.io.FileOutputStream out = new java.io.FileOutputStream(part)) {
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        if (headLen < 4) {
+                            int cp = Math.min(4 - headLen, n);
+                            System.arraycopy(buf, 0, head, headLen, cp);
+                            headLen += cp;
+                        }
+                        out.write(buf, 0, n);
+                        readTotal += n;
+                        int pct = UpdateLogic.computePercent(readTotal, total);
+                        long now = System.currentTimeMillis();
+                        if (pct != lastPct && (now - lastUiAt >= 200L || pct == 100 || pct - lastPct >= 2)) {
+                            lastPct = pct;
+                            lastUiAt = now;
+                            final int fPct = pct;
+                            final long fReadMb = readTotal / (1024L * 1024L);
+                            String msg = fPct >= 0
+                                    ? L("Downloading… " + fPct + "%", "डाउनलोड हो रहा है… " + fPct + "%")
+                                    : L("Downloading… " + fReadMb + " MB", "डाउनलोड हो रहा है… " + fReadMb + " MB");
+                            notifyUpdateProgress(fPct, msg, false, null);
+                            ui.post(() -> {
+                                pb.setIndeterminate(fPct < 0);
+                                if (fPct >= 0) pb.setProgress(fPct);
+                                pctText.setText(msg);
+                            });
+                        }
+                    }
+                }
+                if (readTotal < 100_000L || !UpdateLogic.isZipMagic(head, headLen)) {
+                    part.delete();
+                    throw new Exception("Downloaded file is not a valid APK");
+                }
+                if (dest.exists()) dest.delete();
+                if (!part.renameTo(dest)) {
+                    throw new Exception("Could not finalize APK file");
+                }
+                Intent installIntent = buildInstallIntent(dest);
+                notifyUpdateProgress(100,
+                        L("Download complete — tap to install", "डाउनलोड पूरा — इंस्टॉल करने के लिए दबाओ"),
+                        true, installIntent);
+                ui.post(() -> {
+                    pb.setIndeterminate(false);
+                    pb.setProgress(100);
+                    pctText.setText(L("100% — Opening installer…", "100% — इंस्टॉल स्क्रीन खुल रही है…"));
+                    updateBtn.setEnabled(true);
+                    launchApkInstall(dest);
+                });
+            } catch (Exception e) {
+                part.delete();
+                final String errMsg = e.getMessage() == null ? "Download failed" : e.getMessage();
+                notifyUpdateProgress(100, L("Download failed: " + errMsg, "डाउनलोड फेल: " + errMsg), true, null);
+                ui.post(() -> {
+                    updateBtn.setEnabled(true);
+                    pctText.setText(L("Failed: " + errMsg, "फेल: " + errMsg));
+                    toast(L("Download failed: " + errMsg, "डाउनलोड फेल: " + errMsg));
+                    if (!forced) {
+                        // User can retry or press Later
+                    }
+                });
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        }).start();
+    }
+    private Intent buildInstallIntent(File apkFile) {
+        String token = "update_" + System.currentTimeMillis() + ".apk";
+        ShareProvider.registerSharedFile(token, apkFile);
+        Uri uri = Uri.parse("content://com.socialwhisper.voiceoverflow.share/" + token);
+        Intent i = new Intent(Intent.ACTION_VIEW);
+        i.setDataAndType(uri, "application/vnd.android.package-archive");
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        return i;
+    }
+    private void launchApkInstall(File apkFile) {
+        if (apkFile == null || !apkFile.exists()) return;
+        if (android.os.Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            pendingInstallApk = apkFile;
+            new AlertDialog.Builder(this)
+                    .setTitle(L("Allow installing updates", "अपडेट इंस्टॉल की इजाज़त दो"))
+                    .setMessage(L("Turn on 'Allow from this source' in Android Settings, then come back to install the update.",
+                            "Android सेटिंग में 'इस स्रोत से इंस्टॉल करें' चालू करो, फिर वापस आते ही इंस्टॉल खुल जाएगा।"))
+                    .setPositiveButton(L("Open Settings", "सेटिंग खोलो"), (d, w) -> {
+                        try {
+                            Intent si = new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:" + getPackageName()));
+                            startActivity(si);
+                        } catch (Exception e) {
+                            toast(L("Could not open Settings.", "सेटिंग नहीं खुली।"));
+                        }
+                    })
+                    .setNegativeButton(L("Cancel", "रद्द"), null)
+                    .show();
+            return;
+        }
+        try {
+            startActivity(buildInstallIntent(apkFile));
+        } catch (Exception e) {
+            toast(L("Could not open installer: " + e.getMessage(), "इंस्टॉलर नहीं खुला।"));
+        }
+    }
+    private void syncVersionConfigFromServer(Runnable onDone) {
+        if (verCfgBusy) return;
+        verCfgBusy = true;
+        new Thread(() -> {
+            try {
+                HttpURLConnection c = (HttpURLConnection) new URL(
+                        VERSION_CHECK_ENDPOINT + "?version=" + APP_VERSION
+                                + "&versionCode=" + currentVersionCode() + "&lang=hi").openConnection();
+                c.setConnectTimeout(7000);
+                c.setReadTimeout(7000);
+                JSONObject r = readJson(c);
+                c.disconnect();
+                if (r != null && r.optBoolean("ok", false)) {
+                    verCfgLatest = r.optInt("latestVersionCode", currentVersionCode());
+                    verCfgMin = r.optInt("minSupportedVersionCode", 1);
+                    verCfgUrl = r.optString("updateUrl", "");
+                    verCfgPlayUrl = r.optString("playStoreUrl", "");
+                    verCfgMsgHi = r.optString("updateMessageHi", "");
+                    verCfgMsgEn = r.optString("updateMessageEn", "");
+                    verCfgForce = r.optBoolean("forceUpdate", false);
+                    verCfgStatus = L("Loaded live config (latest vc " + verCfgLatest + ")",
+                            "लाइव सेटिंग लोड हो गई (latest vc " + verCfgLatest + ")");
+                }
+            } catch (Exception e) {
+                verCfgStatus = L("Offline — could not load live config.", "ऑफ़लाइन — सेटिंग लोड नहीं हुई।");
+            } finally {
+                verCfgBusy = false;
+            }
+            if (onDone != null) ui.post(onDone);
+        }).start();
+    }
+    private void showOwnerVersionConfig() {
+        if (!requireOwnerUnlocked()) return;
+        LinearLayout l = column();
+        l.addView(label("⬆ Update Popup Control", 24, TEXT, true));
+        space(l, 4);
+        l.addView(label(L("Only owner (mrbaalveerofficial@gmail.com) can edit live update popups.",
+                "सिर्फ़ ओनर ईमेल से हर फोन पर अपडेट पॉपअप बदल सकते हो।"), 14, MUTED, false));
+        if (!verCfgStatus.isEmpty()) {
+            l.addView(labelRaw(verCfgStatus, 13.5f, CYAN, true));
+        }
+        Button loadLive = compactButton("↻ " + L("Load live values", "लाइव वैल्यू लाओ"));
+        loadLive.setOnClickListener(v -> syncVersionConfigFromServer(() -> refreshInPlace(this::showOwnerVersionConfig)));
+        l.addView(loadLive);
+        space(l, 8);
+
+        l.addView(label(L("Latest versionCode (current app = " + currentVersionCode() + ")",
+                "नया versionCode (अभी का ऐप = " + currentVersionCode() + ")"), 13.5f, TEXT, true));
+        EditText latestEt = inputField("e.g. 40", false, false);
+        latestEt.setInputType(InputType.TYPE_CLASS_NUMBER);
+        latestEt.setText(String.valueOf(verCfgLatest));
+        l.addView(latestEt);
+
+        l.addView(label(L("Minimum supported versionCode", "कम से कम ज़रूरी versionCode"), 13.5f, TEXT, true));
+        EditText minEt = inputField("e.g. 1", false, false);
+        minEt.setInputType(InputType.TYPE_CLASS_NUMBER);
+        minEt.setText(String.valueOf(verCfgMin));
+        l.addView(minEt);
+
+        l.addView(label(L("Update message (Hindi)", "अपडेट मैसेज (हिंदी)"), 13.5f, TEXT, true));
+        EditText hiEt = inputField("नया क्या है (हिंदी में)…", false, true);
+        hiEt.setText(verCfgMsgHi);
+        l.addView(hiEt);
+
+        l.addView(label(L("Update message (English)", "अपडेट मैसेज (English)"), 13.5f, TEXT, true));
+        EditText enEt = inputField("What's new (English)…", false, true);
+        enEt.setText(verCfgMsgEn);
+        l.addView(enEt);
+
+        l.addView(label(L("Direct APK updateUrl (https://)", "सीधा APK डाउनलोड लिंक (https://)"), 13.5f, TEXT, true));
+        EditText urlEt = inputField("https://.../VoiceOverFlow.apk", false, false);
+        urlEt.setText(verCfgUrl);
+        l.addView(urlEt);
+
+        l.addView(label(L("Google Play URL (leave empty until live)", "Google Play लिंक (लाइव होने पर डालो)"), 13.5f, TEXT, true));
+        EditText playEt = inputField("https://play.google.com/store/apps/details?id=...", false, false);
+        playEt.setText(verCfgPlayUrl);
+        l.addView(playEt);
+
+        Button forceBtn = bigButton(verCfgForce
+                ? "🔒 Force Update: ON (no Later button)"
+                : "🔓 Force Update: OFF (Later allowed)",
+                verCfgForce ? RED : CARD2, verCfgForce ? Color.WHITE : TEXT);
+        forceBtn.setOnClickListener(v -> {
+            verCfgForce = !verCfgForce;
+            verCfgLatest = safeInt(latestEt.getText().toString(), verCfgLatest);
+            verCfgMin = safeInt(minEt.getText().toString(), verCfgMin);
+            verCfgMsgHi = hiEt.getText().toString();
+            verCfgMsgEn = enEt.getText().toString();
+            verCfgUrl = urlEt.getText().toString();
+            verCfgPlayUrl = playEt.getText().toString();
+            refreshInPlace(this::showOwnerVersionConfig);
+        });
+        l.addView(forceBtn);
+
+        Button save = bigButton("💾  " + L("Save live to all phones", "सभी फोन पर लाइव सेव करो"), CYAN, DARK_ON_CYAN);
+        save.setOnClickListener(v -> {
+            if (!hasValidGoogleToken()) {
+                toast(L("Refresh Google Sign-In first.", "पहले Google साइन-इन रिफ्रेश करो।"));
+                startGoogleSignIn();
+                return;
+            }
+            int lvc = Math.max(1, safeInt(latestEt.getText().toString(), currentVersionCode()));
+            int mvc = Math.max(1, Math.min(lvc, safeInt(minEt.getText().toString(), 1)));
+            String mHi = hiEt.getText().toString().trim();
+            String mEn = enEt.getText().toString().trim();
+            String uApk = urlEt.getText().toString().trim();
+            String uPlay = playEt.getText().toString().trim();
+            if (!uApk.isEmpty() && !UpdateLogic.isValidHttpsApkUrl(uApk)) {
+                toast(L("updateUrl must start with https://", "updateUrl https:// से शुरू होना चाहिए।"));
+                return;
+            }
+            if (!uPlay.isEmpty() && !UpdateLogic.isValidPlayUrl(uPlay)) {
+                toast(L("Invalid Play Store URL.", "सही Play Store लिंक डालो।"));
+                return;
+            }
+            verCfgLatest = lvc; verCfgMin = mvc; verCfgMsgHi = mHi; verCfgMsgEn = mEn;
+            verCfgUrl = uApk; verCfgPlayUrl = uPlay;
+            final String tok = googleAccessToken();
+            new Thread(() -> {
+                try {
+                    JSONObject req = new JSONObject();
+                    req.put("latestVersionCode", lvc);
+                    req.put("minSupportedVersionCode", mvc);
+                    req.put("updateMessageHi", mHi);
+                    req.put("updateMessageEn", mEn);
+                    req.put("updateUrl", uApk);
+                    req.put("playStoreUrl", uPlay);
+                    req.put("forceUpdate", verCfgForce);
+                    JSONObject r = httpJsonWithAuth(ADMIN_VERSION_CONFIG_ENDPOINT, "POST", req.toString(), tok);
+                    int code = r.optInt("_http_status", 0);
+                    if (code == 200 && r.optBoolean("ok", false)) {
+                        boolean dur = r.optBoolean("durable", false);
+                        verCfgStatus = dur
+                                ? L("Saved live to VOF_KV ✓ (latest vc " + lvc + ")",
+                                    "लाइव सेव हो गया ✓ (latest vc " + lvc + ")")
+                                : L("Saved (bind VOF_KV in Cloudflare for permanent storage)",
+                                    "सेव हुआ (स्थायी सेव के लिए VOF_KV जोड़ो)");
+                        ui.post(() -> {
+                            toast(L("Update popup saved live ✓", "अपडेट पॉपअप लाइव सेव हो गया ✓"));
+                            refreshInPlace(this::showOwnerVersionConfig);
+                        });
+                    } else if (code == 401 || code == 403) {
+                        clearGoogleToken();
+                        verCfgStatus = L("Google session expired — sign in again.", "Google सेशन समाप्त — फिर साइन-इन करो।");
+                        ui.post(() -> { toast(verCfgStatus); refreshInPlace(this::showOwnerVersionConfig); });
+                    } else if (code == 404 || code == 405) {
+                        verCfgStatus = L("Deploy updated web/_worker.js first.", "पहले नया web/_worker.js डिप्लॉय करो।");
+                        ui.post(() -> { toast(verCfgStatus); refreshInPlace(this::showOwnerVersionConfig); });
+                    } else {
+                        String err = r.optString("error", "error_" + code);
+                        ui.post(() -> toast(L("Failed: " + err, "फेल: " + err)));
+                    }
+                } catch (Exception e) {
+                    ui.post(() -> toast(L("Offline — not saved.", "ऑफ़लाइन — सेव नहीं हुआ।")));
+                }
+            }).start();
+        });
+        l.addView(save);
+
+        Button back = bigButton("← " + Lang.t("back"), CARD, TEXT);
+        back.setOnClickListener(v -> showOwnerControl());
+        l.addView(back);
+        setScreen(l, true);
+        backAction = this::showOwnerControl;
+    }
+    private int safeInt(String s, int fallback) {
+        try { return Integer.parseInt(s.trim()); } catch (Exception e) { return fallback; }
     }
     private void showOwnerManagers() {
         if (!requireOwnerUnlocked()) return;

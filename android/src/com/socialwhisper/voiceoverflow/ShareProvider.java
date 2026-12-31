@@ -59,7 +59,13 @@ public class ShareProvider extends ContentProvider {
         return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY);
     }
 
-    @Override public String getType(Uri uri) { return "audio/wav"; }
+    private String mimeFor(File f) {
+        if (f != null && f.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".apk"))
+            return "application/vnd.android.package-archive";
+        return "audio/wav";
+    }
+
+    @Override public String getType(Uri uri) { return mimeFor(fileFor(uri)); }
 
     @Override
     public Cursor query(Uri uri, String[] projection, String sel, String[] args, String sort) {
@@ -73,7 +79,7 @@ public class ShareProvider extends ContentProvider {
             for (int i = 0; i < cols.length; i++) {
                 if (OpenableColumns.DISPLAY_NAME.equals(cols[i])) row[i] = f.getName();
                 else if (OpenableColumns.SIZE.equals(cols[i])) row[i] = f.length();
-                else if ("mime_type".equals(cols[i])) row[i] = "audio/wav";
+                else if ("mime_type".equals(cols[i])) row[i] = mimeFor(f);
                 else row[i] = null;
             }
             c.addRow(row);
