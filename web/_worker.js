@@ -194,6 +194,8 @@ async function handleAppConfig(request, env) {
     extra_aliases: extraAliases,
     disabled_features: disabledFeatures,
     config_revision: typeof live.config_revision === 'number' ? live.config_revision : 1,
+    otp_enabled: otpEnabled(env),
+    otp_sender: otpSenderEmail(env),
     your_version: url.searchParams.get('version') || '',
     server_time: new Date().toISOString(),
   });
@@ -790,6 +792,179 @@ export default {
       if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
       return handleMySupport(request, env);
     }
+    if (url.pathname === '/api/otp/send') {
+      if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+      if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
+      return handleOtpSend(request, env);
+    }
+    if (url.pathname === '/api/otp/verify') {
+      if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+      if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
+      return handleOtpVerify(request, env);
+    }
     return env.ASSETS.fetch(request);
   },
 };
+
+// ---- PHASE 2: Brevo Email OTP (secret stays strictly in Cloudflare Worker env) ----
+function otpEnabled(env) {
+  return !!(env && typeof env.BREVO_API_KEY === 'string' && env.BREVO_API_KEY.trim().length >= 16);
+}
+function otpSenderEmail(env) {
+  const s = env && typeof env.OTP_SENDER_EMAIL === 'string' ? env.OTP_SENDER_EMAIL.trim() : '';
+  return isValidEmailStr(s) ? s : 'support@voiceoverflow.wwxx.uk';
+}
+function randomHex(bytesLen) {
+  const b = new Uint8Array(bytesLen);
+  crypto.getRandomValues(b);
+  return [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+}
+function generateOtp6() {
+  // Rejection sampling removes modulo bias
+  const limit = 4294000000;
+  const arr = new Uint32Array(1);
+  let v;
+  do { crypto.getRandomValues(arr); v = arr[0]; } while (v >= limit);
+  return String(v % 1000000).padStart(6, '0');
+}
+function timingSafeEqualHex(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+async function handleOtpSend(request, env) {
+  const g = await guard(request, env, 'otp-send', 'otp_send_ip', 20);
+  if (g.error) return g.error;
+  if (!otpEnabled(env)) {
+    return json({ ok: true, otp_required: false, sender: otpSenderEmail(env),
+      message: 'OTP is disabled until BREVO_API_KEY is configured.' });
+  }
+  const email = g.body && typeof g.body.email === 'string'
+    ? g.body.email.trim().toLowerCase() : '';
+  if (!isValidEmailStr(email)) return errJson('invalid_email', 'Enter a valid email address.', 400);
+  if (email === ownerEmail(env)) {
+    return errJson('owner_google_only', 'Owner account uses Google sign-in only.', 400);
+  }
+  const now = Date.now();
+  const cdRaw = await kvGet(env, 'otp_cd:' + email);
+  if (cdRaw) {
+    const waitUntil = parseInt(cdRaw, 10) || 0;
+    const retrySec = Math.max(1, Math.ceil((waitUntil - now) / 1000));
+    if (waitUntil > now) {
+      return json({ ok: false, error: 'resend_cooldown', retry_after_sec: retrySec,
+        error_detail: { code: 'resend_cooldown', message: 'Please wait ' + retrySec + 's before resending OTP.' } }, 429);
+    }
+  }
+  // Hourly rate limit per email (max 5/hr)
+  const hourBucket = Math.floor(now / 3600000);
+  const emKey = 'otp_hr_em:' + (await sha256hex(email)).slice(0, 20) + ':' + hourBucket;
+  const emCnt = parseInt((await kvGet(env, emKey)) || '0', 10) || 0;
+  if (emCnt >= 5) {
+    return errJson('email_rate_limited', 'Too many OTP requests for this email. Try again in an hour.', 429);
+  }
+  // Hourly rate limit per phone/install_id (max 5/hr)
+  const install = g.body && typeof g.body.install_id === 'string' ? g.body.install_id : '';
+  let devKey = '';
+  let devCnt = 0;
+  if (/^[A-Za-z0-9_-]{8,64}$/.test(install)) {
+    devKey = 'otp_hr_dev:' + (await sha256hex(install)).slice(0, 20) + ':' + hourBucket;
+    devCnt = parseInt((await kvGet(env, devKey)) || '0', 10) || 0;
+    if (devCnt >= 5) {
+      return errJson('device_rate_limited', 'Too many OTP requests from this phone. Try again later.', 429);
+    }
+  }
+  const code = generateOtp6();
+  const salt = randomHex(16);
+  const hash = await sha256hex(salt + '|' + email + '|' + code + '|vof-otp-v1');
+  const exp = now + 600000; // 10 minutes
+  const sender = otpSenderEmail(env);
+  const textBody = 'Voice Over Flow OTP Code: ' + code + '\n\n'
+    + 'यह Voice Over Flow का वेरिफिकेशन कोड है। यह 10 मिनट में समाप्त होगा। इसे किसी को मत बताओ।\n'
+    + 'This is your Voice Over Flow verification code (valid for 10 minutes). Do not share it with anyone.';
+  const htmlBody = '<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px">'
+    + '<h2 style="margin:0 0 8px;color:#0f172a">Voice Over Flow</h2>'
+    + '<p style="margin:0 0 12px;color:#334155">यह <b>Voice Over Flow</b> का वेरिफिकेशन कोड है। इसे किसी को मत बताओ।</p>'
+    + '<p style="margin:0 0 16px;color:#334155">This is your <b>Voice Over Flow</b> code. Do not share it with anyone.</p>'
+    + '<div style="font-size:32px;font-weight:700;letter-spacing:8px;text-align:center;padding:16px;background:#f1f5f9;border-radius:10px;color:#0f172a">'
+    + code + '</div>'
+    + '<p style="margin:16px 0 0;font-size:13px;color:#64748b">यह कोड 10 मिनट में समाप्त हो जाएगा · Valid for 10 minutes.</p>'
+    + '</div>';
+  try {
+    const resp = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: {
+        'api-key': env.BREVO_API_KEY.trim(),
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+      },
+      body: JSON.stringify({
+        sender: { name: 'Voice Over Flow', email: sender },
+        to: [{ email }],
+        subject: 'Voice Over Flow — OTP Code',
+        textContent: textBody,
+        htmlContent: htmlBody,
+      }),
+    });
+    if (!resp || !resp.ok) {
+      const errStatus = resp ? resp.status : 0;
+      return json({ ok: false, error: 'brevo_send_failed', status: errStatus,
+        error_detail: { code: 'brevo_send_failed', message: 'Email delivery failed (provider status ' + errStatus + ').' } }, 502);
+    }
+  } catch (e) {
+    return json({ ok: false, error: 'brevo_network_error',
+      error_detail: { code: 'brevo_network_error', message: 'Could not reach email service.' } }, 502);
+  }
+  await kvPut(env, 'otp:' + email, JSON.stringify({
+    hash, salt, exp, attempts: 0, locked: false, createdAt: new Date(now).toISOString(),
+  }), 600);
+  await kvPut(env, 'otp_cd:' + email, String(now + 60000), 65);
+  await kvPut(env, emKey, String(emCnt + 1), 3700);
+  if (devKey) await kvPut(env, devKey, String(devCnt + 1), 3700);
+  return json({ ok: true, otp_required: true, expires_in_sec: 600,
+    resend_after_sec: 60, sender, server_time: new Date(now).toISOString() });
+}
+async function handleOtpVerify(request, env) {
+  const g = await guard(request, env, 'otp-verify', 'otp_verify_ip', 30);
+  if (g.error) return g.error;
+  if (!otpEnabled(env)) {
+    return json({ ok: true, otp_required: false, verified: true });
+  }
+  const email = g.body && typeof g.body.email === 'string'
+    ? g.body.email.trim().toLowerCase() : '';
+  const code = g.body && typeof g.body.code === 'string' ? g.body.code.trim() : '';
+  if (!isValidEmailStr(email)) return errJson('invalid_email', 'Invalid email.', 400);
+  if (!/^\d{6}$/.test(code)) return errJson('invalid_code_format', 'Enter the 6-digit OTP code.', 400);
+  const raw = await kvGet(env, 'otp:' + email);
+  if (!raw) return errJson('otp_missing_or_expired', 'OTP expired or not requested. Request a new code.', 400);
+  let rec;
+  try { rec = JSON.parse(raw); } catch (e) { rec = null; }
+  if (!rec || !rec.hash || !rec.salt) {
+    await kvDel(env, 'otp:' + email);
+    return errJson('otp_missing_or_expired', 'OTP expired. Request a new code.', 400);
+  }
+  const now = Date.now();
+  if (now > rec.exp) {
+    await kvDel(env, 'otp:' + email);
+    return errJson('otp_expired', 'OTP expired (10 minutes passed). Request a new code.', 400);
+  }
+  if (rec.locked || rec.attempts >= 5) {
+    return errJson('otp_locked', 'Too many wrong attempts (5/5). Request a new OTP.', 429);
+  }
+  const candidate = await sha256hex(rec.salt + '|' + email + '|' + code + '|vof-otp-v1');
+  if (!timingSafeEqualHex(candidate, rec.hash)) {
+    rec.attempts = (rec.attempts || 0) + 1;
+    rec.locked = rec.attempts >= 5;
+    const remTtl = Math.max(60, Math.ceil((rec.exp - now) / 1000));
+    await kvPut(env, 'otp:' + email, JSON.stringify(rec), remTtl);
+    if (rec.locked) {
+      return json({ ok: false, error: 'otp_locked', attempts_left: 0,
+        error_detail: { code: 'otp_locked', message: '5 wrong attempts. OTP locked — request a new code.' } }, 429);
+    }
+    const left = Math.max(0, 5 - rec.attempts);
+    return json({ ok: false, error: 'otp_invalid', attempts_left: left,
+      error_detail: { code: 'otp_invalid', message: 'Wrong OTP. ' + left + ' attempts left.' } }, 400);
+  }
+  await kvDel(env, 'otp:' + email);
+  return json({ ok: true, verified: true, email, server_time: new Date(now).toISOString() });
+}

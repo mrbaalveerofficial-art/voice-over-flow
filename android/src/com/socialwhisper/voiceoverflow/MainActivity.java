@@ -122,6 +122,8 @@ public class MainActivity extends Activity {
     static final String ADMIN_SUPPORT_ENDPOINT = "https://voiceoverflow.pages.dev/api/admin/support";
     static final String ADMIN_SUPPORT_REPLY_ENDPOINT = "https://voiceoverflow.pages.dev/api/admin/support-reply";
     static final String MY_SUPPORT_ENDPOINT = "https://voiceoverflow.pages.dev/api/my-support";
+    static final String OTP_SEND_ENDPOINT = "https://voiceoverflow.pages.dev/api/otp/send";
+    static final String OTP_VERIFY_ENDPOINT = "https://voiceoverflow.pages.dev/api/otp/verify";
     // Founder signing cert (public hash) for tamper self-check.
     static final String EXPECTED_CERT_SHA256 =
             "1cfbe35989d72c76dc77d8ed564b651dc86c241aa37da9292634f280a4aa5f23";
@@ -191,6 +193,9 @@ public class MainActivity extends Activity {
     private String verCfgUrl = "";
     private String verCfgPlayUrl = "";
     private boolean verCfgForce = false;
+    private volatile boolean serverOtpEnabled = false;
+    private volatile String serverOtpSender = "support@voiceoverflow.wwxx.uk";
+    private volatile boolean otpBusy = false;
     private View drawerScrim = null;
     private View drawerPanel = null;
     private Runnable backAction = null;
@@ -1224,6 +1229,12 @@ public class MainActivity extends Activity {
         int silMs = r.optInt("silence_stop_ms", 1900);
         Dsp.setRemoteAudioConfig(noiseMult, silMs);
         remoteConfigRevision = r.optInt("config_revision", remoteConfigRevision);
+        if (r.has("otp_enabled")) {
+            serverOtpEnabled = r.optBoolean("otp_enabled", false);
+            prefs.edit().putBoolean("server_otp_enabled", serverOtpEnabled).apply();
+        }
+        String otpFrom = r.optString("otp_sender", "");
+        if (!otpFrom.isEmpty()) serverOtpSender = otpFrom;
         synchronized (remoteDisabledFeatures) {
             remoteDisabledFeatures.clear();
             JSONArray df = r.optJSONArray("disabled_features");
@@ -1239,6 +1250,7 @@ public class MainActivity extends Activity {
         synchronized (remoteDisabledFeatures) { return remoteDisabledFeatures.contains(key); }
     }
     private void loadCachedRemoteConfig() {
+        serverOtpEnabled = prefs.getBoolean("server_otp_enabled", false);
         try {
             String raw = prefs.getString("cached_remote_config", "");
             if (raw != null && !raw.isEmpty()) applyRemoteConfigJson(new JSONObject(raw));
@@ -2577,21 +2589,45 @@ public class MainActivity extends Activity {
         primaryBtn.setTextSize(16.5f);
         primaryBtn.setPadding(dp(16), dp(14), dp(16), dp(14));
         primaryBtn.setOnClickListener(v -> {
-            String em = emailIn.getText().toString();
+            if (otpBusy) return;
+            String em = emailIn.getText().toString().trim();
             String pw = passIn.getText().toString();
-            String err = authSignUpMode ? store.signUpEmail("", em, pw) : store.signInEmail(em, pw);
-            if (err != null) {
-                String clean = Lang.ui(err);
-                speakEssential(clean);
-                toast(clean);
+            if (!authSignUpMode) {
+                String err = store.signInEmail(em, pw);
+                if (err != null) {
+                    String clean = Lang.ui(err);
+                    speakEssential(clean);
+                    toast(clean);
+                    return;
+                }
+                prefs.edit().putBoolean("onboarded", true).apply();
+                afterAuthChanged();
+                speak(L("Signed in. Welcome back!", "साइन इन हो गया। स्वागत है।"));
+                routeAfterSplash();
                 return;
             }
-            prefs.edit().putBoolean("onboarded", true).apply();
-            afterAuthChanged();
-            speak(authSignUpMode
-                    ? L("Account created. Welcome!", "अकाउंट बन गया। स्वागत है।")
-                    : L("Signed in. Welcome back!", "साइन इन हो गया। स्वागत है।"));
-            routeAfterSplash();
+            // Local validation BEFORE requesting OTP (saves quota & email sends)
+            String normEm = em.toLowerCase(Locale.ROOT);
+            if (!isValidEmail(normEm)) {
+                String msg = L("Enter a valid email address.", "सही ईमेल लिखो।");
+                speakEssential(msg); toast(msg); return;
+            }
+            if (Store.OWNER_EMAIL.equalsIgnoreCase(normEm)) {
+                String msg = L("Owner account uses Google sign-in only.", "ये अकाउंट सिर्फ़ Google साइन-इन से खुलेगा।");
+                speakEssential(msg); toast(msg); return;
+            }
+            if (pw.length() < 6) {
+                String msg = L("Password must be at least 6 characters.", "पासवर्ड कम से कम छह अक्षर का रखो।");
+                speakEssential(msg); toast(msg); return;
+            }
+            if (store.findUser(normEm) != null) {
+                String msg = L("Account already exists. Sign in instead.", "इस ईमेल का अकाउंट पहले से है। साइन इन करो।");
+                speakEssential(msg); toast(msg); return;
+            }
+            otpBusy = true;
+            primaryBtn.setEnabled(false);
+            toast(L("Checking verification…", "वेरिफिकेशन जाँच हो रही है…"));
+            requestOtpForSignup(normEm, pw, primaryBtn);
         });
         l.addView(primaryBtn);
 
@@ -2685,6 +2721,238 @@ public class MainActivity extends Activity {
     }
 
     // ---------------- Google OAuth PKCE ----------------
+    private void finishLocalEmailSignup(String em, String pw) {
+        String err = store.signUpEmail("", em, pw);
+        if (err != null) {
+            String clean = Lang.ui(err);
+            speakEssential(clean);
+            toast(clean);
+            showAuth();
+            return;
+        }
+        prefs.edit().putBoolean("onboarded", true).apply();
+        afterAuthChanged();
+        speak(L("Account created. Welcome!", "अकाउंट बन गया। स्वागत है।"));
+        routeAfterSplash();
+    }
+    private void requestOtpForSignup(String email, String pw, Button triggerBtn) {
+        new Thread(() -> {
+            try {
+                JSONObject req = new JSONObject();
+                req.put("email", email);
+                req.put("version", APP_VERSION);
+                signRequest(req, "otp-send");
+                JSONObject r = httpJsonWithAuth(OTP_SEND_ENDPOINT, "POST", req.toString(), "");
+                int code = r.optInt("_http_status", 0);
+                if (code == 200 && r.optBoolean("ok", false)) {
+                    boolean required = r.optBoolean("otp_required", false);
+                    serverOtpEnabled = required;
+                    prefs.edit().putBoolean("server_otp_enabled", required).apply();
+                    int retrySec = r.optInt("resend_after_sec", 60);
+                    ui.post(() -> {
+                        otpBusy = false;
+                        if (triggerBtn != null) triggerBtn.setEnabled(true);
+                        if (!required) {
+                            finishLocalEmailSignup(email, pw);
+                        } else {
+                            showOtpVerifyScreen(email, pw, retrySec);
+                        }
+                    });
+                    return;
+                }
+                if (code == 404 || code == 405) {
+                    // Worker not deployed yet with OTP route; only allow if OTP not previously enabled
+                    if (OtpLogic.allowOfflineFallbackSignup(serverOtpEnabled)) {
+                        ui.post(() -> {
+                            otpBusy = false;
+                            if (triggerBtn != null) triggerBtn.setEnabled(true);
+                            finishLocalEmailSignup(email, pw);
+                        });
+                        return;
+                    }
+                }
+                JSONObject det = r.optJSONObject("error_detail");
+                String msg = det != null ? det.optString("message", "") : r.optString("error", "OTP failed");
+                if (msg.isEmpty()) msg = L("Could not send OTP right now.", "अभी OTP नहीं भेजा जा सका।");
+                final String fMsg = msg;
+                ui.post(() -> {
+                    otpBusy = false;
+                    if (triggerBtn != null) triggerBtn.setEnabled(true);
+                    speakEssential(fMsg);
+                    toast(fMsg);
+                });
+            } catch (Exception e) {
+                ui.post(() -> {
+                    otpBusy = false;
+                    if (triggerBtn != null) triggerBtn.setEnabled(true);
+                    if (OtpLogic.allowOfflineFallbackSignup(serverOtpEnabled)) {
+                        finishLocalEmailSignup(email, pw);
+                    } else {
+                        String msg = L("OTP verification needs internet. Connect and try again.",
+                                "OTP जाँच के लिए इंटरनेट ज़रूरी है। इंटरनेट चालू करके फिर कोशिश करो।");
+                        speakEssential(msg);
+                        toast(msg);
+                    }
+                });
+            }
+        }).start();
+    }
+    private void showOtpVerifyScreen(String email, String pw, int initialWaitSec) {
+        LinearLayout l = column();
+        l.setGravity(Gravity.CENTER_HORIZONTAL);
+        l.setPadding(dp(24), dp(36), dp(24), dp(24));
+        l.addView(logo(64));
+        space(l, 12);
+        TextView h = label(L("Verify your email", "ईमेल वेरिफाई करो"), 24, TEXT, true);
+        h.setGravity(Gravity.CENTER);
+        l.addView(h);
+        space(l, 6);
+        TextView sub = labelRaw(L("Enter the 6-digit code sent to\n" + email
+                        + "\nValid for 10 minutes. Do not share this code.",
+                email + "\nपर भेजा गया 6 अंकों का कोड डालो।\nयह 10 मिनट में समाप्त होगा। किसी को मत बताओ।"),
+                14.5f, MUTED, false);
+        sub.setGravity(Gravity.CENTER);
+        l.addView(sub);
+        space(l, 18);
+
+        EditText codeIn = inputField("6-digit OTP", false, false);
+        codeIn.setInputType(InputType.TYPE_CLASS_NUMBER);
+        codeIn.setGravity(Gravity.CENTER);
+        codeIn.setTextSize(24);
+        codeIn.setLetterSpacing(0.28f);
+        codeIn.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(6)});
+        l.addView(codeIn);
+        space(l, 8);
+
+        final TextView errLabel = label("", 13.5f, Color.parseColor("#FCA5A5"), true);
+        errLabel.setGravity(Gravity.CENTER);
+        l.addView(errLabel);
+        space(l, 8);
+
+        final Button verifyBtn = bigButton("✓  " + L("Verify & Create Account", "कोड जाँचो और अकाउंट बनाओ"),
+                CYAN, DARK_ON_CYAN);
+        verifyBtn.setOnClickListener(v -> {
+            if (otpBusy) return;
+            String code = codeIn.getText().toString().trim();
+            if (!OtpLogic.isValidCode(code)) {
+                String m = L("Enter the 6-digit OTP code.", "6 अंकों का OTP कोड डालो।");
+                errLabel.setText(m);
+                speakEssential(m);
+                return;
+            }
+            otpBusy = true;
+            verifyBtn.setEnabled(false);
+            errLabel.setText(L("Verifying…", "जाँच हो रही है…"));
+            new Thread(() -> {
+                try {
+                    JSONObject req = new JSONObject();
+                    req.put("email", email);
+                    req.put("code", code);
+                    req.put("version", APP_VERSION);
+                    signRequest(req, "otp-verify");
+                    JSONObject r = httpJsonWithAuth(OTP_VERIFY_ENDPOINT, "POST", req.toString(), "");
+                    int status = r.optInt("_http_status", 0);
+                    if (status == 200 && r.optBoolean("ok", false) && r.optBoolean("verified", false)) {
+                        ui.post(() -> {
+                            otpBusy = false;
+                            finishLocalEmailSignup(email, pw);
+                        });
+                        return;
+                    }
+                    JSONObject det = r.optJSONObject("error_detail");
+                    String m = det != null ? det.optString("message", "") : r.optString("error", "Invalid OTP");
+                    final String fm = m.isEmpty() ? L("Invalid or expired OTP.", "गलत या पुराना OTP।") : m;
+                    ui.post(() -> {
+                        otpBusy = false;
+                        verifyBtn.setEnabled(true);
+                        errLabel.setText(fm);
+                        speakEssential(fm);
+                    });
+                } catch (Exception e) {
+                    ui.post(() -> {
+                        otpBusy = false;
+                        verifyBtn.setEnabled(true);
+                        String m = L("Internet error. Try again.", "इंटरनेट दिक्कत। फिर कोशिश करो।");
+                        errLabel.setText(m);
+                        speakEssential(m);
+                    });
+                }
+            }).start();
+        });
+        l.addView(verifyBtn);
+
+        final int[] waitSec = {Math.max(0, initialWaitSec)};
+        final Button resendBtn = bigButton(waitSec[0] > 0
+                ? L("Resend OTP (" + waitSec[0] + "s)", "फिर भेजें (" + waitSec[0] + "s)")
+                : L("Resend OTP", "OTP फिर भेजें"), CARD2, TEXT);
+        resendBtn.setEnabled(waitSec[0] <= 0);
+        final Runnable[] tick = new Runnable[1];
+        tick[0] = () -> {
+            if (!resendBtn.isAttachedToWindow()) return;
+            if (waitSec[0] > 0) {
+                resendBtn.setEnabled(false);
+                resendBtn.setText(L("Resend OTP (" + waitSec[0] + "s)", "फिर भेजें (" + waitSec[0] + "s)"));
+                waitSec[0]--;
+                ui.postDelayed(tick[0], 1000L);
+            } else {
+                resendBtn.setEnabled(true);
+                resendBtn.setText(L("Resend OTP", "OTP फिर भेजें"));
+            }
+        };
+        resendBtn.setOnClickListener(v -> {
+            if (otpBusy || waitSec[0] > 0) return;
+            otpBusy = true;
+            resendBtn.setEnabled(false);
+            new Thread(() -> {
+                try {
+                    JSONObject req = new JSONObject();
+                    req.put("email", email);
+                    req.put("version", APP_VERSION);
+                    signRequest(req, "otp-send");
+                    JSONObject r = httpJsonWithAuth(OTP_SEND_ENDPOINT, "POST", req.toString(), "");
+                    int status = r.optInt("_http_status", 0);
+                    if (status == 200 && r.optBoolean("ok", false)) {
+                        int cd = r.optInt("resend_after_sec", 60);
+                        ui.post(() -> {
+                            otpBusy = false;
+                            waitSec[0] = Math.max(1, cd);
+                            errLabel.setText(L("New OTP sent to email.", "नया OTP ईमेल पर भेज दिया गया।"));
+                            speak(L("New OTP sent.", "नया OTP भेज दिया।"));
+                            ui.post(tick[0]);
+                        });
+                    } else {
+                        int cd = r.optInt("retry_after_sec", 0);
+                        JSONObject det = r.optJSONObject("error_detail");
+                        String m = det != null ? det.optString("message", "") : r.optString("error", "Could not resend");
+                        final String fm = m;
+                        ui.post(() -> {
+                            otpBusy = false;
+                            if (cd > 0) { waitSec[0] = cd; ui.post(tick[0]); }
+                            else resendBtn.setEnabled(true);
+                            errLabel.setText(fm);
+                            speakEssential(fm);
+                        });
+                    }
+                } catch (Exception e) {
+                    ui.post(() -> {
+                        otpBusy = false;
+                        resendBtn.setEnabled(true);
+                        errLabel.setText(L("Offline — could not resend.", "ऑफ़लाइन — फिर से नहीं भेजा जा सका।"));
+                    });
+                }
+            }).start();
+        });
+        l.addView(resendBtn);
+        if (waitSec[0] > 0) ui.postDelayed(tick[0], 1000L);
+
+        Button back = bigButton("← " + L("Change email", "ईमेल बदलो"), CARD, TEXT);
+        back.setOnClickListener(v -> showAuth());
+        l.addView(back);
+        setScreen(l, false);
+        backAction = this::showAuth;
+        speak(L("Enter the 6 digit OTP sent to your email. Do not share it.",
+                "अपनी ईमेल पर आया 6 अंकों का कोड डालो। इसे किसी को मत बताना।"));
+    }
     private void startGoogleSignIn() {
         googleAuthAttempted = true;
         if (GOOGLE_WEB_CLIENT_ID == null || GOOGLE_WEB_CLIENT_ID.isEmpty()
@@ -11194,6 +11462,22 @@ public class MainActivity extends Activity {
                         + " · पास=" + (int) Math.round(TextUtil.passThreshold() * 100) + "% · उपनाम="
                         + TextUtil.remoteAliasCount()),
                 () -> { fetchAppConfig(true); refreshInPlace(this::showOwnerControl); }));
+        l.addView(rowButtonIcon(serverOtpEnabled ? "shield" : "mail",
+                serverOtpEnabled ? Color.parseColor("#34D399") : GOLD,
+                serverOtpEnabled ? Color.parseColor("#0B3A2C") : Color.parseColor("#332709"),
+                serverOtpEnabled
+                        ? L("Email OTP (Brevo): ON — Compulsory", "Email OTP (Brevo): चालू — ज़रूरी")
+                        : L("Email OTP (Brevo): OFF", "Email OTP (Brevo): बंद है"),
+                serverOtpEnabled
+                        ? L("Sender: " + serverOtpSender + " · Google sign-in skips OTP",
+                            "भेजने वाला: " + serverOtpSender + " · Google लॉग-इन बिना OTP")
+                        : L("Add BREVO_API_KEY in Cloudflare Pages secret to turn ON",
+                            "चालू करने के लिए Cloudflare में BREVO_API_KEY secret जोड़ो"),
+                () -> {
+                    fetchAppConfig(true);
+                    toast(L("Checking OTP status…", "OTP स्टेटस जाँचा जा रहा है…"));
+                    ui.postDelayed(() -> refreshInPlace(this::showOwnerControl), 1200L);
+                }));
         l.addView(rowButtonIcon("refresh", CYAN, Color.parseColor("#112C45"),
                 L("Update Popup Control", "अपडेट पॉपअप सेटिंग"),
                 L("Edit updateMessage, updateUrl, playStoreUrl & forceUpdate",
