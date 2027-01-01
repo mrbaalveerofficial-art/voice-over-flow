@@ -663,7 +663,7 @@ public final class TextUtil {
             else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) latinLetters++;
         }
         if (devLetters > 0 && devLetters >= latinLetters / 3) return "hi";
-        if (urduLetters > 0 && urduLetters >= latinLetters / 3) return "hi";
+        if (urduLetters > 0 && urduLetters >= latinLetters / 3) return "ur";
         int hindi = 0, english = 0;
         for (String raw : expectedLine.toLowerCase(java.util.Locale.ROOT).split("[^a-z]+")) {
             if (raw.isEmpty()) continue;
@@ -726,61 +726,25 @@ public final class TextUtil {
     }
 
     // ---------- Remote hot-fix config (bounded, offline-safe defaults) ----------
-    private static volatile double remotePassThreshold = 0.50;
-    private static volatile double remoteNoEndPassThreshold = 0.72;
-    private static volatile double remoteFillerPenalty = 0.35;
     private static volatile Map<String, List<String>> remoteAliases = java.util.Collections.emptyMap();
 
-    public static void setRemoteMatchingConfig(double passWithEnd, double passNoEnd,
-                                               double fillerPenalty,
-                                               Map<String, List<String>> extraAliases) {
-        if (Double.isFinite(passWithEnd))
-            remotePassThreshold = Math.max(0.35, Math.min(0.75, passWithEnd));
-        if (Double.isFinite(passNoEnd))
-            remoteNoEndPassThreshold = Math.max(0.50, Math.min(0.90, passNoEnd));
-        if (Double.isFinite(fillerPenalty))
-            remoteFillerPenalty = Math.max(0.0, Math.min(1.0, fillerPenalty));
+    public static void setRemoteAliases(Map<String,List<String>> extraAliases) {
         if (extraAliases != null)
             remoteAliases = new java.util.HashMap<>(extraAliases);
     }
-    public static double passThreshold() { return remotePassThreshold; }
-    public static double noEndPassThreshold() { return remoteNoEndPassThreshold; }
-    public static double fillerPenalty() { return remoteFillerPenalty; }
     public static int remoteAliasCount() { return remoteAliases.size(); }
 
-    /** Bilal v29: fuzzy majority match, >50% + end reached = correct. Both sides
-     *  normalized to Roman first (Devanagari/Urdu/Roman/Hinglish). */
+    /** Count normalized script words once, including recognized split and joined words. */
     public static Match match(String line, String heard) {
         Match m = new Match();
         List<String> want = normalizeWords(line);
         List<String> got = normalizeWords(heard);
         m.total = want.size();
         if (m.total == 0 || got.isEmpty()) { m.pass = false; return m; }
-        // Fuzzy alignment DP with partial credit per word, plus 2->1 and 1->2 merge/split handling.
-        int n=want.size(), g=got.size();
-        double[][] dp=new double[n+1][g+1];
-        for(int i=n-1;i>=0;i--)for(int j=g-1;j>=0;j--){
-            double take=wordSimilarity(want.get(i),got.get(j))+dp[i+1][j+1];
-            // 2 expected words merged into 1 heard token (e.g. "जारहा" / "पताही" / "نہیںہے")
-            if(i+1<n && !want.get(i).startsWith("#") && !want.get(i+1).startsWith("#")
-                    && !got.get(j).startsWith("#") && got.get(j).length()>=4){
-                double ms=wordSimilarity(want.get(i)+want.get(i+1),got.get(j));
-                if(ms>=0.72) take=Math.max(take,2.0*ms+dp[i+2][j+1]);
-            }
-            // 1 expected word split into 2 heard tokens (e.g. "जोम्बो जो" / "ओडि यंस")
-            if(j+1<g && !want.get(i).startsWith("#") && !got.get(j).startsWith("#")
-                    && !got.get(j+1).startsWith("#") && want.get(i).length()>=4){
-                double ms=wordSimilarity(want.get(i),got.get(j)+got.get(j+1));
-                if(ms>=0.72) take=Math.max(take,ms+dp[i+1][j+2]);
-            }
-            dp[i][j]=Math.max(take,Math.max(dp[i+1][j],dp[i][j+1]));
-        }
-        double score=dp[0][0];
-        m.matched=Math.min(n,(int)Math.round(score));
-        // Don't unfairly fail an accurate line if Whisper hallucinates 1-2 extra filler words.
-        double denom=n + Math.max(0, g - n) * remoteFillerPenalty;
-        m.similarity=Math.min(1.0, score/Math.max(1.0, denom));
-        m.percent=(int)Math.round(m.similarity*100);
+        double[] scores = alignedWordScores(want, got);
+        for (double score : scores) if (score >= 0.72) m.matched++;
+        m.similarity = m.matched / (double)m.total;
+        m.percent = (int)Math.round(100 * m.similarity);
         int tailFrom = Math.max(0, got.size() - (want.size() >= 7 ? 5 : 4));
         int wantTailFrom = Math.max(0, want.size() - (want.size() >= 7 ? 3 : 2));
         for (int i = wantTailFrom; i < want.size(); i++) {
@@ -798,9 +762,8 @@ public final class TextUtil {
                 }
             }
         }
-        // Remote-tunable majority rule (defaults: >=0.50 with end reached, or >=0.68 overall).
-        m.pass = (m.similarity >= remotePassThreshold && m.endReached)
-                || m.similarity >= remoteNoEndPassThreshold;
+        // A tie is not a majority. Do not penalize a missed final word twice.
+        m.pass = m.matched * 2 > m.total;
         return m;
     }
 
@@ -877,35 +840,12 @@ public final class TextUtil {
     public static Match matchDict(String line,String heard,Map<String,List<String>> dict){
         return match(line, applyDict(heard, dict));
     }
-    /** Per-word DP max alignment across two independent ears (e.g. Android SpeechRecognizer
-     *  + on-device Whisper). Never passes two unrelated garbage transcripts: requires at least
-     *  one ear >= 0.30, endReached from either ear, and combined coverage >= 0.70. */
+    /** Compare real transcripts instead of stitching two failed readings into a pass. */
     public static Match matchCombined(String line, String heardA, String heardB,
                                       Map<String,List<String>> dict) {
-        String a = heardA == null ? "" : heardA.trim();
-        String b = heardB == null ? "" : heardB.trim();
-        Match ma = matchDict(line, a, dict);
-        if (b.isEmpty()) return ma;
-        Match mb = matchDict(line, b, dict);
-        if (a.isEmpty()) return mb;
-        Match bestSingle = (mb.pass && !ma.pass) || (mb.pass == ma.pass && mb.percent > ma.percent) ? mb : ma;
-        if (bestSingle.pass) return bestSingle;
-        if (Math.max(ma.similarity, mb.similarity) < 0.30) return bestSingle;
-        List<String> want = normalizeWords(line);
-        int n = want.size();
-        if (n == 0) return bestSingle;
-        double[] wScoreA = alignedWordScores(want, normalizeWords(applyDict(a, dict)));
-        double[] wScoreB = alignedWordScores(want, normalizeWords(applyDict(b, dict)));
-        double sum = 0;
-        for (int i = 0; i < n; i++) sum += Math.max(wScoreA[i], wScoreB[i]);
-        Match comb = new Match();
-        comb.total = n;
-        comb.matched = Math.min(n, (int) Math.round(sum));
-        comb.similarity = Math.min(1.0, sum / Math.max(1.0, n));
-        comb.percent = (int) Math.round(comb.similarity * 100);
-        comb.endReached = ma.endReached || mb.endReached;
-        comb.pass = comb.endReached && comb.similarity >= 0.70;
-        return comb.pass || comb.percent > bestSingle.percent ? comb : bestSingle;
+        Match a = matchDict(line, heardA == null ? "" : heardA, dict);
+        Match b = matchDict(line, heardB == null ? "" : heardB, dict);
+        return b.matched > a.matched ? b : a;
     }
     private static double[] alignedWordScores(List<String> want, List<String> got) {
         int n = want.size(), g = got.size();

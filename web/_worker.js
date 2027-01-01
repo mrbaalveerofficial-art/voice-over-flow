@@ -1,5 +1,5 @@
 // Voice Over Flow — Cloudflare Pages advanced-mode worker.
-// Static site is served unchanged via env.ASSETS; only /api/oauth-token is handled here.
+// Static site is served unchanged via env.ASSETS; the API routes below handle app requests.
 // Secrets come from Cloudflare environment variables (GOOGLE_CLIENT_ID,
 // GOOGLE_CLIENT_SECRET) set in the dashboard — never hardcode them here.
 
@@ -79,7 +79,7 @@ async function handleTokenExchange(request, env) {
   const code = body && body.code;
   const verifier = body && body.code_verifier;
   const redirectUri = body && body.redirect_uri;
-  if (!code || !verifier || !redirectUri) {
+  if (typeof code !== 'string' || !code || typeof verifier !== 'string' || !verifier || !redirectUri) {
     return json({ error: 'missing_parameters', error_description: 'code, code_verifier and redirect_uri are required.' }, 400);
   }
   if (redirectUri !== 'https://voiceoverflow.pages.dev/oauth-callback.html') {
@@ -154,8 +154,9 @@ async function handleOAuthResult(request, env) {
 async function handleLockCheck(request, env) {
   let body = {};
   try { body = await request.json(); } catch (e) { body = {}; }
-  const rawAction = body && typeof body.action === 'string' ? body.action.trim() : 'lock';
-  const action = /^[A-Za-z0-9_-]{1,32}$/.test(rawAction) ? rawAction : 'lock';
+  if (body?.action !== 'lock' || !isValidEmailStr(body.email) || !body.install_id || !body.sig)
+    return errJson('invalid_lock', 'A signed-in script lock request is required.', 400);
+  const action = 'lock';
   const g = await guardBody(request, env, body, action, 'lock', 120);
   if (g.error) return g.error;
   return json({ ok: true, action, signed: g.signed,
@@ -176,16 +177,16 @@ async function handleAppConfig(request, env) {
   return json({
     ok: true,
     maintenance: live.maintenance !== undefined ? !!live.maintenance : (env.APP_MAINTENANCE === '1'),
-    ads: live.ads !== undefined ? !!live.ads : (env.APP_ADS !== '0'),
+    ads: false,
     message: typeof live.message === 'string' ? live.message : (env.APP_MESSAGE || ''),
     latest_version: typeof live.latest_version === 'string' ? live.latest_version : (env.APP_LATEST_VERSION || '1.0'),
     min_version: typeof live.min_version === 'string' ? live.min_version : (env.APP_MIN_VERSION || '1.0'),
     premium_message: typeof live.premium_message === 'string' ? live.premium_message : (env.APP_PREMIUM_MESSAGE || ''),
-    ads_publisher: typeof live.ads_publisher === 'string' ? live.ads_publisher : (env.ADS_PUBLISHER || ''),
-    assistant_route: 'gemini-user-key-or-own-agent',
+    ads_publisher: '',
+    assistant_route: 'local',
     // Live hot-fix rules (applied safely without APK update; strictly bounded on device)
     whisper_hindi_mode: (live.whisper_hindi_mode === 'hi' || live.whisper_hindi_mode === 'ur' || live.whisper_hindi_mode === 'auto')
-      ? live.whisper_hindi_mode : (env.WHISPER_HINDI_MODE || 'ur'),
+      ? live.whisper_hindi_mode : (env.WHISPER_HINDI_MODE || 'auto'),
     pass_threshold: typeof live.pass_threshold === 'number' ? live.pass_threshold : 0.50,
     no_end_pass_threshold: typeof live.no_end_pass_threshold === 'number' ? live.no_end_pass_threshold : 0.72,
     filler_penalty: typeof live.filler_penalty === 'number' ? live.filler_penalty : 0.35,
@@ -204,9 +205,9 @@ async function handleAppConfig(request, env) {
   });
 }
 async function handleAdminConfigUpdate(request, env) {
-  const acc = await resolveActorAccess(request, env, 'manage_config');
+  const acc = await resolveActorAccess(request, env, 'owner_only');
   if (!acc.ok) {
-    if (acc.status === 401 && (!env.OWNER_ADMIN_TOKEN || env.OWNER_ADMIN_TOKEN.length < 16) && !bearerToken(request)) {
+    if (acc.status === 401 && !bearerToken(request)) {
       return json({ error: 'unauthorized' }, 401);
     }
     return json({ ok: false, error: acc.error }, acc.status);
@@ -218,7 +219,7 @@ async function handleAdminConfigUpdate(request, env) {
   try { const raw = await kvGet(env, 'live_config'); if (raw) cur = JSON.parse(raw) || {}; } catch (e) {}
   const next = { ...cur };
   if (typeof body.maintenance === 'boolean') next.maintenance = body.maintenance;
-  if (typeof body.ads === 'boolean') next.ads = body.ads;
+  next.ads = false;
   if (typeof body.live_chat_enabled === 'boolean') next.live_chat_enabled = body.live_chat_enabled;
   if (typeof body.support_email === 'string') {
     const se = body.support_email.trim();
@@ -257,7 +258,7 @@ function isSafeHttpsUrl(u) {
   if (!s) return false;
   try {
     const parsed = new URL(s);
-    return parsed.protocol === 'https:' && parsed.hostname.includes('.');
+    return parsed.protocol === 'https:' && !parsed.username && !parsed.password && parsed.hostname.includes('.');
   } catch (e) { return false; }
 }
 function isSafePlayUrl(u) {
@@ -299,9 +300,7 @@ async function getVersionConfig(env) {
     : ((env && env.APP_UPDATE_MESSAGE_EN) || 'Update the app for new fixes and improved voice quality.');
   const forceUpdate = saved.forceUpdate !== undefined ? !!saved.forceUpdate : ((env && env.APP_FORCE_UPDATE) === '1');
   const hasTarget = isSafePlayUrl(playStoreUrl) || isSafeHttpsUrl(updateUrl);
-  const explicitPublished = saved.updatePublished !== undefined
-    ? !!saved.updatePublished
-    : (envLatest > 0 && hasTarget);
+  const explicitPublished = saved.updatePublished === true && saved.updatedBy === ownerEmail(env);
   const updatePublished = explicitPublished && latestVersionCode > 0 && hasTarget;
   return {
     updatePublished,
@@ -354,7 +353,7 @@ async function handleVersionCheck(request, env) {
   });
 }
 async function handleAdminVersionConfig(request, env) {
-  const acc = await resolveActorAccess(request, env, 'manage_updates');
+  const acc = await resolveActorAccess(request, env, 'owner_only');
   if (!acc.ok) return json({ ok: false, error: acc.error }, acc.status);
   const actor = acc.actor;
   if (request.method === 'GET') {
@@ -364,7 +363,9 @@ async function handleAdminVersionConfig(request, env) {
   let body = {};
   try { body = await request.json(); } catch (e) { return json({ ok: false, error: 'invalid_json' }, 400); }
   const cur = await getVersionConfig(env);
-  const wantPublished = body.updatePublished !== undefined ? !!body.updatePublished : true;
+  if (typeof body?.updatePublished !== 'boolean')
+    return json({ ok: false, error: 'publication_choice_required' }, 400);
+  const wantPublished = body.updatePublished;
   const fallbackLatest = cur.savedLatestVersionCode > 0 ? cur.savedLatestVersionCode : 1;
   const latestVersionCode = body.latestVersionCode !== undefined
     ? Math.max(0, Math.min(1000000, Math.round(Number(body.latestVersionCode) || 0)))
@@ -528,9 +529,6 @@ const ALL_STAFF_PERMS = [
   'premium_revoke',
   'premium_lifetime',
   'manage_users',
-  'manage_ads',
-  'manage_updates',
-  'manage_config',
   'view_audit',
   'manage_staff',
 ];
@@ -540,8 +538,6 @@ const DEFAULT_ADMIN_PERMS = [
   'premium_grant',
   'premium_revoke',
   'manage_users',
-  'manage_ads',
-  'manage_updates',
   'view_audit',
   'manage_staff',
 ];
@@ -663,21 +659,6 @@ async function getServerPremiumMap(env) {
 async function resolveActorAccess(request, env, requiredPerm) {
   const tok = bearerToken(request);
   if (!tok) return { ok: false, status: 401, error: 'unauthorized' };
-  if (env && env.OWNER_ADMIN_TOKEN && env.OWNER_ADMIN_TOKEN.length >= 16 && tok === env.OWNER_ADMIN_TOKEN) {
-    return {
-      ok: true,
-      actor: {
-        role: 'owner',
-        email: ownerEmail(env),
-        via: 'token',
-        is_owner: true,
-        is_admin: false,
-        is_manager: false,
-        permissions: [...ALL_STAFF_PERMS],
-        max_premium_months: 12,
-      },
-    };
-  }
   const email = await verifyGoogleUser(tok);
   if (!email) return { ok: false, status: 401, error: 'unauthorized' };
   if (email === ownerEmail(env)) {
@@ -1015,24 +996,26 @@ async function handlePremiumStatus(request, env) {
     source: 'server', message: env.APP_PREMIUM_MESSAGE || '',
     server_time: new Date().toISOString() });
 }
-function handleAdsConfig(env) {
-  return json({ ok: true, ads: env.APP_ADS !== '0',
-    publisher: env.ADS_PUBLISHER || '', slot: env.ADS_SLOT || '',
-    note: 'Live ad money needs AdMob/AdSense setup by founder.',
-    server_time: new Date().toISOString() });
+function handleAdsConfig() {
+  return json({ ok: true, ads: false, publisher: '', slot: '' });
 }
-function handleAssistantRoute(env) {
-  return json({ ok: true,
-    route: 'gemini-user-key-or-own-agent',
-    note: 'AI runs on Google GPU servers with the user free Gemini key; '
-      + 'without a key the in-app Own Agent answers locally.',
-    model_default: env.GEMINI_MODEL_DEFAULT || 'gemini-2.5-flash',
-    server_time: new Date().toISOString() });
+function handleAssistantRoute() {
+  return json({ ok: true, route: 'local' });
 }
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (!url.pathname.startsWith('/api/')) return env.ASSETS.fetch(request);
+    try {
+      return await routeApi(request, env, url);
+    } catch {
+      return errJson('temporarily_unavailable', 'Please retry shortly.', 503);
+    }
+  },
+};
+
+async function routeApi(request, env, url) {
     if (url.pathname === '/api/health') {
       if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
       if (request.method !== 'GET') return json({ error: 'method_not_allowed' }, 405);
@@ -1163,9 +1146,8 @@ export default {
       if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
       return handleOtpVerifyToken(request, env);
     }
-    return env.ASSETS.fetch(request);
-  },
-};
+    return json({ ok: false, error: 'not_found' }, 404);
+}
 
 // ---- PHASE 2: Brevo Email OTP (secret stays strictly in Cloudflare Worker env) ----
 function otpEnabled(env) {

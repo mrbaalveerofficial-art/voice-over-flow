@@ -1,18 +1,53 @@
-<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="google-site-verification" content="2ooKcxRnzgyiarjZzD_cTXyLLEIZyIF_T9O8EtJ4TLg" /><meta name="viewport" content="width=device-width,initial-scale=1"><title>Voice Over Flow — Voice-Over Recording App by Social Whisper</title><style>body{font-family:system-ui,sans-serif;background:#0a1030;color:#eef2ff;margin:0;padding:40px 20px;text-align:center}h1{font-size:40px;background:linear-gradient(90deg,#22d3ee,#a855f7);-webkit-background-clip:text;background-clip:text;color:transparent}p{max-width:640px;margin:16px auto;line-height:1.6;color:#c7d2fe}a{color:#22d3ee}.card{background:#121a45;border-radius:16px;padding:24px;max-width:640px;margin:24px auto;text-align:left}h2{max-width:640px;margin:24px auto 8px}</style></head><body>
-<h1>Voice Over Flow</h1>
-<p><strong>by Social Whisper</strong></p>
-<h2>What is Voice Over Flow?</h2>
-<p>Voice Over Flow is a <strong>voice-over recording app</strong> for creators. Its purpose is simple: paste your script, record it line by line while the app checks each line, and get one natural, ready-to-use voice-over audio in minimum time — without editor-style cutting.</p>
-<div class="card"><p>1. Paste your script<br>2. The app reads one line at a time<br>3. You speak the line, the app checks it<br>4. Perfect takes merge into one final audio</p></div>
-<h2>Why we request your data</h2>
-<p><strong>Microphone:</strong> Voice Over Flow is a voice recording app, so microphone permission is used only to record your voice when you tap the record button. It never records in the background.</p>
-<p><strong>Google sign-in:</strong> if you choose “Continue with Google”, we receive only your name, email address and profile picture, used only to create and secure your account. We do not access your Gmail, Drive or contacts.</p>
-<p>Read our <a href="privacy.html">Privacy Policy</a> for full details.</p>
-<p><a href="privacy.html">Privacy Policy</a> · <a href="terms.html">Terms of Service</a></p>
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="google-site-verification" content="2ooKcxRnzgyiarjZzD_cTXyLLEIZyIF_T9O8EtJ4TLg" /><meta name="viewport" content="width=device-width,initial-scale=1"><title>Voice Over Flow — Voice-Over Recording App by Social Whisper</title><link rel="stylesheet" href="site.css"><link rel="icon" href="logo.webp">
+</head>
+<body>
+<header>
+  <a class="brand" href="./"><img src="logo.webp" width="46" height="46" alt="">Voice Over Flow</a>
+  <button id="language" type="button" lang="hi">हिन्दी</button>
+</header>
+<main>
+  <section class="hero">
+    <div>
+      <p class="eyebrow">SOCIAL WHISPER &nbsp; / &nbsp; ANDROID 1.0</p>
+      <h1 data-hi="एक बार में बस एक लाइन।">One line at a time.</h1>
+      <p data-hi="गलती हुई? बस वही लाइन फिर बोलो। बाकी टेक सुरक्षित रहेंगे। आख़िर में सबको जोड़कर एक साफ़ वॉइस ओवर बनाओ।">Miss a word? Retake just that line. Keep the rest of your performance and turn your takes into one clean voice-over.</p>
+      <a class="cta" href="#guide" data-hi="रिकॉर्ड कैसे करें ↓">How to record ↓</a>
+    </div>
+    <figure>
+      <figcaption><span data-hi="स्टूडियो का उदाहरण">Studio example</span><span>02 / 03</span></figcaption>
+      <ol lang="hi">
+        <li><span>01</span>कहानी शुरू होती है</li>
+        <li class="current"><span>02</span>एक छोटी सी आवाज़ से।</li>
+        <li><span>03</span>फिर क्या हुआ?</li>
+      </ol>
+      <div class="wave" aria-hidden="true"></div>
+      <p data-hi="दूसरी लाइन फिर बोलो। पहली और तीसरी वैसी ही रहेंगी।">Retake line 2. Lines 1 and 3 stay in place.</p>
+    </figure>
+  </section>
+  <section id="guide">
+    <h2 data-hi="स्क्रिप्ट से आवाज़ तक">From script to voice-over</h2>
+    <div class="steps">
+      <article><b>01</b><h3 data-hi="स्क्रिप्ट लॉक करो">Lock your script</h3><p data-hi="साइन इन करो, स्क्रिप्ट पेस्ट करो और लाइन की लंबाई चुनो। लॉक करने के लिए इंटरनेट चाहिए।">Sign in, paste your script and choose a line length. Connect to the internet to lock it.</p></article>
+      <article><b>02</b><h3 data-hi="सुनो और बोलो">Listen and record</h3><p data-hi="हिन्दी में लाइन सुनो। माइक दबाकर रखो या टैप करो। आधे से ज़्यादा शब्द सही हों तो लाइन पास।">Hear the Hindi prompt. Hold or tap the mic. The app shows what it heard. More than half the words must match to pass.</p></article>
+      <article><b>03</b><h3 data-hi="टेक चुनो">Choose your takes</h3><p data-hi="सुनो, आगे बढ़ो या दोबारा बोलो। अंत में शोर और लंबे विराम कम होते हैं। फिर डाउनलोड या शेयर करो।">Preview, move on or retake. Only the joined track gets noise and pause cleanup. Download or share when ready.</p></article>
+    </div>
+  </section>
+  <section id="help">
+    <h2 data-hi="सहायता केंद्र">Help Center</h2>
+    <details><summary data-hi="लंबे हिस्सों में कैसे बोलूँ?">Can I record longer sections?</summary>
+      <p data-hi="फुल स्क्रिप्ट चुनो। हर टेक का नंबर होगा। उसे सुनो, बदलो या हटाओ। अंत में फाइनल वॉइस ओवर बनाओ दबाओ।">Choose Full Script. Record as many numbered takes as you need. Play, replace or delete each one before tapping Produce Voice Over.</p></details>
+    <details><summary data-hi="ऐप को आवाज़ नहीं मिली?">What if the app misses my voice?</summary>
+      <p data-hi="पहले टेक सुनो। आवाज़ है तो फिर जाँचो। चुप्पी है तो माइक की इजाज़त और माइक जाँच देखो।">Preview the take. If your voice is clear, try Re-check. If it is silent, check microphone permission and run Mic diagnostics.</p></details>
+    <details><summary data-hi="मेरी जानकारी का क्या होता है?">What permissions are needed?</summary>
+      <p data-hi="रिकॉर्डिंग और माइक जाँच के लिए माइक चाहिए। Google साइन-इन से नाम, ईमेल और प्रोफ़ाइल फ़ोटो मिलती है।">Microphone access is used for recording and mic tests. Google sign-in shares your name, email and profile picture for your account. We do not access Gmail, Drive or contacts.</p></details>
+    <p><span data-hi="सुझाव और मदद">Feedback and support</span> · <a href="mailto:socialwhisper88@gmail.com">socialwhisper88@gmail.com</a></p>
+  </section>
+</main>
+<footer><span>Social Whisper</span><a href="privacy.html">Privacy Policy</a><a href="terms.html">Terms of Service</a></footer>
 <div style="display:flex;justify-content:center;gap:14px;margin:22px auto 12px">
 <a href="https://facebook.com/SocialWhisperOfficial" aria-label="Facebook" style="display:inline-flex;width:44px;height:44px;border-radius:10px;background:#1877F2;align-items:center;justify-content:center;text-decoration:none"><svg width="26" height="26" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10.5" fill="#fff"/><path d="M13.6 23.0v-8.7h2.6l.4-3h-3V9.5c0-.9.3-1.5 1.6-1.5h1.5V5.3c-.3 0-1.3-.1-2.4-.1-2.4 0-4 1.4-4 4.1v2H7.7v3h2.6v8.7z" fill="#1877F2"/></svg></a>
 <a href="https://www.youtube.com/@SocialWhisper_Official" aria-label="YouTube" style="display:inline-flex;width:44px;height:44px;border-radius:10px;background:#FF0000;align-items:center;justify-content:center;text-decoration:none"><svg width="26" height="26" viewBox="0 0 24 24" aria-hidden="true"><rect x="1.5" y="4.5" width="21" height="15" rx="4.5" fill="#fff"/><path d="M10 8.8l5.8 3.2L10 15.2z" fill="#FF0000"/></svg></a>
 <a href="https://www.instagram.com/social__whisper" aria-label="Instagram" style="display:inline-flex;width:44px;height:44px;border-radius:10px;background:linear-gradient(45deg,#FEDA75 0%,#FA7E1E 28%,#D62976 55%,#962FBF 80%,#4F5BD5 100%);align-items:center;justify-content:center;text-decoration:none"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="3.5" width="17" height="17" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.1" cy="6.9" r="1" fill="#fff" stroke="none"/></svg></a>
 </div>
-<p>Support: <a href="mailto:socialwhisper88@gmail.com">socialwhisper88@gmail.com</a></p>
+<script src="site.js"></script>
 </body></html>

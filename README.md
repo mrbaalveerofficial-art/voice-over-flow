@@ -11,7 +11,7 @@ By **Social Whisper** · Founded by **Bilal Khan**
 ![Platform](https://img.shields.io/badge/platform-Android-3DDC84?style=for-the-badge&logo=android&logoColor=white)
 ![Version](https://img.shields.io/badge/version-1.0-6C4CF1?style=for-the-badge)
 ![Min SDK](https://img.shields.io/badge/minSdk-24-0A1122?style=for-the-badge)
-![Target SDK](https://img.shields.io/badge/targetSdk-34-0A1122?style=for-the-badge)
+![Target SDK](https://img.shields.io/badge/targetSdk-36-0A1122?style=for-the-badge)
 ![Languages](https://img.shields.io/badge/UI_languages-14-00B4D8?style=for-the-badge)
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=for-the-badge)
 
@@ -33,10 +33,10 @@ ready to put on your video.
 - **Inline Preview / Next line / Retake** after every take, pass or fail, mic always visible — re-record instantly, no popups.
 - **Processing Cancel** that preserves the recorded take.
 - **Final-stage cleaning only** — takes stay raw; noise reduction + long dead-air cut run once at the end, with a guardrail that falls back to the raw recording if processed audio ever comes out too short. Full voice first.
-- **Instant mic start** — capture begins the moment the mic is pressed; slide-up locks hands-free; no vibration anywhere.
+- **Instant mic start** — capture begins the moment the mic is pressed; hold or tap; no vibration anywhere.
 - **14 UI languages**, whole-app switch, RTL support, per-script fonts bundled.
 - **Google sign-in**, per-account data isolation (new account = fresh empty workspace), Owner Control locked to the founder account.
-- **Internet-gated script lock** + server health check; optional process-server for heavier enhancement (see `server/`).
+- **Internet-gated script lock** + server health check; local checking and whole-track processing.
 - **Download with % progress** (in-app bar + Android notification), final duration + size shown before download.
 
 ## Screenshots
@@ -73,6 +73,8 @@ voice-over-flow/
 ```
 
 ## Build (Android)
+
+For unsigned checks, see [the verification guide](docs/build-guide.md).
 
 Requirements: JDK 17, Android SDK platform 34 + build-tools 34.0.0, `zip`.
 

@@ -433,7 +433,7 @@ public final class WhisperEar {
         return transcribe(wav, expectedLine, 5800);
     }
 
-    private static volatile String remoteHindiMode = "ur"; // "ur" (default phonetic), "hi", or "auto"
+    private static volatile String remoteHindiMode = "auto";
     public static void setRemoteHindiMode(String mode) {
         if ("hi".equals(mode) || "ur".equals(mode) || "auto".equals(mode)) {
             remoteHindiMode = mode;
@@ -444,13 +444,13 @@ public final class WhisperEar {
     public static String transcribe(File wav, String expectedLine, int maxMs) {
         String lang = TextUtil.whisperLanguage(expectedLine);
         if ("hi".equals(lang)) {
-            String first = "hi".equals(remoteHindiMode) ? "hi" : "ur";
+            String first = "ur".equals(remoteHindiMode) ? "ur" : "hi";
             return transcribeWithLang(wav, first, maxMs);
         }
         return transcribeWithLang(wav, lang, maxMs);
     }
 
-    /** Decode with phonetic-Urdu first for Hindi/Hinglish (or remote override); if it doesn't pass
+    /** Decode with the script language first (or remote override); if it doesn't pass
      *  and budget remains, try the alternate language once and return whichever matches better. */
     public static String transcribeBest(File wav, String expectedLine,
                                         java.util.Map<String, java.util.List<String>> dict,
@@ -460,13 +460,14 @@ public final class WhisperEar {
         String altLang;
         if (!"hi".equals(baseLang)) {
             firstLang = baseLang;
-            altLang = "ur";
+            altLang = "hi";
         } else {
-            firstLang = "hi".equals(remoteHindiMode) ? "hi" : "ur";
+            firstLang = "ur".equals(remoteHindiMode) ? "ur" : "hi";
             altLang = "ur".equals(firstLang) ? "hi" : "ur";
         }
         long t0 = System.currentTimeMillis();
-        String firstText = transcribeWithLang(wav, firstLang, maxMs);
+        int primaryBudget = maxMs >= 4000 ? maxMs - 1500 : maxMs;
+        String firstText = transcribeWithLang(wav, firstLang, primaryBudget);
         if (firstText != null && !firstText.isEmpty()) {
             TextUtil.Match firstMatch = TextUtil.matchDict(expectedLine, firstText, dict);
             if (firstMatch.pass) return firstText;
@@ -527,7 +528,12 @@ public final class WhisperEar {
                     lastDurationSec = f.length / 16000.0;
                 }
                 int budgetMs = Math.max(800, Math.min(6200, maxMs));
-                String text = nativeTranscribeFast(ctx, f, threads, safeLang, budgetMs);
+                String text;
+                try {
+                    text = nativeTranscribeFast(ctx, f, threads, safeLang, budgetMs);
+                } catch (UnsatisfiedLinkError olderLibrary) {
+                    text = nativeTranscribe(ctx, f, threads, safeLang);
+                }
                 long ms = System.currentTimeMillis() - t0;
                 lastElapsedMs = ms;
                 lastTranscript = text == null ? "" : text.trim();
