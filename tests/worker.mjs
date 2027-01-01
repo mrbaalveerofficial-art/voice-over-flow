@@ -18,7 +18,10 @@ function request(path, data, auth, context=env) {
 }
 test('static assets and health',async()=>{
   assert.equal(await (await request('')).text(),'site');
-  assert.equal((await (await request('api/health')).json()).ok,true);
+  const health=await (await request('api/health')).json();
+  assert.equal(health.ok,true);
+  assert.equal(health.service,'voice-over-flow');
+  assert.equal((await (await request('api/app-config')).json()).support_email,'socialwhispercontact@gmail.com');
   assert.equal((await request('api/unknown')).status,404);
 });
 test('lock needs signed request, rejects stale and handles storage outage',async()=>{

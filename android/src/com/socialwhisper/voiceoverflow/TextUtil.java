@@ -125,7 +125,8 @@ public final class TextUtil {
     public static List<String> normalizeWords(String s) {
         List<String> out = new ArrayList<>();
         if (s == null) return out;
-        String cleaned = NOISE_TAGS.matcher(s).replaceAll(" ");
+        String cleaned = NOISE_TAGS.matcher(s).replaceAll(" ")
+                .replaceAll("(?<=\\p{Nd}),(?=\\p{Nd}{2,3}(?:\\D|$))", "");
         StringBuilder sb = new StringBuilder();
         for (char c : cleaned.toLowerCase(java.util.Locale.ROOT).toCharArray()) {
             c = foldDigit(c);
@@ -141,9 +142,60 @@ public final class TextUtil {
         if (trimmed.isEmpty()) return out;
         for (String w : trimmed.split("\\s+")) {
             if (w.isEmpty()) continue;
-            out.add(canonical(w));
+            out.add(HindiNumbers.KEYS.getOrDefault(w, canonical(w)));
         }
         return out;
+    }
+
+    // Build after the Hindi spelling table is initialized. Keep number keys exact.
+    private static class HindiNumbers {
+        static final Map<String,String> KEYS = new HashMap<>();
+        static {
+            for (int n = 0; n < HINDI_NUM.length; n++)
+                KEYS.put(HINDI_NUM[n].replace('ँ','ं').replace("़",""), "#" + n);
+            KEYS.put("सौ","#100");
+            KEYS.put("हजार","#1000");
+            KEYS.put("लाख","#100000");
+            KEYS.put("करोड़".replace("़",""),"#10000000");
+        }
+    }
+    private static long numberAt(List<String> keys, int index) {
+        if (index >= keys.size() || !keys.get(index).startsWith("#")) return -1;
+        try { return Long.parseLong(keys.get(index).substring(1)); }
+        catch (NumberFormatException invalid) { return -1; }
+    }
+    // Collapse only grammatical number phrases. A list like one two three stays separate.
+    private static List<String> numbers(List<String> keys, List<String> display) {
+        List<String> result = new ArrayList<>();
+        List<String> labels = display == null ? null : new ArrayList<>();
+        for (int i=0; i<keys.size();) {
+            int start = i;
+            long value = numberAt(keys,i++);
+            long scale = Long.MAX_VALUE;
+            while (value > 0 && value < 1000000000L && i < keys.size()) {
+                boolean and = keys.get(i).equals("and") && value >= 100;
+                long next = numberAt(keys,i+(and?1:0));
+                if (next <= 0) break;
+                if (value < 100 && (next == 100 || next == 1000 || next == 100000
+                        || next == 1000000 || next == 10000000) && !and) {
+                    value *= next;
+                    scale = next;
+                } else if (value%100 >= 20 && value%10 == 0 && next < 10 && !and) {
+                    value += next;
+                } else if (value%100 == 0 && next < 100) {
+                    if (next < 10 && value%1000 == 0 && scale > 100 && numberAt(keys,i+(and?2:1)) == 100) {
+                        value += next*100;
+                        i++;
+                        scale = 100;
+                    } else value += next;
+                } else break;
+                i += and ? 2 : 1;
+            }
+            result.add(i == start+1 ? keys.get(start) : "#"+value);
+            if (labels != null) labels.add(join(display,start,i));
+        }
+        if (labels != null) { display.clear(); display.addAll(labels); }
+        return result;
     }
 
     /** Canonical sound-key: Devanagari transliterated, Roman Hinglish and
@@ -673,7 +725,7 @@ public final class TextUtil {
         if (english > hindi && english >= 1) return "en";
         if (hindi > 0) return "hi";
         if (english >= 1) return "en";
-        return "hi"; // no signal: Hindi default, never auto
+        return latinLetters > 0 ? "en" : "hi";
     }
 
     // ---------------- matching ----------------
@@ -737,8 +789,8 @@ public final class TextUtil {
     /** Count normalized script words once, including recognized split and joined words. */
     public static Match match(String line, String heard) {
         Match m = new Match();
-        List<String> want = normalizeWords(line);
-        List<String> got = normalizeWords(heard);
+        List<String> want = numbers(normalizeWords(line),null);
+        List<String> got = numbers(normalizeWords(heard),null);
         m.total = want.size();
         if (m.total == 0 || got.isEmpty()) { m.pass = false; return m; }
         double[] scores = alignedWordScores(want, got);
@@ -851,39 +903,60 @@ public final class TextUtil {
         int n = want.size(), g = got.size();
         double[] scores = new double[n];
         if (n == 0 || g == 0) return scores;
-        double[][] dp = new double[n + 1][g + 1];
-        for (int i = n - 1; i >= 0; i--) for (int j = g - 1; j >= 0; j--) {
-            double take = wordSimilarity(want.get(i), got.get(j)) + dp[i + 1][j + 1];
-            if (i + 1 < n && !want.get(i).startsWith("#") && !want.get(i + 1).startsWith("#")
-                    && !got.get(j).startsWith("#") && got.get(j).length() >= 4) {
-                double ms = wordSimilarity(want.get(i) + want.get(i + 1), got.get(j));
-                if (ms >= 0.72) take = Math.max(take, 2.0 * ms + dp[i + 2][j + 1]);
+        // Maximize accepted words, not the sum of weak partial similarities.
+        int[][] dp = new int[n+1][g+1];
+        byte[][] action = new byte[n][g];
+        for (int i=n-1; i>=0; i--) for (int j=g-1; j>=0; j--) {
+            int best = dp[i+1][j];
+            byte step = 0;
+            if (dp[i][j+1] > best) { best = dp[i][j+1]; step = 1; }
+            String a = want.get(i), b = got.get(j);
+            boolean same = wordSimilarity(a,b) >= .72;
+            if (same && 1 + dp[i+1][j+1] >= best) { best = 1 + dp[i+1][j+1]; step = 2; }
+            // A script numeral may be spoken in groups ("twenty twenty-five")
+            // or digit by digit. Consume only an exact, complete sequence.
+            if (!same && a.startsWith("#") && b.startsWith("#") && a.length()<=19) {
+                int offset=1;
+                for (int k=j; k<g && offset<a.length(); k++) {
+                    String part=got.get(k);
+                    if (!part.startsWith("#") || part.length()<2 || !a.startsWith(part.substring(1),offset)) break;
+                    offset+=part.length()-1;
+                    if (offset==a.length() && 1+dp[i+1][k+1]>best) {
+                        best = 1+dp[i+1][k+1];
+                        step = (byte)(5+k-j);
+                    }
+                }
             }
-            if (j + 1 < g && !want.get(i).startsWith("#") && !got.get(j).startsWith("#")
-                    && !got.get(j + 1).startsWith("#") && want.get(i).length() >= 4) {
-                double ms = wordSimilarity(want.get(i), got.get(j) + got.get(j + 1));
-                if (ms >= 0.72) take = Math.max(take, ms + dp[i + 1][j + 2]);
+            if (!same && i+1<n && j+1<g && 2+dp[i+2][j+2] > best
+                    && !a.startsWith("#") && !b.startsWith("#")
+                    && wordsMatch(a,got.get(j+1)) && wordsMatch(want.get(i+1),b)) {
+                best = 2+dp[i+2][j+2]; step = 3;
             }
-            dp[i][j] = Math.max(take, Math.max(dp[i + 1][j], dp[i][j + 1]));
+            if (!same && !a.startsWith("#") && !b.startsWith("#")) {
+                if (i+1<n && !want.get(i+1).startsWith("#") && b.length()>=4
+                        && !wordsMatch(want.get(i+1),b) && 2+dp[i+2][j+1]>best
+                        && wordSimilarity(a+want.get(i+1),b)>=.8) {
+                    best = 2+dp[i+2][j+1]; step = 4;
+                }
+                if (j+1<g && !got.get(j+1).startsWith("#") && a.length()>=4
+                        && 1+dp[i+1][j+2]>best && wordSimilarity(a,b+got.get(j+1))>=.8) {
+                    best = 1+dp[i+1][j+2]; step = 5;
+                }
+            }
+            dp[i][j] = best;
+            action[i][j] = step;
         }
-        int i = 0, j = 0;
-        while (i < n && j < g) {
-            double sim = wordSimilarity(want.get(i), got.get(j));
-            if (Math.abs(dp[i][j] - (sim + dp[i + 1][j + 1])) < 1e-6) {
-                scores[i] = sim; i++; j++;
-            } else if (i + 1 < n && !want.get(i).startsWith("#") && !want.get(i + 1).startsWith("#")
-                    && !got.get(j).startsWith("#") && got.get(j).length() >= 4
-                    && wordSimilarity(want.get(i) + want.get(i + 1), got.get(j)) >= 0.72
-                    && Math.abs(dp[i][j] - (2.0 * wordSimilarity(want.get(i) + want.get(i + 1), got.get(j)) + dp[i + 2][j + 1])) < 1e-6) {
-                double ms = wordSimilarity(want.get(i) + want.get(i + 1), got.get(j));
-                scores[i] = ms; scores[i + 1] = ms; i += 2; j++;
-            } else if (j + 1 < g && !want.get(i).startsWith("#") && !got.get(j).startsWith("#")
-                    && !got.get(j + 1).startsWith("#") && want.get(i).length() >= 4
-                    && wordSimilarity(want.get(i), got.get(j) + got.get(j + 1)) >= 0.72
-                    && Math.abs(dp[i][j] - (wordSimilarity(want.get(i), got.get(j) + got.get(j + 1)) + dp[i + 1][j + 2])) < 1e-6) {
-                scores[i] = wordSimilarity(want.get(i), got.get(j) + got.get(j + 1)); i++; j += 2;
-            } else if (dp[i + 1][j] >= dp[i][j + 1]) i++;
-            else j++;
+        for (int i=0,j=0; i<n && j<g;) {
+            int step = action[i][j];
+            switch (step) {
+                case 0: i++; break;
+                case 1: j++; break;
+                case 2: scores[i++]=1; j++; break;
+                case 3: scores[i++]=1; scores[i++]=1; j+=2; break;
+                case 4: scores[i++]=1; scores[i++]=1; j++; break;
+                case 5: scores[i++]=1; j+=2; break;
+                default: scores[i++]=1; j+=step-4; break;
+            }
         }
         return scores;
     }
@@ -898,63 +971,18 @@ public final class TextUtil {
         Feedback f=new Feedback();
         if(line==null||line.trim().isEmpty()) return f;
         List<String> wantRaw=new ArrayList<>();
-        List<int[]> rawRange=new ArrayList<>();
-        List<String> want=new ArrayList<>();
-        for(String raw:line.trim().split("\\s+")){
-            if(raw.isEmpty()) continue;
-            List<String> parts=normalizeWords(raw);
-            if(parts.isEmpty()) continue;
-            String display=stripDisplayPunct(raw);
-            if(display.isEmpty()) display=raw;
-            int st=want.size();
-            want.addAll(parts);
-            wantRaw.add(display);
-            rawRange.add(new int[]{st, want.size()});
-        }
-        List<String> got=normalizeWords(applyDict(heard, dict));
-        int n=want.size(),m=got.size();
-        double[][] dp=new double[n+1][m+1];
-        for(int i=n-1;i>=0;i--)for(int j=m-1;j>=0;j--){
-            double sim=wordSimilarity(want.get(i),got.get(j));
-            double take=(sim>=0.60?sim:0.0)+dp[i+1][j+1];
-            if(i+1<n && !want.get(i).startsWith("#") && !want.get(i+1).startsWith("#")
-                    && !got.get(j).startsWith("#") && got.get(j).length()>=4){
-                double ms=wordSimilarity(want.get(i)+want.get(i+1),got.get(j));
-                if(ms>=0.72) take=Math.max(take,2.0*ms+dp[i+2][j+1]);
+        List<String> keys = new ArrayList<>();
+        for (String raw : line.trim().split("\\s+")) {
+            for (String key : normalizeWords(raw)) {
+                keys.add(key);
+                wantRaw.add(stripDisplayPunct(raw));
             }
-            if(j+1<m && !want.get(i).startsWith("#") && !got.get(j).startsWith("#")
-                    && !got.get(j+1).startsWith("#") && want.get(i).length()>=4){
-                double ms=wordSimilarity(want.get(i),got.get(j)+got.get(j+1));
-                if(ms>=0.72) take=Math.max(take,ms+dp[i+1][j+2]);
-            }
-            dp[i][j]=Math.max(take,Math.max(dp[i+1][j],dp[i][j+1]));
         }
-        boolean[] hit=new boolean[n];
-        int i=0,j=0;
-        while(i<n&&j<m){
-            double sim=wordSimilarity(want.get(i),got.get(j));
-            if(sim>=0.60 && Math.abs(dp[i][j]-(sim+dp[i+1][j+1]))<1e-6){
-                hit[i]=true; i++; j++;
-            } else if(i+1<n && !want.get(i).startsWith("#") && !want.get(i+1).startsWith("#")
-                    && !got.get(j).startsWith("#") && got.get(j).length()>=4
-                    && wordSimilarity(want.get(i)+want.get(i+1),got.get(j))>=0.72
-                    && Math.abs(dp[i][j]-(2.0*wordSimilarity(want.get(i)+want.get(i+1),got.get(j))+dp[i+2][j+1]))<1e-6){
-                hit[i]=true; hit[i+1]=true; i+=2; j++;
-            } else if(j+1<m && !want.get(i).startsWith("#") && !got.get(j).startsWith("#")
-                    && !got.get(j+1).startsWith("#") && want.get(i).length()>=4
-                    && wordSimilarity(want.get(i),got.get(j)+got.get(j+1))>=0.72
-                    && Math.abs(dp[i][j]-(wordSimilarity(want.get(i),got.get(j)+got.get(j+1))+dp[i+1][j+2]))<1e-6){
-                hit[i]=true; i++; j+=2;
-            } else if(dp[i+1][j]>=dp[i][j+1]) i++;
-            else j++;
-        }
-        for(int r=0;r<wantRaw.size();r++){
-            int st=rawRange.get(r)[0], en=rawRange.get(r)[1];
-            int hits=0;
-            for(int k=st;k<en;k++) if(hit[k]) hits++;
-            if(hits*2>=en-st && hits>0) f.matchedWords.add(wantRaw.get(r));
-            else f.missedWords.add(wantRaw.get(r));
-        }
+        List<String> want = numbers(keys,wantRaw);
+        List<String> got = numbers(normalizeWords(applyDict(heard,dict)),null);
+        double[] scores = alignedWordScores(want,got);
+        for (int i=0; i<scores.length; i++)
+            (scores[i] >= .72 ? f.matchedWords : f.missedWords).add(wantRaw.get(i));
         return f;
     }
     /** gap kind after line idx: 0 sentence, 1 clause, 2 mid */

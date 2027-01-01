@@ -21,7 +21,19 @@ with sync_playwright() as playwright:
             page.goto('http://localhost/' + name + '.html')
             assert page.locator('h1').is_visible()
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), (name, width)
+            if name in ('index','privacy','terms'):
+                assert 'socialwhispercontact@gmail.com' in page.locator('body').inner_text()
             if name == 'index':
+                for url in ('https://facebook.com/SocialWhisperOfficial',
+                            'https://www.youtube.com/@SocialWhisper_Official',
+                            'https://www.instagram.com/social__whisper',
+                            'mailto:socialwhispercontact@gmail.com'):
+                    scope = 'footer nav ' if url.startswith('https:') else ''
+                    link = page.locator(f'{scope}a[href="{url}"]')
+                    assert link.is_visible(), url
+                    if scope:
+                        assert link.bounding_box()['width'] >= 48
+                        link.click(trial=True)
                 assert page.locator('img').evaluate('el=>el.naturalWidth>0')
                 page.locator('.cta').click()
                 assert page.url.endswith('#guide')

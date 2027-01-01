@@ -52,7 +52,27 @@ public class StudioTest {
         File dir = new File(args[0]);
         File first = new File(dir, "first.wav"), middle = new File(dir, "middle.wav");
         File end = new File(dir, "end.wav"), mix = new File(dir, "mix.wav");
-        byte[] quiet = signal(16000, 145, 226);
+        for (int i=0;i<100;i++)
+            check(TextUtil.match(""+i,TextUtil.hindiNumber(i)).pass, "Hindi number "+i);
+        check(TextUtil.match("२०२५","दो हजार पच्चीस").pass, "Hindi year");
+        check(TextUtil.match("2025","two thousand twenty five").pass, "English year");
+        check(TextUtil.match("year 2025 ends","year twenty twenty five ends").percent==100, "grouped year");
+        check(TextUtil.match("२०२५","दो शून्य दो पाँच").pass, "spoken digits");
+        check(!TextUtil.match("2025","twenty twenty six").pass, "wrong year");
+        check(TextUtil.match("42","forty two").pass, "tens");
+        check(!TextUtil.match("42","forty three").pass, "wrong number");
+        check(TextUtil.match("आज घर","घर आज").pass, "adjacent swap");
+        check(TextUtil.match("हम घर जाते हैं","अब हम घर जाते").pass, "offset");
+        float[] longLine = new float[45*16000];
+        int windows = 0;
+        for (int i=0;i<longLine.length;) {
+            int next = AudioUtil.asrWindowEnd(longLine,i);
+            check(next>i && next-i<=320000, "bounded ASR input");
+            i = next;
+            windows++;
+        }
+        check(windows==3, "all 45 seconds covered");
+        byte[] quiet = signal(16000, 55, 226);
         byte[] silence = new byte[32000];
         byte[] voice = signal(16000, 8000, 312);
         byte[] replacement = signal(16000, 4000, 180);
@@ -70,6 +90,11 @@ public class StudioTest {
         AudioUtil.mergeFinal(takes, mix, new int[]{0,0});
         check(Arrays.equals(AudioUtil.readPcm(mix), join(quiet,replacement,replacement)), "retake in place");
         byte[] before = Files.readAllBytes(mix.toPath());
+        try {
+            AudioUtil.mergeFinal(takes, mix, new int[]{90,90}, new java.util.concurrent.atomic.AtomicBoolean(true));
+            throw new AssertionError("ignored cancellation");
+        } catch (java.io.InterruptedIOException expected) {}
+        check(Arrays.equals(before, Files.readAllBytes(mix.toPath())), "cancel preserves export");
         expectFailure(() -> AudioUtil.mergeFinal(Arrays.asList(first,null), mix, new int[]{0}));
         expectFailure(() -> AudioUtil.mergeFinal(List.of(), mix, new int[0]));
         expectFailure(() -> AudioUtil.writeWavFromPcmFile(mix, null));

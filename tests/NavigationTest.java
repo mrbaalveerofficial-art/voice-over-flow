@@ -179,8 +179,9 @@ public class NavigationTest {
         app.onBackPressed();
         require("Hold");
         run("showFinal");
-        click("Cleanup settings");
-        click("Auto Best");
+        assertFalse(require("Enhance").isEnabled());
+        assertFalse(require("Noise Reduction").isEnabled());
+        require("Coming Soon");
         click(Lang.t("report"));
         app.onBackPressed();
         require(Lang.t("download"));
@@ -233,19 +234,74 @@ public class NavigationTest {
         require("फिर भी रखो");
         require("सुनो");
     }
-    @Test public void countdownAndStay() throws Exception {
-        studio(false);
+    @Test public void aboutLinks() throws Exception {
+        run("showAbout");
+        require("socialwhispercontact@gmail.com");
+        String[] urls = {"https://facebook.com/SocialWhisperOfficial",
+                "https://www.youtube.com/@SocialWhisper_Official",
+                "https://www.instagram.com/social__whisper"};
+        int index = 0;
+        org.robolectric.shadows.ShadowActivity shadow = org.robolectric.shadow.api.Shadow.extract(app);
+        for (String name : new String[]{"Facebook","YouTube","Instagram"}) {
+            java.util.ArrayList<View> tiles = new java.util.ArrayList<>();
+            app.findViewById(android.R.id.content).findViewsWithText(tiles, name, View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION);
+            assertFalse(name, tiles.isEmpty());
+            assertTrue(tiles.get(0).performClick());
+            android.content.Intent launch = shadow.getNextStartedActivity();
+            assertEquals(android.content.Intent.ACTION_VIEW,launch.getAction());
+            assertEquals(urls[index++],launch.getDataString());
+        }
+        run("sendSupportEmail","General","",null);
+        android.content.Intent chooser = shadow.getNextStartedActivity();
+        android.content.Intent mail = chooser.getParcelableExtra(android.content.Intent.EXTRA_INTENT);
+        assertTrue(mail.getDataString().startsWith("mailto:socialwhispercontact@gmail.com?"));
+    }
+    @Test public void onlineApproval() throws Exception {
+        android.app.Activity screen = Robolectric.buildActivity(android.app.Activity.class).setup().get();
+        android.net.ConnectivityManager cm = (android.net.ConnectivityManager)screen.getSystemService(android.content.Context.CONNECTIVITY_SERVICE);
+        org.robolectric.shadows.ShadowConnectivityManager shadow = org.robolectric.shadow.api.Shadow.extract(cm);
+        android.net.Network n = cm.getActiveNetwork();
+        assertNotNull(n);
+        android.net.NetworkCapabilities caps = org.robolectric.shadows.ShadowNetworkCapabilities.newInstance();
+        org.robolectric.shadows.ShadowNetworkCapabilities sc = org.robolectric.shadow.api.Shadow.extract(caps);
+        sc.addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        shadow.setNetworkCapabilities(n,caps);
+        int[] events = new int[3];
+        java.util.concurrent.atomic.AtomicBoolean server = new java.util.concurrent.atomic.AtomicBoolean();
+        OnlineAccess gate = new OnlineAccess(screen, new OnlineAccess.Listener() {
+            public void approved() { events[0]++; }
+            public void interrupted() { events[1]++; }
+            public void announceError() { events[2]++; }
+        }, network -> server.get());
+        gate.start();
+        assertFalse(gate.allowed());
+        assertTrue(gate.errorVisible());
+        assertEquals(1,events[2]);
+        sc.addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+        assertFalse(gate.allowed());
+        for (int i=0;i<100 && !gate.errorVisible();i++) {
+            Thread.sleep(10);
+            org.robolectric.shadows.ShadowLooper.getShadowMainLooper().idle();
+        }
+        assertTrue(gate.errorVisible());
+        gate.stop();
+        server.set(true);
+        gate.start();
+        for (int i=0;i<100 && !gate.allowed();i++) {
+            Thread.sleep(10);
+            org.robolectric.shadows.ShadowLooper.getShadowMainLooper().idle();
+        }
+        assertTrue(gate.allowed());
+        assertEquals(1,events[0]);
+        sc.removeCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+        assertFalse(gate.allowed());
+        assertEquals(1,events[1]);
+        gate.stop();
+    }
+    @Test public void untimedAndStay() throws Exception {
         ((android.content.SharedPreferences)get("prefs")).edit().putBoolean("countdown",true).commit();
-        View mic = (View)get("micButton");
-        assertTrue(mic.performClick());
-        assertNotNull(get("countdownRunnable"));
-        app.onBackPressed();
-        assertNull(get("countdownRunnable"));
-        assertFalse((boolean)get("recording"));
-        assertTrue(mic.performClick());
-        run("showHome");
-        assertNull(get("countdownRunnable"));
-        run("showStudio");
+        studio(false);
+        assertNull(find(app.findViewById(android.R.id.content),"words/min"));
         for (int i=0;i<2;i++) {
             app.onBackPressed();
             android.app.AlertDialog dialog = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog();

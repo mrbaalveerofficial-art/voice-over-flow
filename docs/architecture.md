@@ -6,11 +6,11 @@ Studio stores separate 16 kHz mono PCM WAV takes. The line index determines the 
 
 The phone checks a copy of a take using Whisper. TextUtil aligns normalized words, including split and joined forms. A majority requires strictly more than half the expected words. A failed check permits review. Missing audio needs a retake. Android voice reading is on by default and can be switched off. Hindi guidance requires Hindi TTS data on the phone.
 
-AudioUtil streams the raw takes with selected pauses into a temporary WAV and replaces the raw track after a complete write. Dsp analyzes the whole track, reduces noise, trims pauses and balances levels. A result under 60% of the joined duration triggers raw fallback. Cancellation, limited heap space and processing errors can also yield a raw track. A failed save never indicates success.
+AudioUtil streams unchanged takes with punctuation spacing into a temporary WAV and replaces the export after a complete write. Enhance and Noise Reduction are disabled.
 
 ## Account and network boundaries
 
-The Android session selects account-specific preferences and files. Owner Control checks the Google owner profile and a local PIN. The Worker separately verifies Google identity for privileged API requests. The PIN stays on the device. Script lock requires server approval. The installation signature checks request consistency and freshness. It is not proof of Google identity.
+The Android session selects account-specific preferences and files. Owner Control checks the Google owner profile and a local PIN. The Worker separately verifies Google identity for privileged API requests. The PIN stays on the device. Every foreground session requires a validated network and a successful Worker health probe. Changes of network require fresh approval. Script lock separately requires server approval. The installation signature checks request consistency and freshness. It is not proof of Google identity.
 
 The public website includes a bilingual recording guide, Help Center and OAuth callback. The Worker handles lock checks, sign-in, feedback, role permissions and published updates. A version number or URL alone cannot publish an update. Live Chat remains a future feature.
 

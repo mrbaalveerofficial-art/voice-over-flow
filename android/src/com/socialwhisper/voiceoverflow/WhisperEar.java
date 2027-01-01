@@ -77,7 +77,10 @@ public final class WhisperEar {
     private static native void nativeFree(long handle);
 
     /** Abort any in-flight native whisper_full() call immediately. */
+    private static final java.util.concurrent.atomic.AtomicLong cancellations =
+            new java.util.concurrent.atomic.AtomicLong();
     public static void cancelActive() {
+        cancellations.incrementAndGet();
         if (libLoaded) {
             try { nativeCancel(); } catch (Throwable ignored) {}
         }
@@ -455,6 +458,7 @@ public final class WhisperEar {
     public static String transcribeBest(File wav, String expectedLine,
                                         java.util.Map<String, java.util.List<String>> dict,
                                         int maxMs) {
+        long request = cancellations.get();
         String baseLang = TextUtil.whisperLanguage(expectedLine);
         String firstLang;
         String altLang;
@@ -462,12 +466,13 @@ public final class WhisperEar {
             firstLang = baseLang;
             altLang = "hi";
         } else {
-            firstLang = "ur".equals(remoteHindiMode) ? "ur" : "hi";
-            altLang = "ur".equals(firstLang) ? "hi" : "ur";
+            firstLang = "hi";
+            altLang = expectedLine.matches("(?s).*[a-zA-Z0-9०-९].*") ? "en" : "ur";
         }
         long t0 = System.currentTimeMillis();
-        int primaryBudget = maxMs >= 4000 ? maxMs - 1500 : maxMs;
+        int primaryBudget = maxMs >= 8000 ? maxMs * 2 / 3 : maxMs;
         String firstText = transcribeWithLang(wav, firstLang, primaryBudget);
+        if (request != cancellations.get()) return null;
         if (firstText != null && !firstText.isEmpty()) {
             TextUtil.Match firstMatch = TextUtil.matchDict(expectedLine, firstText, dict);
             if (firstMatch.pass) return firstText;
@@ -519,21 +524,30 @@ public final class WhisperEar {
                 lastTakePath = wav.getAbsolutePath();
                 int threads = Math.max(2, Math.min(8,
                         Runtime.getRuntime().availableProcessors()));
-                // Cap ASR audio at 20 s for snappy line checks.
-                if (f.length > 16000 * 20) {
-                    float[] capped = new float[16000 * 20];
-                    System.arraycopy(f, 0, capped, 0, capped.length);
-                    f = capped;
-                    lastSamples = f.length;
-                    lastDurationSec = f.length / 16000.0;
+                int budgetMs = Math.max(800, maxMs);
+                long request = cancellations.get();
+                StringBuilder transcript = new StringBuilder();
+                for (int start = 0; start < f.length;) {
+                    if (request != cancellations.get()) return null;
+                    int remaining = budgetMs - (int)(System.currentTimeMillis() - t0);
+                    if (remaining < 400) return null; // never score a truncated first window
+                    int end = AudioUtil.asrWindowEnd(f, start);
+                    float[] chunk = start == 0 && end == f.length
+                            ? f : java.util.Arrays.copyOfRange(f, start, end);
+                    String part;
+                    try {
+                        part = nativeTranscribeFast(ctx, chunk, threads, safeLang, remaining);
+                    } catch (UnsatisfiedLinkError olderLibrary) {
+                        part = nativeTranscribe(ctx, chunk, threads, safeLang);
+                    }
+                    if (request != cancellations.get()) return null;
+                    if (part != null && !part.trim().isEmpty()) {
+                        if (transcript.length() > 0) transcript.append(' ');
+                        transcript.append(part.trim());
+                    }
+                    start = end;
                 }
-                int budgetMs = Math.max(800, Math.min(6200, maxMs));
-                String text;
-                try {
-                    text = nativeTranscribeFast(ctx, f, threads, safeLang, budgetMs);
-                } catch (UnsatisfiedLinkError olderLibrary) {
-                    text = nativeTranscribe(ctx, f, threads, safeLang);
-                }
+                String text = transcript.toString();
                 long ms = System.currentTimeMillis() - t0;
                 lastElapsedMs = ms;
                 lastTranscript = text == null ? "" : text.trim();
