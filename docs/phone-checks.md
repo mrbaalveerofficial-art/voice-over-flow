@@ -15,3 +15,6 @@ Use a private build with the matching Whisper libraries and model, a test Worker
 | Background while recording, interrupt checking, then simulate low storage | No background capture, false success or loss of the prior accepted replacement target. Check recovery messages and retry. |
 | Long session with breaths, pauses and room noise | Compare raw previews with the whole-track export. Check intelligibility, spacing, levels, cancellation, retry and raw fallback. Download and share the WAV, then play it in a separate app. |
 | Help Center offline and online | Failed feedback retains the draft. Successful feedback shows a ticket. Verify the public email and coming-soon chat label. |
+| Hear transition in both modes | Listen around two adjacent takes, then stop and start again. Neither take changes. Check short takes, a long take and Bluetooth output. Compare with the finished join. |
+| Undo in Full Script | Delete the only take and restore it. Replace the middle of three takes, append another, then undo. Check the original order and audio. |
+| Back, gesture navigation and system font size | Exercise the tutorial, language picker, sign-in, countdown, repeated Stay, settings and Help Center at default and large text. Confirm the mic remains next to Listen and Cancel is separate. |

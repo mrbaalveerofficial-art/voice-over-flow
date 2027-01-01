@@ -31,6 +31,8 @@ ready to put on your video.
 - **Line-by-line recording** — script auto-splits into speakable lines; user chooses line length (short / normal / long / custom), or picks line boundaries by hand.
 - **On-device voice checking** — bundled Whisper (whisper.cpp, ggml-base) hears every take offline; majority of words matching = correct, with heard text + match % shown after every take.
 - **Inline Preview / Next line / Retake** after every take, pass or fail, mic always visible — re-record instantly, no popups.
+- **Hear transition** plays up to three seconds on each side of a raw take boundary in Studio and Full Script.
+- **Undo** restores the last deleted or replaced numbered take at its original position during the active Full Script session.
 - **Processing Cancel** that preserves the recorded take.
 - **Final-stage cleaning only** — takes stay raw; noise reduction + long dead-air cut run once at the end, with a guardrail that falls back to the raw recording if processed audio ever comes out too short. Full voice first.
 - **Instant mic start** — capture begins the moment the mic is pressed; hold or tap; no vibration anywhere.

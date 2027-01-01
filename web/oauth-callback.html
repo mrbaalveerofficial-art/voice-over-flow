@@ -48,6 +48,7 @@ p{max-width:520px;margin:12px auto;line-height:1.6;color:#c7d2fe}
     openBtn.setAttribute('href', 'com.socialwhisper.voiceoverflow://oauth2redirect?' + params.toString());
   } else {
     openBtn.style.display = 'none';
+    document.querySelector(".small").hidden = true;
   }
 
   if (error && !code) {
@@ -84,6 +85,7 @@ p{max-width:520px;margin:12px auto;line-height:1.6;color:#c7d2fe}
       if (code) msgEl.textContent = 'Return to the app to finish signing in. साइन-इन पूरा करने के लिए ऐप में वापस जाओ।';
     }).catch(function () {
       clearTimeout(timer);
+      if (error && !code) return;
       if (attempt < 1) {
         setTimeout(function () { postResult(attempt + 1); }, 800);
       } else {

@@ -356,7 +356,7 @@ public final class AudioUtil {
                 byte[] buf = new byte[8192];
                 long idx = 0;
                 int carryLen = 0;
-                while (rem > 0) {
+                while (rem > 0 && !Thread.currentThread().isInterrupted()) {
                     int r = raf.read(buf, carryLen, (int) Math.min(buf.length - carryLen, rem));
                     if (r <= 0) break;
                     rem -= r;
