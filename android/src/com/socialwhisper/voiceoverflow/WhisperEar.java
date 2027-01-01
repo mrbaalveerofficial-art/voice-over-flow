@@ -27,8 +27,8 @@ import java.util.Locale;
  *  - Model files are verified by exact size AND SHA-256 before load;
  *    a load failure (native handle 0) is a clear Hindi stage error,
  *    never silent.
- *  - v28 (Bilal's order): the stronger ggml-small-q5_1 model
- *    (~190 MB) is BUNDLED inside the APK as an asset; no first-use
+ *  - v28 (Bilal's order): the ggml-base-q5_1 model
+ *    (~57 MB) is BUNDLED inside the APK as an asset; no first-use
  *    download. It is copied from assets to filesDir with progress %,
  *    size+SHA-256 verified, then loaded. The download code remains
  *    only as repair if the bundled copy is corrupt.
@@ -457,8 +457,9 @@ public final class WhisperEar {
      *  and budget remains, try the alternate language once and return whichever matches better. */
     public static String transcribeBest(File wav, String expectedLine,
                                         java.util.Map<String, java.util.List<String>> dict,
-                                        int maxMs) {
+                                        int maxMs, java.util.concurrent.atomic.AtomicBoolean cancelled) {
         long request = cancellations.get();
+        if (cancelled.get()) return null;
         String baseLang = TextUtil.whisperLanguage(expectedLine);
         String firstLang;
         String altLang;
@@ -469,16 +470,16 @@ public final class WhisperEar {
             firstLang = "hi";
             altLang = expectedLine.matches("(?s).*[a-zA-Z0-9०-९].*") ? "en" : "ur";
         }
-        long t0 = System.currentTimeMillis();
+        long t0 = android.os.SystemClock.elapsedRealtime();
         int primaryBudget = maxMs >= 8000 ? maxMs * 2 / 3 : maxMs;
-        String firstText = transcribeWithLang(wav, firstLang, primaryBudget);
+        String firstText = transcribeWithLang(wav, firstLang, primaryBudget, request);
         if (request != cancellations.get()) return null;
         if (firstText != null && !firstText.isEmpty()) {
             TextUtil.Match firstMatch = TextUtil.matchDict(expectedLine, firstText, dict);
             if (firstMatch.pass) return firstText;
-            long rem = maxMs - (System.currentTimeMillis() - t0);
+            long rem = maxMs - (android.os.SystemClock.elapsedRealtime() - t0);
             if (rem < 1100) return firstText;
-            String altText = transcribeWithLang(wav, altLang, (int) rem);
+            String altText = transcribeWithLang(wav, altLang, (int) rem, request);
             if (altText == null || altText.isEmpty()) {
                 lastTranscript = firstText;
                 lastLanguage = firstLang;
@@ -493,15 +494,20 @@ public final class WhisperEar {
             lastLanguage = firstLang;
             return firstText;
         }
-        long rem = maxMs - (System.currentTimeMillis() - t0);
+        long rem = maxMs - (android.os.SystemClock.elapsedRealtime() - t0);
         if (rem >= 900) {
-            return transcribeWithLang(wav, altLang, (int) rem);
+            return transcribeWithLang(wav, altLang, (int) rem, request);
         }
         return firstText;
     }
 
     public static String transcribeWithLang(File wav, String lang, int maxMs) {
+        return transcribeWithLang(wav, lang, maxMs, cancellations.get());
+    }
+    private static String transcribeWithLang(File wav, String lang, int maxMs, long request) {
+        long t0 = android.os.SystemClock.elapsedRealtime();
         synchronized (LOCK) {
+            if (request != cancellations.get() || android.os.SystemClock.elapsedRealtime()-t0 >= maxMs) return null;
             if (ctx == 0) {
                 lastDiag = "not run: model not ready (" + error + ")";
                 return null;
@@ -511,7 +517,6 @@ public final class WhisperEar {
                 return null;
             }
             try {
-                long t0 = System.currentTimeMillis();
                 byte[] pcm16k = AudioUtil.readPcm16kMono(wav);
                 byte[] asr = AudioUtil.prepareForAsr(pcm16k);
                 float[] f = AudioUtil.pcm16ToFloat(asr);
@@ -524,12 +529,11 @@ public final class WhisperEar {
                 lastTakePath = wav.getAbsolutePath();
                 int threads = Math.max(2, Math.min(8,
                         Runtime.getRuntime().availableProcessors()));
-                int budgetMs = Math.max(800, maxMs);
-                long request = cancellations.get();
+                int budgetMs = maxMs;
                 StringBuilder transcript = new StringBuilder();
                 for (int start = 0; start < f.length;) {
                     if (request != cancellations.get()) return null;
-                    int remaining = budgetMs - (int)(System.currentTimeMillis() - t0);
+                    int remaining = budgetMs - (int)(android.os.SystemClock.elapsedRealtime() - t0);
                     if (remaining < 400) return null; // never score a truncated first window
                     int end = AudioUtil.asrWindowEnd(f, start);
                     float[] chunk = start == 0 && end == f.length
@@ -548,7 +552,7 @@ public final class WhisperEar {
                     start = end;
                 }
                 String text = transcript.toString();
-                long ms = System.currentTimeMillis() - t0;
+                long ms = android.os.SystemClock.elapsedRealtime() - t0;
                 lastElapsedMs = ms;
                 lastTranscript = text == null ? "" : text.trim();
                 lastDiag = String.format(Locale.US,

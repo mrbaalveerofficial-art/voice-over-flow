@@ -122,7 +122,64 @@ public final class TextUtil {
                     + "|\\(\\s*(music|silence|blank_audio|applause|laughter|noise|sound|inaudible|संगीत|मौन|शोर)\\s*\\)"
                     + "|[♪♫]+)");
 
+    // Letter names are ambiguous in ordinary speech (बी, see, why, you).
+    // Only interpret names for letters actually requested in the script.
+    private static final String[] LETTER_NAMES = {
+        "ए ऐ ay", "बी bee be", "सी see sea", "डी dee", "ई ee", "एफ़ एफ ef eff",
+        "जी gee", "एच एच् aitch", "आई आइ eye", "जे jay", "के kay", "एल el ell",
+        "एम em", "एन en", "ओ oh", "पी pee", "क्यू क्यु cue queue", "आर ar are",
+        "एस es ess", "टी tee tea", "यू यूं you", "वी vee", "डब्ल्यू डब्लू डबल्यू",
+        "एक्स ex", "वाई वाइ why", "जेड ज़ेड ज़ी जेड् zed zee"
+    };
+    private static final String HINDI_LETTERS = "अआइईउऊऋएऐओऔकखगघङचछजझञटठडढणतथदधनपफबभमयरलवशषसह";
+    private static final String[] HINDI_NAMES = ("a aa i ee u oo ri e ai o au ka kha ga gha nga cha chha ja jha nya "
+            + "ta tha da dha na ta tha da dha na pa pha ba bha ma ya ra la va sha sha sa ha").split(" ");
+    private static final java.util.regex.Pattern TOKEN = java.util.regex.Pattern.compile("[A-Za-z]+|[ऀ-ॣ]+");
+    private static final java.util.regex.Pattern INITIALS = java.util.regex.Pattern.compile(
+            "[A-Za-z]|[B-DF-HJ-NP-TV-Z]{2,5}|AI|IT|US|USA|UK|TV|PC|API|GDP|CPU|GPU|USB|OTP|SMS|PDF|BBC|ABC|XYZ|IPL|UPI|GPS|ID|DNA|BJP|IAS|CBSE|IIT|LED|CD|DVD|HD|SD|FAQ");
+    private static Map<String,String> letterNames(String line) {
+        Map<String,String> names = new HashMap<>();
+        if (line == null) return names;
+        java.util.regex.Matcher tokens = TOKEN.matcher(line);
+        StringBuilder group = new StringBuilder();
+        while (tokens.find()) {
+            String word = tokens.group();
+            if (word.length() == 1 && HINDI_LETTERS.indexOf(word.charAt(0)) >= 0) {
+                String key = "#L" + word;
+                names.put(word, key);
+                String sound = HINDI_NAMES[HINDI_LETTERS.indexOf(word.charAt(0))];
+                names.putIfAbsent(sound, key);
+                if (word.charAt(0) >= 'क') names.putIfAbsent(word + "ा",key);
+                group.setLength(0);
+            } else if (INITIALS.matcher(word).matches()) {
+                if (word.length() > 1) group.setLength(0);
+                for (char letter : word.toLowerCase(java.util.Locale.ROOT).toCharArray()) {
+                    String key = "#L" + letter;
+                    names.put(""+letter,key);
+                    for (String alias : LETTER_NAMES[letter-'a'].split(" "))
+                        names.putIfAbsent(alias.replace("़",""),key);
+                    if (group.length() < 26) group.append(letter);
+                }
+                if (group.length() > 1) {
+                    StringBuilder expanded = new StringBuilder();
+                    StringBuilder spoken = new StringBuilder();
+                    for (int i=0;i<group.length();i++) {
+                        char letter = group.charAt(i);
+                        expanded.append("#L").append(letter).append(' ');
+                        String aliases = LETTER_NAMES[letter-'a'];
+                        spoken.append(aliases.substring(0,aliases.indexOf(' ')));
+                    }
+                    names.put(group.toString(),expanded.toString().trim());
+                    names.put(spoken.toString().replace("़",""),expanded.toString().trim());
+                }
+            } else group.setLength(0);
+        }
+        return names;
+    }
     public static List<String> normalizeWords(String s) {
+        return normalizeWords(s, java.util.Collections.emptyMap());
+    }
+    private static List<String> normalizeWords(String s, Map<String,String> letters) {
         List<String> out = new ArrayList<>();
         if (s == null) return out;
         String cleaned = NOISE_TAGS.matcher(s).replaceAll(" ")
@@ -142,7 +199,9 @@ public final class TextUtil {
         if (trimmed.isEmpty()) return out;
         for (String w : trimmed.split("\\s+")) {
             if (w.isEmpty()) continue;
-            out.add(HindiNumbers.KEYS.getOrDefault(w, canonical(w)));
+            String letter = letters.get(w);
+            if (letter != null) java.util.Collections.addAll(out,letter.split(" "));
+            else out.add(HindiNumbers.KEYS.getOrDefault(w, canonical(w)));
         }
         return out;
     }
@@ -160,7 +219,7 @@ public final class TextUtil {
         }
     }
     private static long numberAt(List<String> keys, int index) {
-        if (index >= keys.size() || !keys.get(index).startsWith("#")) return -1;
+        if (index >= keys.size() || !keys.get(index).startsWith("#") || keys.get(index).startsWith("#L")) return -1;
         try { return Long.parseLong(keys.get(index).substring(1)); }
         catch (NumberFormatException invalid) { return -1; }
     }
@@ -248,6 +307,11 @@ public final class TextUtil {
         }
         switch (raw) {
             case "x": return "eks";
+            case "hello": case "helo": case "hailo": return "helo";
+            case "youtube": case "yutyub": case "yootyoob": return "yutyub";
+            case "today": case "tude": case "tuday": return "tude";
+            case "love": case "lav": return "lav";
+            case "we": case "wi": return "wi";
             case "alien": return "eliyan";
             case "species": return "spisij";
             case "oggy": case "ogi": case "oji": return "ogi";
@@ -788,9 +852,10 @@ public final class TextUtil {
 
     /** Count normalized script words once, including recognized split and joined words. */
     public static Match match(String line, String heard) {
+        return matchDict(line, heard, null);
+    }
+    private static Match score(List<String> want,List<String> got) {
         Match m = new Match();
-        List<String> want = numbers(normalizeWords(line),null);
-        List<String> got = numbers(normalizeWords(heard),null);
         m.total = want.size();
         if (m.total == 0 || got.isEmpty()) { m.pass = false; return m; }
         double[] scores = alignedWordScores(want, got);
@@ -824,10 +889,10 @@ public final class TextUtil {
         public List<String> matchedWords=new ArrayList<>();
         public List<String> missedWords=new ArrayList<>();
     }
-    private static String applyDict(String heard, Map<String,List<String>> dict){
-        if(heard==null||heard.trim().isEmpty()) return heard==null?"":heard;
+    private static List<String> applyDict(List<String> got, Map<String,List<String>> dict){
+        if(got.isEmpty()) return got;
         Map<String,List<String>> rAliases = remoteAliases;
-        if((dict==null||dict.isEmpty()) && (rAliases==null||rAliases.isEmpty())) return heard;
+        if((dict==null||dict.isEmpty()) && (rAliases==null||rAliases.isEmpty())) return got;
         Map<String,List<String>> merged = new java.util.HashMap<>();
         if(rAliases!=null && !rAliases.isEmpty()) merged.putAll(rAliases);
         if(dict!=null && !dict.isEmpty()) {
@@ -843,8 +908,7 @@ public final class TextUtil {
             }
         }
         dict = merged;
-        List<String> got=normalizeWords(heard);
-        if(got.isEmpty()) return heard;
+
         List<String[]> patterns=new ArrayList<>();
         List<String> targets=new ArrayList<>();
         for(Map.Entry<String,List<String>> e:dict.entrySet()){
@@ -864,7 +928,7 @@ public final class TextUtil {
         for(int i=0;i<order.length;i++) order[i]=i;
         java.util.Arrays.sort(order,(a,b)->Integer.compare(patterns.get(b).length,patterns.get(a).length));
 
-        StringBuilder sb=new StringBuilder();
+        List<String> result = new ArrayList<>();
         for(int i=0;i<got.size();){
             String matchedTarget=null; int matchedLen=0;
             for(int oi:order){
@@ -877,20 +941,20 @@ public final class TextUtil {
                 if(ok){ matchedTarget=targets.get(oi); matchedLen=pat.length; break; }
             }
             if(matchedTarget!=null){
-                if(sb.length()>0) sb.append(' ');
-                sb.append(matchedTarget);
+                java.util.Collections.addAll(result,matchedTarget.split(" "));
                 i+=matchedLen;
             }else{
-                if(sb.length()>0) sb.append(' ');
-                sb.append(got.get(i));
+                result.add(got.get(i));
                 i++;
             }
         }
-        return sb.toString();
+        return result;
     }
     /** dict: word -> heardAs list. Supports multi-word phrases via longest-match n-gram replacement. */
     public static Match matchDict(String line,String heard,Map<String,List<String>> dict){
-        return match(line, applyDict(heard, dict));
+        Map<String,String> letters = letterNames(line);
+        return score(numbers(normalizeWords(line,letters),null),
+                numbers(applyDict(normalizeWords(heard,letters),dict),null));
     }
     /** Compare real transcripts instead of stitching two failed readings into a pass. */
     public static Match matchCombined(String line, String heardA, String heardB,
@@ -970,16 +1034,17 @@ public final class TextUtil {
     public static Feedback feedback(String line,String heard,Map<String,List<String>> dict){
         Feedback f=new Feedback();
         if(line==null||line.trim().isEmpty()) return f;
+        Map<String,String> letters = letterNames(line);
         List<String> wantRaw=new ArrayList<>();
         List<String> keys = new ArrayList<>();
         for (String raw : line.trim().split("\\s+")) {
-            for (String key : normalizeWords(raw)) {
+            for (String key : normalizeWords(raw,letters)) {
                 keys.add(key);
                 wantRaw.add(stripDisplayPunct(raw));
             }
         }
         List<String> want = numbers(keys,wantRaw);
-        List<String> got = numbers(normalizeWords(applyDict(heard,dict)),null);
+        List<String> got = numbers(applyDict(normalizeWords(heard,letters),dict),null);
         double[] scores = alignedWordScores(want,got);
         for (int i=0; i<scores.length; i++)
             (scores[i] >= .72 ? f.matchedWords : f.missedWords).add(wantRaw.get(i));

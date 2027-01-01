@@ -31,6 +31,30 @@ public class StudioTest {
     interface RunnableIO { void run() throws IOException; }
 
     public static void main(String[] args) throws Exception {
+        String names = "ए बी सी डी ई एफ जी एच आई जे के एल एम एन ओ पी क्यू आर एस टी यू वी डब्ल्यू एक्स वाई जेड";
+        for (int i=0;i<26;i++) {
+            String letter = Character.toString((char)('A'+i));
+            check(TextUtil.match(letter,names.split(" ")[i]).pass,"Hindi name of "+letter);
+            check(!TextUtil.match(letter,names.split(" ")[(i+1)%26]).pass,"incorrect letter "+letter);
+        }
+        check(TextUtil.match("A B C D","एबीसीडी").percent==100,"joined Hindi letter names");
+        check(TextUtil.match("AI","एआई").percent==100,"spoken acronym");
+        check(TextUtil.match("क ख ग","का खा गा").percent==100,"spoken consonants");
+        check(TextUtil.match("अ आ इ ई उ ऊ ए ऐ ओ औ","a aa i ee u oo e ai o au").percent==100,"vowel names");
+        check(TextUtil.match("hello","हैलो").pass,"hello Hindi spelling");
+        check(TextUtil.match("YouTube पर वीडियो","यूट्यूब पर वीडियो").percent==100,"mixed language words");
+        check(TextUtil.match("A B C","ए बी सी").percent==100,"letter sequence");
+        check(TextUtil.match("A B C","ABC").percent==100,"joined letters");
+        check(TextUtil.match("AI और TV","ए आई और टी वी").percent==100,"mixed initials");
+        check(TextUtil.match("क ख ग घ","ka kha ga gha").percent==100,"Hindi consonants");
+        check(!TextUtil.match("क","ख").pass,"aspiration");
+        check(!TextUtil.match("अ","आ").pass,"vowel length");
+        check(TextUtil.match("आज हम बाजार जाएंगे","आज हम बाज़ार जाएँगे").percent==100,"Hindi variants");
+        check(TextUtil.match("the video is ready now","well the video is ready").pass,"extra lead in");
+        check(!TextUtil.match("record this video","clouds drift slowly").pass,"unrelated English");
+        check(TextUtil.match("हम घर जाते हैं","हम घर जाते").pass,"missing end");
+        check(!TextUtil.match("यह पानी है","खाना तैयार हुआ").pass,"unrelated Hindi");
+        check(TextUtil.matchDict("बीस रुपये", "20 रुपये", java.util.Collections.singletonMap("foo",Arrays.asList("bar"))).percent==100,"dictionary keeps number keys");
         check(TextUtil.match("आज हम घर चले गए", "आज हम घर").pass, "three of five");
         check(!TextUtil.match("आज हम घर चले", "घर चले").pass, "half with ending");
         check(!TextUtil.match("आज हम घर चले", "आज हम").pass, "half at start");
@@ -130,6 +154,22 @@ public class StudioTest {
         report = Dsp.enhanceJoined(mix, new Dsp.Options(), null);
         check(report.rawTotalSec == 40 && report.finalSec >= 39.8, "40-take duration");
         System.out.println("40-take test: " + report.rawTotalSec + "s -> " + report.finalSec + "s");
+        // Measure real audio preparation and alignment with supplied transcripts, excluding ASR.
+        byte[] fourSeconds = signal(64000,70,190);
+        long[] times = new long[100];
+        File bench = new File(dir,"timing.wav");
+        for(int i=-10;i<times.length;i++){
+            long start = System.nanoTime();
+            AudioUtil.writeWav(bench,fourSeconds);
+            AudioUtil.Stats stats = AudioUtil.analyseFile(bench);
+            float[] input = AudioUtil.pcm16ToFloat(AudioUtil.prepareForAsr(AudioUtil.readPcm16kMono(bench)));
+            TextUtil.Match match = TextUtil.match("आज हम AI से 25 वीडियो बनाएंगे", "आज हम ए आई से पच्चीस वीडियो बनाएंगे");
+            long elapsed = System.nanoTime()-start;
+            if (stats.silent || input.length<64000 || !match.pass) throw new AssertionError("benchmark setup");
+            if(i>=0) times[i]=elapsed;
+        }
+        Arrays.sort(times);
+        System.out.printf(java.util.Locale.ROOT,"4s WAV + levels + ASR preparation + supplied transcript match (no inference), 100 runs p50 %.2f ms, p95 %.2f ms, max %.2f ms%n",times[49]/1e6,times[94]/1e6,times[99]/1e6);
         System.out.println("Studio checks passed: " + checks);
     }
 }

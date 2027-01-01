@@ -234,7 +234,8 @@ public class MainActivity extends Activity {
         clearFullUndo();
         saveSessionState();
         if (replaced != null && !fullTakes.contains(replaced)) replaced.delete();
-        refreshInPlace(this::showStudio);
+        if (reviewingNumberedFinal) mergeAndShowFinal();
+        else refreshInPlace(this::showStudio);
         speakEssential(L("Take " + number + " restored.", "टेक " + number + " वापस आ गया।"));
     }
     private boolean numberedSession;
@@ -283,12 +284,14 @@ public class MainActivity extends Activity {
     private boolean[] firstTry = new boolean[0];
     private int current = 0;
     private boolean retakeMode = false;
+    private boolean reviewingNumberedFinal;
+    private String replacementNote;
     private boolean practiceMode = false;
     private String lastHeard = "";
     private volatile int lastMatchPct = -1; // v25 judge score (server or phone)
     private volatile String lastScoreSource = "";
     private TextUtil.Feedback lastFeedback = null;
-    // v16 verdict guarantee: every take ends PASS / FAIL / RESCUE within 20s
+    // One verdict per take. Reserve 150 ms for the review screen before the 3 s target.
     private volatile int takeSeq = 0;
     private volatile int verdictSeq = 0;
     private volatile String lastVerdict = "";
@@ -299,7 +302,16 @@ public class MainActivity extends Activity {
     private File pendingTakeFile = null;
     private int pendingTakeLine = -1;
     private Runnable verdictWatchdog = null;
-    private static final long CHECK_HARD_LOCK_MS = 45000L;
+    private static final long CHECK_HARD_LOCK_MS = 2850L;
+    private LineCheck runningCheck;
+    private static long checkClock() { return android.os.SystemClock.elapsedRealtime(); }
+    private void stopCheckWorkers() {
+        if (runningCheck == null) return;
+        runningCheck.cancelled.set(true);
+        runningCheck.local.close();
+        WhisperEar.cancelActive();
+        runningCheck = null;
+    }
     private volatile long checkStartedAt = 0;
     private volatile long lastCheckElapsedMs = 0;
 
@@ -334,7 +346,6 @@ public class MainActivity extends Activity {
     private volatile boolean calibrationCancel = false;
     private Runnable pendingMicAction = null;
     private Thread.UncaughtExceptionHandler prevCrashHandler = null;
-    private volatile java.util.concurrent.atomic.AtomicBoolean activeCheckCancel = null;
     private TextView studioStatus;
     private LinearLayout micButton;
     private Button cancelButton, micCalibButton;
@@ -588,10 +599,10 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        stopCheckWorkers();
         oauthPolling = false;
         calibrationCancel = true;
-        if (activeCheckCancel != null) activeCheckCancel.set(true);
-        WhisperEar.cancelActive();
+
         verdictWatchdog = null;
         if (oauthPollThread != null) {
             try { oauthPollThread.interrupt(); } catch (Exception ignored) {}
@@ -602,11 +613,14 @@ public class MainActivity extends Activity {
             prevCrashHandler = null;
         }
         if (micPulse != null) { micPulse.cancel(); micPulse = null; }
-        stopRecordingQuietly();
+        // A pending save owns the recorder and temporary files until WAV commit.
+        if (!savingTake) {
+            stopRecordingQuietly();
+            closeRecordStream();
+            if (recordTempFile != null) { recordTempFile.delete(); recordTempFile = null; }
+            if (mediaTempFile != null) { mediaTempFile.delete(); mediaTempFile = null; }
+        }
         stopDiagLive();
-        closeRecordStream();
-        if (recordTempFile != null) { recordTempFile.delete(); recordTempFile = null; }
-        if (mediaTempFile != null) { mediaTempFile.delete(); mediaTempFile = null; }
         stopPlayer();
         releaseSfxPlayer();
         if (sfxPool != null) {
@@ -633,7 +647,7 @@ public class MainActivity extends Activity {
         stopDiagLive();
         stopPlayer();
         if (micPulse != null) { micPulse.cancel(); micPulse = null; }
-        if (!recording && !checking) {
+        if (!recording && !checking && !savingTake) {
             if (recognizer != null) {
                 try { recognizer.destroy(); } catch (Exception ignored) {}
                 recognizer = null;
@@ -680,11 +694,11 @@ public class MainActivity extends Activity {
         configFetched = false;
         calibrationCancel = true;
         holdLocked = false;
+        stopCheckWorkers();
         takeSeq++;
         verdictSeq = takeSeq;
         if (verdictWatchdog != null) { ui.removeCallbacks(verdictWatchdog); verdictWatchdog = null; }
-        if (activeCheckCancel != null) activeCheckCancel.set(true);
-        WhisperEar.cancelActive();
+
 
         ShareProvider.clearSharedFiles();
         pendingDownloadFile = null;
@@ -717,6 +731,7 @@ public class MainActivity extends Activity {
         clearBitmapCache();
         script = ""; lines = new ArrayList<>(); takes = new File[0];
         failCounts = new int[0]; firstTry = new boolean[0]; current = 0;
+        reviewingNumberedFinal = false; replacementNote = null;
         retakeMode = false; practiceMode = false;
         lockedTakes = new boolean[0]; undoTakeBackup = null; undoTakeIndex = -1;
         guidanceSpoken.clear(); heardAlternatives.clear(); recognizedSegments.clear();
@@ -3658,6 +3673,8 @@ public class MainActivity extends Activity {
 
     // ---------------- home + drawer ----------------
     private void showHome() {
+        reviewingNumberedFinal = false;
+        replacementNote = null;
         if (practiceMode) {
             practiceMode = false;
             lines = new ArrayList<>();
@@ -4772,12 +4789,12 @@ public class MainActivity extends Activity {
             return;
         }
         numberedSession = fullScriptMode() && (customLines == null || customLines.isEmpty());
-        undoTakeBackup = null;
-        undoTakeIndex = -1;
         script = s;
         sessionStartedAt = System.currentTimeMillis();
         lines = newLines;
         lockedTakes = new boolean[lines.size()];
+        reviewingNumberedFinal = false; replacementNote = null;
+        undoTakeBackup = null; undoTakeIndex = -1;
         takes = new File[lines.size()];
         failCounts = new int[lines.size()];
         firstTry = new boolean[lines.size()];
@@ -5669,14 +5686,7 @@ public class MainActivity extends Activity {
                     return;
                 }
                 stopPlayer();
-                inlineVerdict = null;
-                inlineMsg = "";
-                if (pendingTakeFile != null && pendingTakeFile.exists()
-                        && pendingTakeLine == lineNoI
-                        && lineNoI >= 0 && lineNoI < takes.length)
-                    takes[lineNoI] = pendingTakeFile;
-                pendingTakeFile = null;
-                pendingTakeLine = -1;
+                commitPendingLine();
                 playSfx("next");
                 speakEssential(lastI ? L("Done. Making your final voice-over.",
                         "हो गया। आख़िरी वॉइस-ओवर बना रहा हूँ।") : "नेक्स्ट");
@@ -5943,6 +5953,7 @@ public class MainActivity extends Activity {
                                     if (idx >= fullTakes.size() || !tf.equals(fullTakes.get(idx))) return;
                                     rememberFullEdit(idx, null);
                                     fullTakes.remove(idx);
+                                    reviewingNumberedFinal = false; // Produce again after a structural edit.
                                     takes[0] = fullTakes.isEmpty() ? null : fullTakes.get(fullTakes.size() - 1);
                                     if (fullRetakeIndex == idx) fullRetakeIndex = -1;
                                     else if (fullRetakeIndex > idx) fullRetakeIndex--;
@@ -6057,7 +6068,7 @@ public class MainActivity extends Activity {
             if (checking) return;
             if (recording) cancelRecording();
             saveSessionState();
-            if (retakeMode) { retakeMode = false; showFinal(); }
+            if (retakeMode || reviewingNumberedFinal) { clearPendingTakeAndVerdict(); showFinal(); }
             else showHome();
         });
         l.addView(exit);
@@ -6226,7 +6237,7 @@ public class MainActivity extends Activity {
         l.addView(more);
         setScreen(l, true);
         backAction = () -> {
-            if (retakeMode && finalFile().exists()) {
+            if ((retakeMode || reviewingNumberedFinal) && finalFile().exists()) {
                 retakeMode = false;
                 clearPendingTakeAndVerdict();
                 showFinal();
@@ -6736,6 +6747,10 @@ public class MainActivity extends Activity {
             return;
         }
         if (recording || checking || savingTake) return;
+        if (!isFullMultiMode() && !WhisperEar.isReady() && !WhisperEar.isPreparing()) {
+            android.content.Context context = getApplicationContext();
+            new Thread(() -> WhisperEar.prepare(context), "prepare-while-recording").start();
+        }
         // The recognizer may deliver its final transcript after stopListening.
         takeSeq++;
         synchronized (heardAlternatives) { heardAlternatives.clear(); recognizedSegments.clear(); }
@@ -7075,6 +7090,12 @@ public class MainActivity extends Activity {
                         if (!heardAlternatives.isEmpty())
                             lastRecognizerDiag = "heard: " + heardAlternatives.get(0);
                     }
+                    if (!recording) recognizerDone = true;
+                    if (runningCheck != null && runningCheck.seq == recSeq) {
+                        if (recognizedSegments.size() > 1)
+                            runningCheck.consider(android.text.TextUtils.join(" ", recognizedSegments));
+                        if (alts != null && runningCheck != null) runningCheck.receive(alts, false);
+                    }
                     // long line still being spoken: keep listening for more
                     if (recording && !finalizingTake && recognizerRestarts < 12) {
                         recognizerRestarts++;
@@ -7211,6 +7232,13 @@ public class MainActivity extends Activity {
         try { return finishCapture(skipDecode); }
         finally { finalizingTake = false; }
     }
+    private void stopLiveRecognizer() {
+        final int seq = takeSeq;
+        final SpeechRecognizer live = recognizer;
+        if (live != null) ui.post(() -> {
+            if (takeSeq == seq && recognizer == live) try { live.stopListening(); } catch (RuntimeException ignored) {}
+        });
+    }
     private File finishCapture(boolean skipDecode) {
         holdLocked = false;
         finalizingTake = true;
@@ -7236,7 +7264,7 @@ public class MainActivity extends Activity {
             mediaRecorder = null;
             usingMediaRecorder = false;
             if (activeRoute != null && activeRoute.bluetooth) setBluetoothSco(false);
-            if (recognizer != null) { try { recognizer.stopListening(); } catch (Exception ignored) {} }
+            stopLiveRecognizer();
             closeRecordStream();
             File pcm = recordTempFile;
             recordTempFile = null;
@@ -7270,7 +7298,7 @@ public class MainActivity extends Activity {
             recorder = null;
         }
         if (activeRoute != null && activeRoute.bluetooth) setBluetoothSco(false);
-        if (recognizer != null) { try { recognizer.stopListening(); } catch (Exception ignored) {} }
+        stopLiveRecognizer();
         closeRecordStream();
         File f = recordTempFile;
         recordTempFile = null;
@@ -7336,9 +7364,7 @@ public class MainActivity extends Activity {
             checking = false;
             if (verdictWatchdog != null) { ui.removeCallbacks(verdictWatchdog); verdictWatchdog = null; }
         }
-        java.util.concurrent.atomic.AtomicBoolean cf = activeCheckCancel;
-        if (cf != null) cf.set(true);
-        WhisperEar.cancelActive();
+        stopCheckWorkers();
         if (cancelButton != null) cancelButton.setVisibility(View.GONE);
         showTakeOptions("CANCELLED", L(
                 "Check cancelled. Your recording is safe — preview it, go to next line, or retake.",
@@ -7373,11 +7399,12 @@ public class MainActivity extends Activity {
                                              int matched, int total) {
         if (seq != takeSeq || verdictSeq == seq) return false;
         verdictSeq = seq;
+        stopCheckWorkers();
         lastVerdict = verdict;
         lastVerdictReason = reason == null ? "" : reason;
         lastMatched = matched; lastTotal = total;
         if (lastCheckElapsedMs <= 0 && checkStartedAt > 0) {
-            lastCheckElapsedMs = Math.max(1, System.currentTimeMillis() - checkStartedAt);
+            lastCheckElapsedMs = Math.max(1, checkClock() - checkStartedAt);
         }
         checking = false;
         if (verdictWatchdog != null) { ui.removeCallbacks(verdictWatchdog); verdictWatchdog = null; }
@@ -7412,7 +7439,7 @@ public class MainActivity extends Activity {
         lastVerdict = "";
         lastVerdictReason = "";
         lastCheckElapsedMs = 0;
-        checkStartedAt = System.currentTimeMillis();
+        checkStartedAt = checkClock();
         takeSeq++;
         final int seq = takeSeq;
         checking = true;
@@ -7423,19 +7450,20 @@ public class MainActivity extends Activity {
     }
     private void armVerdictWatchdog(final int seq) {
         if (verdictWatchdog != null) ui.removeCallbacks(verdictWatchdog);
-        final long start = checkStartedAt > 0 ? checkStartedAt : System.currentTimeMillis();
-        checkStartedAt = start;
         verdictWatchdog = () -> {
-            if (verdictSeq == seq || !checking) return;
-            java.util.concurrent.atomic.AtomicBoolean cf = activeCheckCancel;
-            if (cf != null) cf.set(true);
-            WhisperEar.cancelActive();
-            lastCheckElapsedMs = CHECK_HARD_LOCK_MS;
+            if (takeSeq != seq || verdictSeq == seq || !checking) return;
+            if (savingTake) {
+                // Never abandon an in-flight disk write or claim an unsaved recording is safe.
+                setStatus(L("Still saving. You can check again once saved.",
+                        "टेक सेव हो रहा है। सेव होने पर फिर जाँच सकते हो।"));
+                return;
+            }
             rescueVerdict(seq,
                     "जाँच पूरी नहीं हुई। टेक सुरक्षित है। फिर जाँचो या सुनो।",
                     "Check incomplete. Your take is safe. Retry or preview.");
         };
-        ui.postDelayed(verdictWatchdog, CHECK_HARD_LOCK_MS);
+        long remaining = CHECK_HARD_LOCK_MS - (checkClock() - checkStartedAt);
+        ui.postDelayed(verdictWatchdog, Math.max(0, remaining));
     }
     private void stopAndCheck() {
         if (!recording || savingTake) return;
@@ -7458,27 +7486,28 @@ public class MainActivity extends Activity {
         lastMatchPct = -1; lastScoreSource = "";
         lastRecognizerDiag = "";
         lastCheckElapsedMs = 0;
-        checkStartedAt = System.currentTimeMillis();
+        checkStartedAt = checkClock();
         checking = true;
         savingTake = true;
         processingCancelled = false;
         clearPendingTakeAndVerdict();
         setMicVisual(false);
-        final boolean needBgDecode = usingMediaRecorder;
-        final File rawPcmImmediate = needBgDecode ? null : finishRecordingToFile(true);
+        // Stop the capture loop now. Drain, release and decode off the UI thread.
+        recording = false;
+        finalizingTake = true;
         setMicCheckingVisual();
         if (cancelButton != null) cancelButton.setVisibility(View.GONE);
         setStatus(L("Saving take…", "टेक सेव हो रहा है…"));
         final boolean isPractice = practiceMode;
         final boolean isFullMulti = isFullMultiMode();
+        if (!isFullMulti) armVerdictWatchdog(seq);
         final int replaceSlot = isFullMulti ? fullRetakeIndex : -1;
         final File take = isPractice ? new File(accountDir(), "practice.wav")
                 : (isFullMulti ? newFullTakeFile() : newLineTake(lineIdx));
-        final boolean waitForRec = !isFullMulti && concurrentEarOk();
         new Thread(() -> {
-            File rawPcm = rawPcmImmediate;
+            File rawPcm = null;
             try {
-                if (needBgDecode) rawPcm = finishRecordingToFile(false);
+                rawPcm = finishRecordingToFile(false);
                 if (captureFailed) throw new java.io.IOException("Recording interrupted");
                 AudioUtil.writeWavFromPcmFile(take, rawPcm);
             } catch (Exception e) {
@@ -7513,6 +7542,7 @@ public class MainActivity extends Activity {
                         replaced = true;
                     } else {
                         fullTakes.add(take);
+                        reviewingNumberedFinal = false;
                         savedNum = fullTakes.size();
                     }
                     fullRetakeIndex = -1;
@@ -7522,6 +7552,11 @@ public class MainActivity extends Activity {
                     String msg = replaced
                             ? L("Take #" + savedNum + " replaced ✓", "टेक #" + savedNum + " बदलकर सेव हो गया ✓")
                             : L("Take #" + savedNum + " saved ✓", "टेक #" + savedNum + " सेव हो गया ✓");
+                    if (replaced && reviewingNumberedFinal) {
+                        replacementNote = msg;
+                        mergeAndShowFinal();
+                        return;
+                    }
                     toast(msg);
                     speak(replaced
                             ? L("Take " + savedNum + " replaced.", "टेक " + savedNum + " बदल गया।")
@@ -7530,34 +7565,24 @@ public class MainActivity extends Activity {
                 });
                 return;
             }
+            final AudioUtil.Stats stats = AudioUtil.analyseFile(take);
             ui.post(() -> {
-                if (epoch != accountEpoch || takeSeq != seq) return;
+                if (epoch != accountEpoch || takeSeq != seq || isDestroyed()) return;
                 if (!isPractice && lineIdx >= 0 && lineIdx < takes.length && takes[lineIdx] == null)
                     takes[lineIdx] = take;
                 savingTake = finalizingTake = false;
                 pendingTakeFile = take; pendingTakeLine = lineIdx;
-                checkStartedAt = System.currentTimeMillis();
-                armVerdictWatchdog(seq);
+                lastTakeStats = stats;
                 armProcessingCancel(seq);
                 if (!isPractice) saveSessionState();
                 if (online != null && !online.allowed()) cancelProcessing();
-            });
-            // Wait up to 250ms only when concurrent SpeechRecognizer is enabled.
-            if (waitForRec) {
-                long deadline = System.currentTimeMillis() + 250;
-                while (!recognizerDone && !processingCancelled && takeSeq == seq
-                        && epoch == accountEpoch && System.currentTimeMillis() < deadline) {
-                    try { Thread.sleep(50); } catch (Exception ignored) {}
-                }
-            }
-            if (processingCancelled || takeSeq != seq || epoch != accountEpoch) return;
-            ui.post(() -> {
-                if (processingCancelled || verdictSeq == seq || takeSeq != seq || epoch != accountEpoch) return;
-                judgeTake(take, seq);
+                else judgeTake(take, seq);
             });
         }).start();
     }
     private void judgeTake(File takeFile, final int seq) {
+        if (takeSeq != seq || !checking || verdictSeq == seq) return;
+        if (checkClock() - checkStartedAt >= CHECK_HARD_LOCK_MS) { verdictWatchdog.run(); return; }
         try { judgeTakeInner(takeFile, seq); }
         catch (Exception e) {
             rescueVerdict(seq, "जाँच में गड़बड़ हुई। रिकॉर्डिंग सुरक्षित है, अगली लाइन दबाओ या रीटेक करो।",
@@ -7570,7 +7595,17 @@ public class MainActivity extends Activity {
                     "Line not found. Lock the script again.");
             return;
         }
-        lastTakeStats = AudioUtil.analyseFile(takeFile); // streamed, no RAM copy
+        if (lastTakeStats == null) {
+            new Thread(() -> {
+                AudioUtil.Stats stats = AudioUtil.analyseFile(takeFile);
+                ui.post(() -> {
+                    if (takeSeq != seq || !checking || verdictSeq == seq) return;
+                    lastTakeStats = stats;
+                    judgeTake(takeFile, seq);
+                });
+            }, "take-levels").start();
+            return;
+        }
         String line = lines.get(current);
         TextUtil.Match best = null;
         String bestHeard = "";
@@ -7617,141 +7652,135 @@ public class MainActivity extends Activity {
             return;
         }
         prefs.edit().putBoolean("studio_mic_hint", false).apply();
-        internalEarCheck(line, best, bestHeard, seq);
+        runningCheck = new LineCheck(seq, line, dict);
+        runningCheck.start(best, bestHeard);
     }
 
-    private void internalEarCheck(String line, TextUtil.Match localBest,
-                                  String localHeard, final int seq) {
-        checking = true;
-        final int lineIdx = current;
-        final int epoch = accountEpoch;
-        final java.util.concurrent.atomic.AtomicBoolean cancelFlag =
-                new java.util.concurrent.atomic.AtomicBoolean(false);
-        activeCheckCancel = cancelFlag;
-        setMicCheckingVisual();
-        setStatus(L("Listening to your recording and tracking your words…",
-                "तुम्हारी रिकॉर्डिंग सुनकर शब्द ट्रैक कर रहा हूँ…"));
-        final File take = pendingTakeFile;
-        final android.content.Context appCtx = getApplicationContext();
-        final java.util.Map<String, java.util.List<String>> dict = dictionaryMap();
-        new Thread(() -> {
-            long t0 = checkStartedAt > 0 ? checkStartedAt : System.currentTimeMillis();
-            long deadlineMs = t0 + CHECK_HARD_LOCK_MS - 300;
-            String bestHeard = localHeard == null ? "" : localHeard;
-            TextUtil.Match best = localBest;
-            StringBuilder ears = new StringBuilder();
-            if (best != null && !bestHeard.isEmpty())
-                ears.append("phone-ear \"").append(bestHeard).append("\" ")
-                        .append(best.matched).append("/").append(best.total);
-            // Strong on-device ear: Whisper base with hard deadline abort.
-            if (cancelFlag.get() || processingCancelled || epoch != accountEpoch) return;
-            long remForWhisper = deadlineMs - System.currentTimeMillis();
-            if ((best == null || !best.pass) && remForWhisper >= 600) {
-                boolean wReady = WhisperEar.isReady();
-                if (!wReady && !WhisperEar.isPreparing()) {
-                    wReady = WhisperEar.prepare(appCtx);
-                } else if (!wReady) {
-                    // Wait briefly (within remaining budget) for startup preload.
-                    long waitEnd = Math.min(deadlineMs - 1000, System.currentTimeMillis() + 12000);
+    /** Compare complete transcripts independently. Only the UI thread selects a verdict. */
+    private final class LineCheck {
+        final int seq, lineIdx = current, epoch = accountEpoch;
+        final String line;
+        final Map<String,List<String>> dict;
+        final RecordedSpeech local = new RecordedSpeech();
+        final java.util.concurrent.atomic.AtomicBoolean cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        int pending = 1;
+        TextUtil.Match best;
+        String heard = "";
+
+        LineCheck(int seq, String line, Map<String,List<String>> dict) {
+            this.seq = seq;
+            this.line = line;
+            this.dict = dict;
+        }
+        boolean active() {
+            return runningCheck == this && checking && takeSeq == seq && epoch == accountEpoch
+                    && lineIdx == current && verdictSeq != seq && !cancelled.get();
+        }
+        void start(TextUtil.Match initial, String initialText) {
+            best = initial;
+            heard = initialText;
+            if (best != null && best.pass) { finish(); return; }
+            final File take = pendingTakeFile;
+            final long deadline = checkStartedAt + CHECK_HARD_LOCK_MS;
+            final android.content.Context context = getApplicationContext();
+            setMicCheckingVisual();
+            setStatus(L("Checking your words…", "शब्द जाँच रहे हैं…"));
+            new Thread(() -> {
+                try {
+                    if (cancelled.get()) return;
+                    if (!WhisperEar.isReady() && !WhisperEar.isPreparing()) WhisperEar.prepare(context);
                     while (!WhisperEar.isReady() && WhisperEar.isPreparing()
-                            && !cancelFlag.get() && !processingCancelled
-                            && System.currentTimeMillis() < waitEnd) {
-                        try { Thread.sleep(80); } catch (InterruptedException ignored) { break; }
-                    }
-                    wReady = WhisperEar.isReady();
+                            && !cancelled.get() && checkClock() < deadline - 400) Thread.sleep(25);
+                    int budget = (int)(deadline - checkClock() - 60);
+                    if (cancelled.get() || budget < 400 || !WhisperEar.isReady()) return;
+                    String text = WhisperEar.transcribeBest(take, line, dict, budget, cancelled);
+                    ui.post(() -> receive(java.util.Collections.singletonList(text), false));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    ui.post(() -> receive(null, true));
                 }
-                if (cancelFlag.get() || processingCancelled || epoch != accountEpoch) return;
-                if (!wReady) {
-                    final String stage = WhisperEar.stageReport();
-                    ui.post(() -> {
-                        if (cancelFlag.get() || epoch != accountEpoch || verdictSeq == seq) return;
-                        setStatus(stage);
-                    });
-                }
-                int wBudget = (int) Math.max(800, Math.min(42000, deadlineMs - System.currentTimeMillis()));
-                String wText = wReady ? WhisperEar.transcribeBest(take, line, dict, wBudget) : null;
-                if (cancelFlag.get() || processingCancelled || epoch != accountEpoch) return;
-                if (wText != null && !wText.trim().isEmpty()) {
-                    TextUtil.Match m = TextUtil.matchDict(line, wText, dict);
-                    ears.append(ears.length() > 0 ? " | " : "")
-                            .append("whisper-").append(WhisperEar.lastModelUsed())
-                            .append(" lang=").append(WhisperEar.lastLanguage())
-                            .append(" ").append(WhisperEar.lastSamples())
-                            .append(" samples ")
-                            .append(String.format(java.util.Locale.US, "%.1fs",
-                                    WhisperEar.lastDurationSec()))
-                            .append(" peak=")
-                            .append(String.format(java.util.Locale.US, "%.2f",
-                                    WhisperEar.lastPeak()))
-                            .append(" \"").append(wText).append("\" ")
-                            .append(m.matched).append("/").append(m.total)
-                            .append(" ").append(m.percent).append("%");
-                    if (best == null || (m.pass && !best.pass)
-                            || (m.pass == best.pass && m.percent > best.percent)) {
-                        best = m; bestHeard = wText;
-                    }
-                } else {
-                    ears.append(ears.length() > 0 ? " | " : "")
-                            .append("whisper heard nothing");
-                }
+            }, "check-recorded-line").start();
+            pending++;
+            if (!local.start(context, take, TextUtil.whisperLanguage(line), texts -> receive(texts, true)))
+                pending--;
+        }
+        void consider(String text) {
+            if (text == null || text.trim().isEmpty()) return;
+            TextUtil.Match m = TextUtil.matchDict(line, text, dict);
+            if (best == null || (m.pass && !best.pass) || (m.pass == best.pass && m.percent > best.percent)) {
+                best = m;
+                heard = text;
             }
-            final long ms = Math.max(1, System.currentTimeMillis() - t0);
-            final TextUtil.Match fBest = best;
-            final String fHeard = bestHeard;
-            final String fEars = ears.toString();
-            ui.post(() -> {
-                if (cancelFlag.get() || processingCancelled || epoch != accountEpoch || verdictSeq == seq) return;
-                lastCheckElapsedMs = ms;
-                lastRecognizerDiag += " | ensemble " + ms + "ms: " + fEars;
-                prefs.edit().putString("last_hearing_diag",
-                        lastRecognizerDiag).apply();
-                if (fBest == null || fHeard.trim().isEmpty()) {
-                    lastHeard = "";
-                    rescueVerdict(seq,
-                            "आवाज़ रिकॉर्ड हुई, पर शब्द समझ नहीं आए। अपनी रिकॉर्डिंग सुनो, अगली लाइन दबाओ या रीटेक करो।",
-                            "Voice recorded, but words could not be understood. "
-                                    + "Preview your take, check again, or retake.");
+        }
+        void receive(List<String> alternatives, boolean done) {
+            if (!active()) return;
+            if (checkClock() - checkStartedAt >= CHECK_HARD_LOCK_MS) { verdictWatchdog.run(); return; }
+            if (alternatives != null) for (String text : alternatives) consider(text);
+            if (done) pending--;
+            if (best != null && best.pass) finish();
+            else if (pending == 0) {
+                if (recognizerDone) finish();
+                else ui.postDelayed(() -> { if (active()) finish(); }, 120);
+            }
+        }
+        void finish() {
+            if (!active()) return;
+            TextUtil.Match fBest = best;
+            String fHeard = heard;
+            lastCheckElapsedMs = Math.max(1, checkClock() - checkStartedAt);
+            lastRecognizerDiag += " | stop to verdict " + lastCheckElapsedMs + "ms";
+            prefs.edit().putString("last_hearing_diag", lastRecognizerDiag).apply();
+            if (fBest == null || fHeard.trim().isEmpty()) {
+                lastHeard = "";
+                rescueVerdict(seq,
+                        "आवाज़ रिकॉर्ड हुई, पर शब्द समझ नहीं आए। अपनी रिकॉर्डिंग सुनो, अगली लाइन दबाओ या रीटेक करो।",
+                        "Voice recorded, but words could not be understood. "
+                                + "Preview your take, check again, or retake.");
+                return;
+            }
+            final String fDisplayHeard = TextUtil.toReadableHeard(fHeard, line);
+            lastHeard = fDisplayHeard;
+            lastMatchPct = fBest.percent;
+            lastScoreSource = L("Phone", "फोन");
+            if (!markVerdict(seq, fBest.pass ? "PASS" : "FAIL",
+                    fBest.pass ? "शब्द मिल गए" : "शब्द लाइन से नहीं मिले",
+                    fBest.matched, fBest.total)) return;
+            if (fBest.pass) {
+                prefs.edit().putInt("deaf_streak", 0)
+                        .putBoolean("studio_key_hint", false).apply();
+                playSfx("next");
+                boolean first = lineIdx >= 0 && lineIdx < failCounts.length && failCounts[lineIdx] == 0;
+                if (!practiceMode && lineIdx >= 0 && lineIdx < firstTry.length) {
+                    store.recordLineResult(first && firstTry[lineIdx]);
+                    firstTry[lineIdx] = false;
+                }
+                if (lineIdx >= 0 && lineIdx < failCounts.length) failCounts[lineIdx] = 0;
+                lastFeedback = null;
+                if (practiceMode) {
+                    speakEssential("बहुत बढ़िया, लाइन सही थी। ये प्रैक्टिस थी, सेव नहीं हुई।");
+                    showStudio();
                     return;
                 }
-                final String fDisplayHeard = TextUtil.toReadableHeard(fHeard, line);
-                lastHeard = fDisplayHeard;
-                lastMatchPct = fBest.percent;
-                lastScoreSource = L("Phone", "फोन");
-                if (!markVerdict(seq, fBest.pass ? "PASS" : "FAIL",
-                        fBest.pass ? "शब्द मिल गए" : "शब्द लाइन से नहीं मिले",
-                        fBest.matched, fBest.total)) return;
-                if (fBest.pass) {
-                    prefs.edit().putInt("deaf_streak", 0)
-                            .putBoolean("studio_key_hint", false).apply();
-                    playSfx("next");
-                    boolean first = lineIdx >= 0 && lineIdx < failCounts.length && failCounts[lineIdx] == 0;
-                    if (!practiceMode && lineIdx >= 0 && lineIdx < firstTry.length) {
-                        store.recordLineResult(first && firstTry[lineIdx]);
-                        firstTry[lineIdx] = false;
-                    }
-                    if (lineIdx >= 0 && lineIdx < failCounts.length) failCounts[lineIdx] = 0;
-                    lastFeedback = null;
-                    if (practiceMode) {
-                        speakEssential("बहुत बढ़िया, लाइन सही थी। ये प्रैक्टिस थी, सेव नहीं हुई।");
-                        showStudio();
-                        return;
-                    }
-                    showPreviewKeep();
-                } else {
-                    if (lineIdx >= 0 && lineIdx < failCounts.length) failCounts[lineIdx]++;
-                    if (lineIdx >= 0 && lineIdx < firstTry.length) firstTry[lineIdx] = false;
-                    lastFeedback = TextUtil.feedback(line, fHeard, dict);
-                    playSfx("error");
-                    showTakeOptions("FAIL", L(
-                            "Line did not match. Heard: " + fDisplayHeard + " · "
-                                    + fBest.matched + " / " + fBest.total
-                                    + " words matched.",
-                            "लाइन नहीं मिली। सुना: " + fDisplayHeard + " · "
-                                    + fBest.matched + " / " + fBest.total
-                                    + " शब्द मिले।"));
-                }
-            });
-        }).start();
+                if (retakeMode && pendingTakeFile != null && pendingTakeLine == current
+                        && current == lineIdx && finalFile().isFile() && online != null && online.allowed()) {
+                    commitPendingLine();
+                    advance();
+                } else showPreviewKeep();
+            } else {
+                if (lineIdx >= 0 && lineIdx < failCounts.length) failCounts[lineIdx]++;
+                if (lineIdx >= 0 && lineIdx < firstTry.length) firstTry[lineIdx] = false;
+                lastFeedback = TextUtil.feedback(line, fHeard, dict);
+                playSfx("error");
+                showTakeOptions("FAIL", L(
+                        "Line did not match. Heard: " + fDisplayHeard + " · "
+                                + fBest.matched + " / " + fBest.total
+                                + " words matched.",
+                        "लाइन नहीं मिली। सुना: " + fDisplayHeard + " · "
+                                + fBest.matched + " / " + fBest.total
+                                + " शब्द मिले।"));
+            }
+        }
     }
     private void showPreviewKeep() { showTakeOptions("PASS", ""); }
 
@@ -7822,6 +7851,16 @@ public class MainActivity extends Activity {
                         + (lastHeard.isEmpty() ? "No words heard. " : "Heard " + lastHeard + ". ")
                         + (pass ? "Preview, next or retake." : "Preview and retake."));
         }
+    }
+    // Each capture has its own WAV. Keep the old file for Undo until a replacement is accepted.
+    private void commitPendingLine() {
+        if (retakeMode && takes[current] != null && !takes[current].equals(pendingTakeFile)) {
+            undoTakeBackup = takes[current];
+            undoTakeIndex = current;
+            replacementNote = L("Line ", "लाइन ") + (current + 1) + L(" replaced", " बदल गई")
+                    + (lastMatchPct >= 0 ? " · " + lastMatchPct + "% · " + lastHeard : "");
+        }
+        takes[current] = pendingTakeFile;
     }
     private void advance() {
         clearPendingTakeAndVerdict();
@@ -7913,7 +7952,10 @@ public class MainActivity extends Activity {
                     else toast(L("History copy failed. Download this track now.", "कॉपी सेव नहीं हुई। अभी डाउनलोड करो।"));
                     store.recordVoiceoverDone();
                     showFinal();
-                    speakEssential(L("Voice-over ready. Preview or download.", "वॉइस ओवर तैयार है। सुनो या डाउनलोड करो।"));
+                    if (replacementNote != null) {
+                        speakEssential(replacementNote + L(". Preview or download.", "। सुनो या डाउनलोड करो।"));
+                        replacementNote = null;
+                    } else speakEssential(L("Voice-over ready. Preview or download.", "वॉइस ओवर तैयार है। सुनो या डाउनलोड करो।"));
                 });
             } catch (Exception failure) {
                 final int index = missing;
@@ -8021,6 +8063,8 @@ public class MainActivity extends Activity {
         toast(msg);
     }
     private void showFinal() {
+        retakeMode = reviewingNumberedFinal = false;
+        fullRetakeIndex = -1;
         currentTab = "home";
         LinearLayout l = column();
         l.addView(label(Lang.t("ready"), 26, TEXT, true));
@@ -8031,6 +8075,7 @@ public class MainActivity extends Activity {
                 + String.format(Locale.US, "%.1f MB", shownFile.length() / 1048576.0)
                 + "   ·   " + savedTakeCount() + L(" takes", " टेक");
         l.addView(label(detail, 15, CYAN, true));
+        if (replacementNote != null) l.addView(labelRaw(replacementNote, 15, GREEN, true));
         l.addView(label(L("Joined takes", "जुड़े हुए टेक"), 15, MUTED, false));
         l.addView(waveformView(shownFile));
         space(l, 10);
@@ -8061,7 +8106,16 @@ public class MainActivity extends Activity {
             }
         });
         row2.addView(backupBtn);
-        if (undoTakeBackup != null && undoTakeBackup.exists()
+        if (isFullMultiMode() && undoOriginal != null && undoOriginal.isFile() && undoReplacement != null) {
+            Button undo = smallButton(L("Undo retake · Take ", "पुराना टेक लाओ · ") + (undoSlot + 1));
+            undo.setOnClickListener(v -> {
+                replacementNote = null;
+                reviewingNumberedFinal = true;
+                undoFullEdit();
+            });
+            row2.addView(undo);
+        }
+        if (!isFullMultiMode() && undoTakeBackup != null && undoTakeBackup.exists()
                 && undoTakeIndex >= 0 && undoTakeIndex < takes.length) {
             final int uIdx = undoTakeIndex;
             Button undoBtn = smallButton("↩ " + Lang.t("undo") + " "
@@ -8074,6 +8128,7 @@ public class MainActivity extends Activity {
                 try {
                     File restored = newLineTake(uIdx);
                     copyFile(undoTakeBackup, restored);
+                    replacementNote = null;
                     takes[uIdx] = restored;
                     saveSessionState();
                     undoTakeBackup = null; undoTakeIndex = -1;
@@ -8120,7 +8175,11 @@ public class MainActivity extends Activity {
         space(l, 16);
         if (isFullMultiMode()) {
             Button numbered = bigButton(L("Review or replace numbered takes", "नंबर वाले टेक सुनो या बदलो"), CARD2, CYAN);
-            numbered.setOnClickListener(v -> showStudio());
+            numbered.setOnClickListener(v -> {
+                stopPlayer();
+                reviewingNumberedFinal = true;
+                showStudio();
+            });
             l.addView(numbered);
         } else l.addView(label(L("Lines — listen or retake", "लाइनें — सुनो या फिर से बोलो"), 19, TEXT, true));
         for (int i = 0; !isFullMultiMode() && i < lines.size(); i++) {
@@ -8144,13 +8203,6 @@ public class MainActivity extends Activity {
                     return;
                 }
                 stopPlayer();
-                try {
-                    if (takes[idx] != null && takes[idx].exists()) {
-                        undoTakeBackup = new File(accountDir(), "undo_take.wav");
-                        copyFile(takes[idx], undoTakeBackup);
-                        undoTakeIndex = idx;
-                    }
-                } catch (Exception ignored) {}
                 clearPendingTakeAndVerdict();
                 current = idx;
                 retakeMode = true;
@@ -8859,6 +8911,8 @@ public class MainActivity extends Activity {
             lines = new ArrayList<>();
             for (int i = 0; i < la.length(); i++) lines.add(la.optString(i, ""));
             JSONArray ta = o.optJSONArray("takes");
+            reviewingNumberedFinal = false; replacementNote = null;
+            undoTakeBackup = null; undoTakeIndex = -1;
             takes = new File[lines.size()];
             lockedTakes = new boolean[lines.size()];
             String acctPath = accountDir().getCanonicalPath() + File.separator;
@@ -12381,7 +12435,7 @@ public class MainActivity extends Activity {
             if (android.os.Build.VERSION.SDK_INT >= 28) return (int) pi.getLongVersionCode();
             return pi.versionCode;
         } catch (Exception e) {
-            return 49;
+            return 50;
         }
     }
     private void checkForAppUpdate(boolean forceRecheck) {
