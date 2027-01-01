@@ -1,6 +1,5 @@
 package com.socialwhisper.voiceoverflow;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -18,38 +17,7 @@ public final class Dsp {
     private Dsp(){}
     public static final int SR = AudioUtil.SAMPLE_RATE;
 
-    /** Enhance provider architecture. OWN_STUDIO is the live default.
-     *  ADOBE_PODCAST slot is ready for the day Adobe grants official
-     *  API access/permission: owner enters official endpoint + key in
-     *  Owner Control, only config changes. No private/reverse-engineered
-     *  Adobe endpoint is used, ever; without official config it falls
-     *  back to Own Studio. */
-    public enum Provider { OWN_STUDIO, ADOBE_PODCAST }
-    public interface EnhanceProvider {
-        Provider id();
-        boolean ready(Options opt);
-    }
-    public static final EnhanceProvider OWN_PROVIDER = new EnhanceProvider(){
-        public Provider id(){ return Provider.OWN_STUDIO; }
-        public boolean ready(Options o){ return true; }
-    };
-    public static final EnhanceProvider ADOBE_PROVIDER = new EnhanceProvider(){
-        public Provider id(){ return Provider.ADOBE_PODCAST; }
-        public boolean ready(Options o){
-            return o.adobeEndpoint!=null && o.adobeEndpoint.startsWith("https://")
-                && o.adobeKey!=null && o.adobeKey.length()>=8
-                && o.adobeOfficialAccess;
-        }
-    };
-    public static Provider activeProvider(Options o){
-        return o.provider==Provider.ADOBE_PODCAST && ADOBE_PROVIDER.ready(o)
-                ? Provider.ADOBE_PODCAST : Provider.OWN_STUDIO;
-    }
     public static final class Options {
-        public Provider provider = Provider.OWN_STUDIO;
-        public String adobeEndpoint = "";   // official endpoint, owner-entered later
-        public String adobeKey = "";        // official key, owner-entered, never in code
-        public boolean adobeOfficialAccess = false;
         public boolean autoBest = true;
         public int noise = 2;      // 0 off, 1 light, 2 powerful
         public int silence = 0;    // 0 natural, 1 tight
@@ -85,167 +53,62 @@ public final class Dsp {
         return out;
     }
 
-    /** Merge takes with full final enhance. gapKinds: 0 sentence,1 clause,2 mid per boundary. */
-    public static Report enhanceMerge(List<File> takes, List<Integer> gapKinds,
-                                      Options opt, Progress prog) throws IOException {
-        return enhanceMerge(takes, gapKinds, opt, null, prog);
+    static int[] gaps(List<Integer> kinds, Options opt) {
+        int[] table = gapTable(opt.joinStyle, opt.autoBest ? 0 : opt.silence);
+        int[] result = new int[kinds.size()];
+        for (int i = 0; i < result.length; i++)
+            result[i] = table[Math.max(0, Math.min(2, kinds.get(i)))];
+        return result;
     }
-    /** preProcessed: per-line background-enhanced takes (nullable entries);
-     *  reused as-is so final merge is near-instant. */
-    public static Report enhanceMerge(List<File> takes, List<Integer> gapKinds,
-                                      Options opt, List<File> preProcessed,
-                                      Progress prog) throws IOException {
-        Report rep=new Report();
-        List<float[]> parts=new ArrayList<>();
-        for(File t:takes){
-            if(t==null||!t.exists()){ parts.add(new float[0]); continue; }
-            parts.add(toFloat(AudioUtil.readPcm(t)));
-        }
-        // ---- analyse joined raw ----
-        if(prog!=null) prog.onProgress(5,"Analysing / जाँच हो रही है");
-        double sum=0; long count=0; double peak=0;
-        List<Double> frameRms=new ArrayList<>();
-        int frame=SR/50; // 20ms
-        for(float[] part:parts){
-            for(int i=0;i<part.length;i++){ sum+=part[i]; count++; peak=Math.max(peak,Math.abs(part[i])); }
-            for(int i=0;i+frame<=part.length;i+=frame){
-                double s=0; for(int j=0;j<frame;j++) s+=part[i+j]*part[i+j];
-                frameRms.add(Math.sqrt(s/frame));
-            }
-        }
-        rep.dcOffset = count>0? sum/count : 0;
-        double[] sorted=new double[frameRms.size()];
-        for(int i=0;i<sorted.length;i++) sorted[i]=frameRms.get(i);
-        Arrays.sort(sorted);
-        double noiseRms = sorted.length>0? sorted[Math.max(0,(int)(sorted.length*0.15)-1)] : 0;
-        double voiceRms = sorted.length>0? sorted[Math.min(sorted.length-1,(int)(sorted.length*0.85))] : 0;
-        rep.noiseDb = 20*Math.log10(Math.max(1e-6,noiseRms));
-        rep.loudnessDb = 20*Math.log10(Math.max(1e-6,voiceRms));
 
-        if (opt == null) opt = new Options();
-        int noiseMode = Math.max(0, Math.min(2, opt.noise));
-        int silenceMode = Math.max(0, Math.min(1, opt.silence));
-        int joinStyle = Math.max(0, Math.min(3, opt.joinStyle));
-        StringBuilder applied=new StringBuilder();
-        if(opt.autoBest){
-            noiseMode = rep.noiseDb>-42? 2 : (rep.noiseDb>-52? 1 : 0);
-            silenceMode = 0;
-            applied.append("Auto Best: noise=").append(new String[]{"OFF","Light","Powerful"}[noiseMode])
-                   .append(", silence=Natural");
-        } else {
-            applied.append("Manual: noise=").append(new String[]{"OFF","Light","Powerful"}[noiseMode])
-                   .append(", silence=").append(silenceMode==0?"Natural":"Tight");
-        }
+    private static void stage(Progress progress, int pct, String message) throws IOException {
+        if (progress == null) return;
+        if (progress.cancelled()) throw new IOException("Cancelled");
+        progress.onProgress(pct, message);
+    }
 
-        // ---- per-take processing ----
-        double rawTotal=0; StringBuilder durLines=new StringBuilder();
-        for(int i=0;i<parts.size();i++){
-            double sec=parts.get(i).length/(double)SR; rawTotal+=sec;
-            if(i>0)durLines.append(", ");
-            durLines.append(i+1).append(":").append(String.format(java.util.Locale.US,"%.1f",sec)).append("s");
+    /** The entire assembled track shares one noise profile, trim and loudness pass. */
+    public static Report enhanceJoined(File raw, Options opt, Progress progress) throws IOException {
+        stage(progress, 10, "Analysing / जाँच");
+        Runtime vm = Runtime.getRuntime();
+        long available = vm.maxMemory() - (vm.totalMemory() - vm.freeMemory());
+        // Float buffers and spectral overlap arrays coexist. Keep the streamed WAV on small heaps.
+        if (raw.length() > available / 16) throw new IOException("Insufficient processing memory");
+        float[] input = toFloat(AudioUtil.readPcm16kMono(raw));
+        if (input.length == 0) throw new IOException("Empty track");
+        Report rep = new Report();
+        rep.rawTotalSec = input.length / (double) SR;
+        rep.noiseDb = quietFrameDb(input, 0.15);
+        rep.loudnessDb = quietFrameDb(input, 0.85);
+        int noise = opt.autoBest ? (rep.noiseDb > -42 ? 2 : rep.noiseDb > -52 ? 1 : 0)
+                : Math.max(0, Math.min(2, opt.noise));
+        int silence = opt.autoBest ? 0 : opt.silence;
+        stage(progress, 25, "Reducing noise / शोर कम हो रहा है");
+        float[] enhanced = processEnhanceOnly(input, Math.pow(10, rep.noiseDb / 20), noise, rep);
+        stage(progress, 65, "Checking pauses / विराम की जाँच");
+        double floor = Math.pow(10, quietFrameDb(enhanced, 0.10) / 20);
+        float[] all = trimEdges(cutSilence(enhanced, floor, silence).audio, floor);
+        if (all.length < input.length * 0.60) {
+            all = input;
+            rep.rebuiltFromRaw = true;
+            rep.clicks = 0;
         }
-        rep.rawTotalSec=rawTotal; rep.durationLines=durLines.toString();
-        ByteArrayOutputStream bos=new ByteArrayOutputStream();
-        double pauseCut=0;
-        int[] gapMs = gapTable(joinStyle, silenceMode);
-        List<Double> postNoiseDbs = new ArrayList<>();
-        int prevWrittenIdx = -1;
-        for(int idx=0;idx<parts.size();idx++){
-            if(prog!=null){
-                if(prog.cancelled()) throw new IOException("cancelled");
-                prog.onProgress(10+ (int)(75.0*(idx+1)/Math.max(1,parts.size())),
-                        "Enhancing line "+(idx+1)+" / लाइन साफ़ हो रही है");
-            }
-            float[] rawX=parts.get(idx);
-            parts.set(idx,null); // free raw take RAM as soon as processed
-            if(rawX.length==0) continue;
-            float[] x=rawX;
-            File cached = preProcessed!=null && idx<preProcessed.size()
-                    ? preProcessed.get(idx) : null;
-            if(cached!=null && cached.exists() && cached.length()>44){
-                float[] cx=toFloat(AudioUtil.readPcm16kMono(cached));
-                // Guardrail: keep full voice (60% threshold matches comments)
-                if(cx.length>=rawX.length*0.60) x=cx;
-                else applied.append(" [line ").append(idx+1)
-                        .append(" processed too short, raw used]");
-            } else {
-                SilenceResult sr=processPart(x, noiseRms, noiseMode, silenceMode, rep, prog);
-                if(sr.audio.length>=rawX.length*0.60){ x=sr.audio; pauseCut+=sr.cutSec; }
-                else {
-                    // Preserve DSP cleanup without aggressive silence cutting when trim dropped >40%
-                    float[] enhOnly=processEnhanceOnly(rawX, noiseRms, noiseMode, null);
-                    x=enhOnly;
-                    applied.append(" [line ").append(idx+1)
-                            .append(" trim skipped, full voice enhanced]");
-                }
-            }
-            if(x.length>SR/25) postNoiseDbs.add(quietFrameDb(x, 0.15));
-            if(bos.size()>0 && prevWrittenIdx>=0){
-                int kind = (gapKinds!=null && prevWrittenIdx<gapKinds.size())? gapKinds.get(prevWrittenIdx):0;
-                int gap=gapMs[Math.max(0,Math.min(2,kind))];
-                bos.write(new byte[SR*gap/1000*2]);
-            }
-            bos.write(toPcm(x));
-            prevWrittenIdx=idx;
-        }
-        // ---- final loudness ----
-        if(prog!=null){
-            if(prog.cancelled()) throw new IOException("cancelled");
-            prog.onProgress(90,"Loudness / आवाज़ बराबर हो रही है");
-        }
-        byte[] joined=bos.toByteArray(); bos=null;
-        float[] all=toFloat(joined); joined=null;
-        double targetLufs = joinStyle==2? -15 : joinStyle==3? -16 : -14;
+        stage(progress, 85, "Balancing volume / आवाज़ बराबर हो रही है");
         rep.lufsBefore = integratedLufs(all);
-        double noiseAfterPre = rep.noiseDb;
-        if(!postNoiseDbs.isEmpty()){
-            double[] nd = new double[postNoiseDbs.size()];
-            for(int i=0;i<nd.length;i++) nd[i]=postNoiseDbs.get(i);
-            Arrays.sort(nd);
-            noiseAfterPre = nd[nd.length/2];
+        if (!rep.rebuiltFromRaw) {
+            double target = opt.joinStyle == 2 ? -15 : opt.joinStyle == 3 ? -16 : -14;
+            all = limiter(loudnessNormalizeLufs(all, target), 0.891f);
         }
-        double appliedGainDb = rep.lufsBefore <= -69 ? 0.0 : Math.max(-8, Math.min(18, targetLufs - rep.lufsBefore));
-        all=loudnessNormalizeLufs(all, targetLufs);
-        rep.noiseAfterDb = noiseAfterPre + appliedGainDb;
-        all=limiter(all, 0.891f); // -1 dBFS true lookahead ceiling
         rep.lufsAfter = integratedLufs(all);
-        double pk=0; for(float v:all) pk=Math.max(pk,Math.abs(v));
-        rep.peakDb = 20*Math.log10(Math.max(1e-6,pk));
-        rep.pauseCutSec=pauseCut;
-        rep.finalSec=all.length/(double)SR;
-        // Final guardrail: final <60% of raw sum -> rebuild raw and recompute honest stats
-        if(rawTotal>0 && rep.finalSec<rawTotal*0.60){
-            ByteArrayOutputStream rb=new ByteArrayOutputStream();
-            int prevRaw=-1;
-            for(int idx=0;idx<takes.size();idx++){
-                File t=takes.get(idx);
-                if(t==null||!t.exists())continue;
-                if(rb.size()>0 && prevRaw>=0){
-                    int kind=(gapKinds!=null && prevRaw<gapKinds.size())?gapKinds.get(prevRaw):0;
-                    int gap=gapMs[Math.max(0,Math.min(2,kind))];
-                    rb.write(new byte[SR*gap/1000*2]);
-                }
-                rb.write(AudioUtil.readPcm16kMono(t));
-                prevRaw=idx;
-            }
-            float[] rawAll=toFloat(rb.toByteArray());
-            rep.lufsBefore=integratedLufs(rawAll);
-            float[] rall=loudnessNormalizeLufs(rawAll,targetLufs);
-            rall=limiter(rall,0.891f);
-            all=rall;
-            rep.lufsAfter=integratedLufs(all);
-            rep.noiseAfterDb=quietFrameDb(all,0.15);
-            double rpk=0; for(float v:all) rpk=Math.max(rpk,Math.abs(v));
-            rep.peakDb=20*Math.log10(Math.max(1e-6,rpk));
-            rep.pauseCutSec=0;
-            rep.clicks=0;
-            rep.finalSec=all.length/(double)SR;
-            rep.rebuiltFromRaw=true;
-            applied.append(" [final too short, rebuilt from raw takes]");
-        }
-        rep.applied=applied.toString();
-        rep.pcm=toPcm(all);
-        if(prog!=null) prog.onProgress(100,"Done / तैयार");
+        rep.noiseAfterDb = quietFrameDb(all, 0.15);
+        rep.peakDb = 20 * Math.log10(Math.max(1e-6, AudioUtil.peakFloat(all)));
+        rep.finalSec = all.length / (double)SR;
+        rep.pauseCutSec = rep.rawTotalSec - rep.finalSec;
+        rep.applied = rep.rebuiltFromRaw ? "Raw · full duration" :
+                (opt.autoBest ? "Auto" : "Manual") + " · " + new String[]{"Off","Light","Strong"}[noise]
+                + " · " + (silence == 0 ? "Natural" : "Tight");
+        rep.pcm = rep.rebuiltFromRaw ? AudioUtil.readPcm16kMono(raw) : toPcm(all);
+        stage(progress, 96, "Saving / सेव हो रहा है");
         return rep;
     }
 
@@ -306,6 +169,12 @@ public final class Dsp {
                     double q = cp[Math.max(0, cp.length / 4)];
                     noiseFloor = Math.min(q, quietMode ? 650.0 : 950.0);
                     calibrated = true;
+                    // A short word may have ended before calibration. Replay sustained onset.
+                    int run = 0;
+                    for (int i = 0; i < initCount - 1; i++) {
+                        run = initBuf[i] >= enterThreshold() ? run + 1 : 0;
+                        if (run >= 2) { speechHeard = true; lastVoiceAt = nowMs; }
+                    }
                 } else {
                     noiseFloor = Math.min(rms, quietMode ? 180.0 : 320.0);
                     return false;
@@ -360,75 +229,6 @@ public final class Dsp {
         return x;
     }
 
-    /** One take through the full studio chain: enhance FIRST, silence detection AFTER. */
-    static SilenceResult processPart(float[] x, double noiseRms,
-                                     int noiseMode, int silenceMode, Report rep){
-        return processPart(x, noiseRms, noiseMode, silenceMode, rep, null);
-    }
-    static SilenceResult processPart(float[] x, double noiseRms,
-                                     int noiseMode, int silenceMode, Report rep, Progress prog){
-        x=processEnhanceOnly(x, noiseRms, noiseMode, rep);
-        if(prog!=null && prog.cancelled()){
-            SilenceResult c=new SilenceResult(); c.audio=x; c.cutSec=0; return c;
-        }
-        double residualDb=quietFrameDb(x,0.10);
-        double vadNoise=Math.pow(10, residualDb/20);
-        SilenceResult sr=cutSilence(x, vadNoise, silenceMode);
-        sr.audio=trimEdges(sr.audio, vadNoise);
-        return sr;
-    }
-    /** Background per-line processing entry (final-stage quality, cached). */
-    public static Report processSingleTake(File take, Options opt) throws IOException {
-        if (opt == null) opt = new Options();
-        Report rep=new Report();
-        float[] x=toFloat(AudioUtil.readPcm16kMono(take));
-        double noiseDb=quietFrameDb(x,0.15);
-        double noiseRms=Math.pow(10,noiseDb/20);
-        int noiseMode=opt.autoBest? (noiseDb>-42?2:(noiseDb>-52?1:0)) : Math.max(0,Math.min(2,opt.noise));
-        int silenceMode=opt.autoBest?0:Math.max(0,Math.min(1,opt.silence));
-        rep.noiseDb=noiseDb;
-        SilenceResult sr=processPart(x, noiseRms, noiseMode, silenceMode, rep);
-        rep.rawTotalSec=x.length/(double)SR;
-        if(sr.audio.length<x.length*0.60){
-            float[] enh=processEnhanceOnly(x, noiseRms, noiseMode, null);
-            rep.pcm=toPcm(enh); rep.finalSec=enh.length/(double)SR;
-            rep.rebuiltFromRaw=true;
-            rep.applied="background trim skipped, enhanced full voice";
-            return rep;
-        }
-        rep.pauseCutSec=sr.cutSec;
-        rep.finalSec=sr.audio.length/(double)SR;
-        rep.noiseAfterDb=quietFrameDb(sr.audio,0.15);
-        rep.pcm=toPcm(sr.audio);
-        rep.applied="background line enhance+VAD";
-        return rep;
-    }
-    /** Silence-only stage (after Sidon server enhance): parses any valid WAV header. */
-    public static Report silenceOnly(File wav) throws IOException {
-        Report rep=new Report();
-        float[] x=toFloat(AudioUtil.readPcm16kMono(wav));
-        double noiseDb=quietFrameDb(x,0.10);
-        double lufsBefore=integratedLufs(x);
-        SilenceResult sr=cutSilence(x,Math.pow(10,noiseDb/20),0);
-        rep.rawTotalSec=x.length/(double)SR;
-        rep.noiseDb=noiseDb;
-        rep.lufsBefore=lufsBefore;
-        if(sr.audio.length<x.length*0.60){
-            rep.pcm=toPcm(x); rep.finalSec=rep.rawTotalSec;
-            rep.noiseAfterDb=noiseDb;
-            rep.lufsAfter=lufsBefore;
-            rep.rebuiltFromRaw=true;
-            rep.applied="silence cut too short, full audio kept";
-            return rep;
-        }
-        rep.finalSec=sr.audio.length/(double)SR;
-        rep.pauseCutSec=sr.cutSec;
-        rep.noiseAfterDb=quietFrameDb(sr.audio,0.10);
-        rep.lufsAfter=integratedLufs(sr.audio);
-        rep.pcm=toPcm(sr.audio); rep.applied="Sidon server enhance + VAD silence";
-        return rep;
-    }
-    /** Smooth downward expander on post-spectral residual noise between words. */
     static float[] gateResidual(float[] x,double noiseRms){
         double postNoiseDb=quietFrameDb(x,0.10);
         double postNoise=Math.pow(10, postNoiseDb/20);

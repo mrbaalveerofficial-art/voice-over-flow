@@ -260,7 +260,7 @@ p("session","SESSION","सेशन","سیشن","সেশন","அமர்வ�
                     else if(hindi && firstDev && !secondDev) keep=java.util.Arrays.asList(keep.get(0));
                     else if(!hindi && !firstDev && secondDev) keep=java.util.Arrays.asList(keep.get(0));
                 }
-                line=String.join(" / ",keep);
+                line=android.text.TextUtils.join(" / ",keep);
             }
             if(i>0) sb.append("\n");
             sb.append(line);

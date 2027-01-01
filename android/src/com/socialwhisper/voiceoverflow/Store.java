@@ -27,7 +27,7 @@ public final class Store {
     // ---------- per-account isolation (v5.0: fresh account = empty) ----------
     /** Every user-data key is namespaced by signed-in email. New user = empty. */
     public static String accountKeyFor(String email, String key){
-        String e = (email==null||email.trim().isEmpty()) ? "guest" : email.trim().toLowerCase();
+        String e = (email==null||email.trim().isEmpty()) ? "guest" : email.trim().toLowerCase(java.util.Locale.ROOT);
         return "acct:" + e + ":" + key;
     }
     public String ukey(String key){ return accountKeyFor(sessionEmail(), key); }
@@ -162,7 +162,7 @@ public final class Store {
         JSONObject u=findUser(email);
         if(u==null) return "इस ईमेल का अकाउंट नहीं मिला। पहले अकाउंट बनाओ।";
         if(u.optBoolean("disabled")) return "ये अकाउंट बंद किया गया है। सपोर्ट से बात करो।";
-        if(!"email".equals(u.optString("provider")))
+        if(OWNER_EMAIL.equalsIgnoreCase(email) || !"email".equals(u.optString("provider")))
             return "ये अकाउंट Google से बना है। Google वाला बटन दबाओ।";
         if(!verifySecret(password, u.optString("salt"), u.optString("hash")))
             return "पासवर्ड गलत है। फिर से लिखो।";
@@ -210,7 +210,11 @@ public final class Store {
     public JSONObject currentUser(){
         String e=sessionEmail(); return e.isEmpty()? null : findUser(e);
     }
-    public boolean isOwner(){ return OWNER_EMAIL.equalsIgnoreCase(sessionEmail()); }
+    public boolean isOwner(){
+        if (!OWNER_EMAIL.equalsIgnoreCase(sessionEmail())) return false;
+        JSONObject user = currentUser();
+        return user != null && !user.optBoolean("disabled") && "google".equals(user.optString("provider"));
+    }
     public boolean isManager(){
         String e=sessionEmail(); if(e.isEmpty()) return false;
         String entEm=p.getString("server_ent_email","");

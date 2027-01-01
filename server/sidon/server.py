@@ -29,10 +29,13 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(body)
     def do_GET(self):
         if self.path == "/health":
-            self._send_json({"ok": True, "sidon": not MOCK, "mock": MOCK, "auth": bool(API_KEY)})
+            self._send_json({"ok": bool(API_KEY) or MOCK, "sidon": bool(API_KEY) and not MOCK, "mock": MOCK, "auth": bool(API_KEY)})
         else:
             self._send_json({"error": "not_found"}, 404)
     def do_POST(self):
+        self.close_connection = True
+        if not API_KEY and not MOCK:
+            self._send_json({"error": "not_configured"}, 503); return
         if self.path != "/enhance":
             self._send_json({"error": "not_found"}, 404); return
         if API_KEY:
@@ -49,7 +52,7 @@ class H(BaseHTTPRequestHandler):
         if n > MAX_BYTES:
             self._send_json({"error": "payload_too_large"}, 413); return
         data = self.rfile.read(n)
-        if len(data) < 1000 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        if len(data) != n or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
             self._send_json({"error": "invalid_wav"}, 400); return
         try:
             out = data if MOCK else self.run_sidon(data)

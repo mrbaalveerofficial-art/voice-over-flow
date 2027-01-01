@@ -13,10 +13,16 @@ public final class AudioUtil {
     private AudioUtil() {}
 
     public static void writeWav(File out, byte[] pcm) throws IOException {
-        try (FileOutputStream fos = new FileOutputStream(out)) {
-            writeHeader(fos, pcm.length);
-            fos.write(pcm);
-        }
+        if (pcm == null || pcm.length == 0 || pcm.length % 2 != 0)
+            throw new IOException("Incomplete PCM");
+        File tmp = File.createTempFile("wav", ".tmp", out.getAbsoluteFile().getParentFile());
+        try {
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                writeHeader(fos, pcm.length);
+                fos.write(pcm);
+            }
+            if (!tmp.renameTo(out)) throw new IOException("Cannot replace WAV");
+        } finally { tmp.delete(); }
     }
 
     private static void writeHeader(FileOutputStream fos, int dataLen) throws IOException {
@@ -88,7 +94,7 @@ public final class AudioUtil {
     public static void writeWavFromPcmFile(File out, File rawPcm) throws IOException {
         if (out == null) throw new IOException("Output file is null");
         long dataLen = (rawPcm != null && rawPcm.exists()) ? rawPcm.length() : 0;
-        dataLen -= (dataLen % 2); // keep 16-bit frame alignment
+        if (dataLen < 2 || dataLen % 2 != 0) throw new IOException("Incomplete recording"); // keep 16-bit frame alignment
         if (dataLen > 0x7FFFFFD0L) throw new IOException("Audio exceeds 2 GiB WAV limit");
         File dir = out.getParentFile();
         if (dir != null) dir.mkdirs();
@@ -110,14 +116,8 @@ public final class AudioUtil {
                     }
                 }
             }
-            if (out.exists()) out.delete();
-            if (!tmp.renameTo(out)) {
-                try (FileInputStream in = new FileInputStream(tmp);
-                     FileOutputStream fos = new FileOutputStream(out)) {
-                    byte[] buf = new byte[8192]; int r;
-                    while ((r = in.read(buf)) > 0) fos.write(buf, 0, r);
-                }
-            }
+            if (tmp.length() != dataLen + 44 || !tmp.renameTo(out))
+                throw new IOException("Incomplete WAV write");
             ok = true;
         } finally {
             if (!ok || tmp.exists()) tmp.delete();
@@ -166,160 +166,44 @@ public final class AudioUtil {
         return out;
     }
 
-    /**
-     * Final enhance + merge, only at the end: trim each take's excess edge
-     * silence, lift loudness, join with natural ~260 ms gaps. Atomic temp output.
-     */
-    public static void mergeFinal(List<File> takes, File out) throws IOException {
-        int gapFrames = SAMPLE_RATE * 260 / 1000;
-        File dir = out.getParentFile();
-        if (dir != null) dir.mkdirs();
-        File bodyTmp = File.createTempFile(out.getName() + ".", ".body.tmp", dir);
-        File wavTmp = File.createTempFile(out.getName() + ".", ".wav.tmp", dir);
-        long total = 0;
-        boolean first = true;
-        byte[] silence = new byte[8192];
+    /** Stream the original samples, including quiet edges. Only insert the selected gaps. */
+    public static void mergeFinal(List<File> takes, File out, int[] gapsMs) throws IOException {
+        if (takes.isEmpty() || gapsMs.length != takes.size() - 1)
+            throw new IOException("Invalid take list");
+        File tmp = File.createTempFile("mix", ".tmp", out.getAbsoluteFile().getParentFile());
         try {
-            try (FileOutputStream fos = new FileOutputStream(bodyTmp)) {
-                for (File t : takes) {
-                    if (t == null || !t.exists()) continue;
-                    WavInfo wi = parseWav(t);
-                    long dataOff = wi.valid ? wi.dataOffset : 44;
-                    long frames = wi.valid ? wi.dataLength / 2 : Math.max(0, (t.length() - 44) / 2);
-                    if (frames <= 0) continue;
-                    long[] bounds = trimBounds(t, dataOff, frames);
-                    long from = bounds[0], to = bounds[1];
-                    if (to < from) continue;
-                    int peak = peakInRange(t, dataOff, from, to);
-                    double gain = 1.0;
-                    if (peak > 0) {
-                        double target = 32767 * 0.89;
-                        gain = Math.min(target / peak, 4.0);
-                        if (gain > 0.99 && gain <= 1.01) gain = 1.0;
-                    }
-                    if (!first) {
-                        long gapBytes = gapFrames * 2L;
-                        while (gapBytes > 0) {
-                            int n = (int) Math.min(silence.length, gapBytes);
-                            fos.write(silence, 0, n);
-                            gapBytes -= n;
-                            total += n;
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                writeHeader(fos, 0);
+                byte[] buf = new byte[16384];
+                for (int i = 0; i < takes.size(); i++) {
+                    File t = takes.get(i);
+                    WavInfo w = parseWav(t);
+                    if (!w.valid || w.dataLength % 2 != 0 || w.channels != 1
+                            || w.bits != 16 || w.audioFormat != 1 || w.sampleRate != SAMPLE_RATE)
+                        throw new IOException("Missing or invalid take " + (i + 1));
+                    if (i > 0) fos.write(new byte[SAMPLE_RATE * gapsMs[i - 1] / 1000 * 2]);
+                    try (RandomAccessFile in = new RandomAccessFile(t, "r")) {
+                        in.seek(w.dataOffset);
+                        long left = w.dataLength;
+                        while (left > 0) {
+                            int n = (int)Math.min(buf.length, left);
+                            in.readFully(buf, 0, n);
+                            fos.write(buf, 0, n);
+                            left -= n;
                         }
                     }
-                    total += copyRangeWithGain(t, dataOff, from, to, gain, fos);
-                    first = false;
                 }
             }
-            if (total > 0x7FFFFFD0L) throw new IOException("Merged WAV exceeds 2 GiB limit");
-            try (FileOutputStream fos = new FileOutputStream(wavTmp);
-                 FileInputStream fis = new FileInputStream(bodyTmp)) {
-                writeHeader(fos, (int) total);
-                byte[] buf = new byte[8192];
-                int r;
-                while ((r = fis.read(buf)) > 0) fos.write(buf, 0, r);
+            long size = tmp.length() - 44;
+            if (size <= 0 || size > 0x7FFFFFD0L) throw new IOException("Invalid mix length");
+            try (RandomAccessFile wav = new RandomAccessFile(tmp, "rw")) {
+                wav.seek(4);
+                wav.writeInt(Integer.reverseBytes((int)size + 36));
+                wav.seek(40);
+                wav.writeInt(Integer.reverseBytes((int)size));
             }
-            if (out.exists()) out.delete();
-            if (!wavTmp.renameTo(out)) {
-                try (FileInputStream in = new FileInputStream(wavTmp);
-                     FileOutputStream fos = new FileOutputStream(out)) {
-                    byte[] buf = new byte[8192]; int r;
-                    while ((r = in.read(buf)) > 0) fos.write(buf, 0, r);
-                }
-            }
-        } finally {
-            bodyTmp.delete();
-            wavTmp.delete();
-        }
-    }
-
-    /** First/last non-silent frame (60 ms pad kept), odd-byte-safe chunked scan. */
-    private static long[] trimBounds(File wav, long dataOffset, long frames) throws IOException {
-        int threshold = 350;
-        long first = -1, last = -1, idx = 0;
-        try (RandomAccessFile raf = new RandomAccessFile(wav, "r")) {
-            raf.seek(dataOffset);
-            long rem = frames * 2L;
-            byte[] buf = new byte[8192];
-            int carryLen = 0;
-            while (rem > 0) {
-                int want = (int) Math.min(buf.length - carryLen, rem);
-                int r = raf.read(buf, carryLen, want);
-                if (r <= 0) break;
-                rem -= r;
-                int avail = carryLen + r;
-                int even = avail & ~1;
-                for (int i = 0; i < even; i += 2) {
-                    int v = (buf[i] & 0xFF) | (buf[i + 1] << 8);
-                    if (Math.abs(v) >= threshold) {
-                        if (first < 0) first = idx;
-                        last = idx;
-                    }
-                    idx++;
-                }
-                if (avail > even) { buf[0] = buf[even]; carryLen = 1; } else carryLen = 0;
-            }
-        }
-        if (first < 0) return new long[]{0, frames - 1}; // all quiet: keep
-        long pad = SAMPLE_RATE * 60L / 1000;
-        return new long[]{Math.max(0, first - pad),
-                Math.min(frames - 1, last + pad)};
-    }
-
-    private static int peakInRange(File wav, long dataOffset, long from, long to) throws IOException {
-        int peak = 0;
-        try (RandomAccessFile raf = new RandomAccessFile(wav, "r")) {
-            raf.seek(dataOffset + from * 2);
-            long remaining = (to - from + 1) * 2;
-            byte[] buf = new byte[8192];
-            int carryLen = 0;
-            while (remaining > 0) {
-                int r = raf.read(buf, carryLen, (int) Math.min(buf.length - carryLen, remaining));
-                if (r <= 0) break;
-                remaining -= r;
-                int avail = carryLen + r;
-                int even = avail & ~1;
-                for (int i = 0; i < even; i += 2) {
-                    int v = (buf[i] & 0xFF) | (buf[i + 1] << 8);
-                    peak = Math.max(peak, Math.abs(v));
-                }
-                if (avail > even) { buf[0] = buf[even]; carryLen = 1; } else carryLen = 0;
-            }
-        }
-        return peak;
-    }
-
-    private static long copyRangeWithGain(File wav, long dataOffset, long from, long to,
-                                          double gain, FileOutputStream fos)
-            throws IOException {
-        long written = 0;
-        try (RandomAccessFile raf = new RandomAccessFile(wav, "r")) {
-            raf.seek(dataOffset + from * 2);
-            long remaining = (to - from + 1) * 2;
-            byte[] buf = new byte[8192];
-            int carryLen = 0;
-            while (remaining > 0) {
-                int r = raf.read(buf, carryLen, (int) Math.min(buf.length - carryLen, remaining));
-                if (r <= 0) break;
-                remaining -= r;
-                int avail = carryLen + r;
-                int even = avail & ~1;
-                if (gain != 1.0) {
-                    for (int i = 0; i < even; i += 2) {
-                        int v = (buf[i] & 0xFF) | (buf[i + 1] << 8);
-                        int o = (int) Math.round(v * gain);
-                        o = Math.max(-32768, Math.min(32767, o));
-                        buf[i] = (byte) o;
-                        buf[i + 1] = (byte) (o >> 8);
-                    }
-                }
-                if (even > 0) {
-                    fos.write(buf, 0, even);
-                    written += even;
-                }
-                if (avail > even) { buf[0] = buf[even]; carryLen = 1; } else carryLen = 0;
-            }
-        }
-        return written;
+            if (!tmp.renameTo(out)) throw new IOException("Cannot save mix");
+        } finally { tmp.delete(); }
     }
 
     public static long durationMs(File wav) {
@@ -362,7 +246,7 @@ public final class AudioUtil {
             }
             double frms = Math.sqrt(fs / frame);
             totalFrames++;
-            if (frms > 180) voiceFrames++; // about -45 dBFS
+            if (frms > 65) voiceFrames++;
         }
         for (int i = 0; i < frames; i++) {
             int raw = sample(pcm, i);
@@ -376,7 +260,7 @@ public final class AudioUtil {
         st.rmsDb = 20 * Math.log10(Math.max(1e-6, st.rms / 32768.0));
         st.peakDb = 20 * Math.log10(Math.max(1e-6, st.peak / 32768.0));
         st.voiceRatio = totalFrames > 0 ? (double) voiceFrames / totalFrames : 0;
-        st.silent = (st.rms < 90 && st.voiceRatio < 0.03) || (st.peak < 350 && st.voiceRatio < 0.03);
+        st.silent = st.peak < 90 || (st.rms < 45 && st.voiceRatio < 0.03);
         st.level = (int) Math.max(0, Math.min(100, Math.round((st.peakDb + 50.0) * 2.0)));
         return st;
     }
@@ -436,7 +320,7 @@ public final class AudioUtil {
                         peak = Math.max(peak, Math.abs(v));
                         frameSum += sq;
                         if (++frameCount == frame) {
-                            if (Math.sqrt(frameSum / frame) > 180) voiceFrames++;
+                            if (Math.sqrt(frameSum / frame) > 65) voiceFrames++;
                             totalFrames++;
                             frameSum = 0; frameCount = 0;
                         }
@@ -449,7 +333,7 @@ public final class AudioUtil {
             st.rmsDb = 20 * Math.log10(Math.max(1e-6, st.rms / 32768.0));
             st.peakDb = 20 * Math.log10(Math.max(1e-6, st.peak / 32768.0));
             st.voiceRatio = totalFrames > 0 ? (double) voiceFrames / totalFrames : 0;
-            st.silent = (st.rms < 90 && st.voiceRatio < 0.03) || (st.peak < 350 && st.voiceRatio < 0.03);
+            st.silent = st.peak < 90 || (st.rms < 45 && st.voiceRatio < 0.03);
             st.level = (int) Math.max(0, Math.min(100, Math.round((st.peakDb + 50.0) * 2.0)));
             return st;
         } catch (Exception e) {
@@ -472,7 +356,7 @@ public final class AudioUtil {
                 byte[] buf = new byte[8192];
                 long idx = 0;
                 int carryLen = 0;
-                while (rem > 0) {
+                while (rem > 0 && !Thread.currentThread().isInterrupted()) {
                     int r = raf.read(buf, carryLen, (int) Math.min(buf.length - carryLen, rem));
                     if (r <= 0) break;
                     rem -= r;
@@ -750,7 +634,8 @@ public final class AudioUtil {
                     fmtSeen = true;
                 } else if ("data".equals(id)) {
                     w.dataOffset = pos + 8;
-                    w.dataLength = Math.max(0, Math.min(size, fileLen - w.dataOffset));
+                    if (size > fileLen - w.dataOffset) return w;
+                    w.dataLength = size;
                     dataSeen = true;
                 }
                 if (fmtSeen && dataSeen) break;
@@ -885,7 +770,7 @@ public final class AudioUtil {
         for (int i = 0; i < frames; i++) mean += sample(pcm, i);
         mean /= frames;
         Stats st = analyse(pcm);
-        int threshold = Math.max(120, (int) (st.peak * 0.02));
+        int threshold = Math.max(35, (int) (st.peak * 0.01));
         int first = 0, last = frames - 1;
         while (first < frames && Math.abs(sample(pcm, first) - mean) < threshold) first++;
         while (last > first && Math.abs(sample(pcm, last) - mean) < threshold) last--;

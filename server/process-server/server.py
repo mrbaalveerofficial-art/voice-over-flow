@@ -15,7 +15,6 @@ API key only from env API_KEY. Never log it.
 import hmac
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -45,7 +44,7 @@ os.makedirs(ORIG, exist_ok=True)
 VAD_THRESHOLD = 0.4
 VAD_MIN_SILENCE_MS = 700
 VAD_SPEECH_PAD_MS = 250
-OK_SCORE = 80
+OK_SCORE = 50
 
 _asr = None
 _vad = None
@@ -128,7 +127,17 @@ def score(script: str, heard: str) -> float:
     a, b = roman(script), roman(heard)
     if not a or not b:
         return 0.0
-    return round(max(fuzz.ratio(a, b), fuzz.token_sort_ratio(a, b)), 1)
+    # Ordered word coverage. Count each heard word at most once.
+    expected, spoken = a.split(), b.split()
+    previous = [0] * (len(spoken) + 1)
+    for word in expected:
+        row = [0]
+        for j, token in enumerate(spoken):
+            same = word == token or (min(len(word), len(token)) >= 5
+                                      and fuzz.ratio(word, token) >= 80)
+            row.append(max(previous[j + 1], row[-1], previous[j] + int(same)))
+        previous = row
+    return round(100 * previous[-1] / len(expected), 1)
 
 
 @app.get("/health")
@@ -151,7 +160,6 @@ def process(audio: UploadFile = File(...), script: str = Form(...),
     check_key(x_api_key)
     _cleanup_old_files()
     t0 = time.time()
-    asr, vad = load_models()
     name = uuid.uuid4().hex + ".wav"
     lang = None if (language or "auto").lower() in ("auto", "") else language
     with tempfile.TemporaryDirectory() as d:
@@ -171,12 +179,14 @@ def process(audio: UploadFile = File(...), script: str = Form(...),
                 f.write(chunk)
         if size < 1000:
             raise HTTPException(400, "audio khaali hai")
-        shutil.copyfile(raw, os.path.join(ORIG, name))  # original safe
         try:
             ffmpeg("-i", raw, "-ac", "1", "-ar", "16000", mono)
+        except subprocess.TimeoutExpired:
+            raise HTTPException(504, "audio decode timed out")
         except subprocess.CalledProcessError:
             raise HTTPException(400, "audio decode nahi hua")
 
+        asr, vad = load_models()
         # 1. Words check + VAD + enhancement serialized to protect shared model instances
         with _infer_lock:
             t_asr = time.time()
@@ -243,9 +253,10 @@ def process(audio: UploadFile = File(...), script: str = Form(...),
             raise HTTPException(422, "bolne wala hissa nahi mila")
         joined = np.concatenate(pieces)
         guardrail_fallback = False
-        # Preserve full enhanced audio if VAD ever strips >60% of a >2s recording
-        if raw_dur > 2.0 and (len(joined) / float(sr)) < raw_dur * 0.40:
-            joined = data
+        # Restore the actual input if either enhancement or trimming lost too much.
+        if len(joined) / float(sr) < raw_dur * 0.60:
+            joined, sr = _audio, 16000
+            used = "original audio"
             guardrail_fallback = True
         sf.write(cut, joined, sr)
 
@@ -255,7 +266,7 @@ def process(audio: UploadFile = File(...), script: str = Form(...),
             ffmpeg("-i", cut, "-af", "loudnorm=I=-16:TP=-1.5", "-ar", "48000", final_out)
         else:
             ffmpeg("-i", cut, "-af", "highpass=f=70,loudnorm=I=-16:TP=-1.5", "-ar", "48000", final_out)
-    return {"heard": heard, "score": match, "ok": match >= OK_SCORE,
+    return {"heard": heard, "score": match, "ok": match > OK_SCORE,
             "file": name, "language": getattr(info, "language", None),
             "enhancer": used, "guardrail_fallback": guardrail_fallback,
             "timings": {"asr_s": asr_s, "enhance_s": enh_s,

@@ -1,30 +1,29 @@
-## Getting started
-Paste your script, lock it, speak line by line. The app checks every line and joins perfect takes into one ready voice-over.
+## रिकॉर्डिंग शुरू करो
+साइन इन करके स्क्रिप्ट पेस्ट करो। लाइन की लंबाई चुनो। लॉक करने के लिए इंटरनेट चालू रखो। उसके बाद रिकॉर्डिंग, जाँच और सफ़ाई फोन पर होती हैं।
 
-## Hold and Tap mic
-Hold mode: press and hold the big round mic, speak, release to check. Tap mode: tap once to start, tap again to stop. Switch with the Hold/Tap buttons above the mic.
+## एक-एक लाइन
+लाइन सुनो। होल्ड में माइक दबाकर बोलो और छोड़ो। टैप में एक बार दबाकर शुरू करो और फिर दबाकर रोको। आधे से ज़्यादा शब्द मिले तो लाइन सही है। प्रीव्यू सुनो, आगे बढ़ो या फिर बोलो। आवाज़ सही है लेकिन शब्द समझ नहीं आए तो वही टेक फिर जाँच सकते हो।
 
-## Line suno
-Tap Line suno beside the mic to hear the line before speaking. Mic tap stops the voice instantly.
+## फुल स्क्रिप्ट
+हर हिस्से का अलग नंबर वाला टेक बनाओ। किसी भी टेक को सुनो, बदलो या हटाओ। इसी सेशन में आख़िरी हटाया या बदला हुआ टेक वापस ला सकते हो। सब तैयार हों तो फाइनल वॉइस ओवर बनाओ दबाओ।
 
-## Internet rule
-The app opens offline, but locking a script, final enhance and download need internet approval from the server, because ads need internet.
+## जोड़ सुनो
+पिछले टेक के आख़िरी तीन सेकंड और अगले टेक के पहले तीन सेकंड सुनो। आवाज़ या रफ़्तार बदल रही हो तो बस वही टेक फिर बोलो।
 
-## Noise and silence
-Takes stay raw while recording. Only at the end the app analyses the whole audio, enhances it, and cuts silence naturally.
+## आख़िरी सफ़ाई
+टेक पहले जुड़ते हैं। फिर शोर और लंबे विराम कम होते हैं। आवाज़ सुनो, डाउनलोड करो या शेयर करो। कोई लाइन बदलनी हो तो उसका रीटेक करो। बाकी टेक अपनी जगह रहते हैं।
 
-## Gemini free key
-Home card opens Google AI Studio with your same Gmail. Create the free key, copy it, come back, paste and test.
+## Recording
+Sign in, paste the script, choose a line length and connect to lock the script. Use Hold or Tap to record. Listen to the result, keep it or retake. A match must exceed half the script words.
 
-## AI Assistant
-Ask by voice or text for hooks, titles and line help. With a Gemini key it answers smartly in Hindi.
+## Full Script
+Record separate numbered takes. Play, replace or delete individual takes before choosing Produce Voice Over. Undo restores the last deleted or replaced take during the active session.
 
-## Founder control
-Only the founder Gmail sees PIN and Owner Control: maintenance, users, premium, managers, ads, support inbox, audit.
+## Hear transition
+Listen to the last three seconds of one take and the first three seconds of the next. Retake just the part that needs work.
 
-## Fresh account
-Every new user gets a fresh empty account. Your scripts and recordings stay only in your account.
+## Final track
+The original takes stay raw. Noise and pause cleanup run on the joined recording. Review, retake, download or share. If cleanup fails, keep the raw track or retry.
 
-## Privacy
-Microphone is used only to record your voice when you tap record, never in background. Voice Over Flow by Social Whisper.
-
+## Help Center
+Send feedback or email socialwhisper88@gmail.com. Live Chat is coming soon.

@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
 <title>Voice Over Flow — Google Sign-In</title>
 <style>
 body{font-family:system-ui,sans-serif;background:#0B1226;color:#eef2ff;margin:0;padding:48px 20px;text-align:center}
@@ -16,12 +17,13 @@ p{max-width:520px;margin:12px auto;line-height:1.6;color:#c7d2fe}
 <body>
 <h1>Voice Over Flow</h1>
 <p><strong>by Social Whisper</strong></p>
-<p class="big" id="msg">Sign-in complete. Now go back to the Voice Over Flow app.<br>साइन-इन पूरा हो गया। अब वॉइस ओवर फ्लो ऐप में वापस जाओ।</p>
+<p class="big" id="msg" role="status">Returning to Voice Over Flow…<br>ऐप से संपर्क हो रहा है…</p>
 <a class="btn" id="open" href="#">Open Voice Over Flow / ऐप खोलो</a>
 <p class="small">The app will finish sign-in by itself when you return to it. The button above is only a shortcut.<br>ऐप में वापस जाते ही साइन-इन अपने आप पूरा हो जाएगा। ऊपर वाला बटन सिर्फ़ शॉर्टकट है।</p>
 <script>
 (function () {
   var q = new URLSearchParams(window.location.search);
+  history.replaceState(null, '', location.pathname);
   var code = q.get('code') || '';
   var state = q.get('state') || '';
   var error = q.get('error') || '';
@@ -46,6 +48,7 @@ p{max-width:520px;margin:12px auto;line-height:1.6;color:#c7d2fe}
     openBtn.setAttribute('href', 'com.socialwhisper.voiceoverflow://oauth2redirect?' + params.toString());
   } else {
     openBtn.style.display = 'none';
+    document.querySelector(".small").hidden = true;
   }
 
   if (error && !code) {
@@ -69,13 +72,20 @@ p{max-width:520px;margin:12px auto;line-height:1.6;color:#c7d2fe}
   });
 
   function postResult(attempt) {
+    var controller = new AbortController();
+    var timer = setTimeout(function () { controller.abort(); }, 6500);
     fetch('/api/oauth-callback-store', {
+      signal: controller.signal,
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: payload
     }).then(function (resp) {
+      clearTimeout(timer);
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      if (code) msgEl.textContent = 'Return to the app to finish signing in. साइन-इन पूरा करने के लिए ऐप में वापस जाओ।';
     }).catch(function () {
+      clearTimeout(timer);
+      if (error && !code) return;
       if (attempt < 1) {
         setTimeout(function () { postResult(attempt + 1); }, 800);
       } else {

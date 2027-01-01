@@ -1,22 +1,19 @@
-# Architecture
+# Voice Over Flow
 
-## Android app (`android/`)
-Native Java app, package `com.socialwhisper.voiceoverflow`, minSdk 24, targetSdk 34.
-Manual build (aapt2 → javac → R8 → zipalign → apksigner) in `android/build.sh`; no Gradle.
+## Recording on Android
 
-Core systems:
-- **Studio**: line-by-line recording, hold/tap mic, slide-up lock, instant capture, inline Preview/Next/Retake + mic.
-- **Checker**: on-device whisper.cpp (ggml-base-q5_1 bundled at build time) primary; majority-of-words pass; Hindi/English/number normalization; Gemini + process-server are optional fallbacks, never required.
-- **Final pipeline**: raw takes preserved; final rebuilt from raw takes in order; noise reduction + conservative long-dead-air cut; duration guardrail falls back to raw.
-- **Accounts**: Google sign-in via web OAuth + HTTPS callback + polling; per-account namespaced storage; owner-only control.
-- **Server gates**: script lock + health check against the public Worker; ads placeholder for non-premium online users.
+Studio stores separate 16 kHz mono PCM WAV takes. The line index determines the position in the mix. A new take gets its own file so a replacement cannot overwrite another slot after line edits. The user can preview and keep a replacement or record it again. Full Script uses a separate ordered list of numbered takes. Practice does not replace the saved session.
 
-## Web + Worker (`web/`)
-Static homepage/privacy/terms + single Cloudflare Worker (`_worker.js`) serving the site and
-`/api/*` endpoints (health, lock-check, OAuth token exchange, support, premium, ads config).
-Secrets live in Cloudflare environment variables only.
+The phone checks a copy of a take using Whisper. TextUtil aligns normalized words, including split and joined forms. A majority requires strictly more than half the expected words. A failed check permits review. Missing audio needs a retake. Android voice reading is on by default and can be switched off. Hindi guidance requires Hindi TTS data on the phone.
 
-## Process server (`server/`)
-Optional FastAPI service for heavier work (enhancement, checking) when deployed on a public
-HTTPS host. API key via environment + `x-api-key` header. Not required for core app use.
-Honest labelling rule: a substitute engine is never presented as the named system.
+AudioUtil streams the raw takes with selected pauses into a temporary WAV and replaces the raw track after a complete write. Dsp analyzes the whole track, reduces noise, trims pauses and balances levels. A result under 60% of the joined duration triggers raw fallback. Cancellation, limited heap space and processing errors can also yield a raw track. A failed save never indicates success.
+
+## Account and network boundaries
+
+The Android session selects account-specific preferences and files. Owner Control checks the Google owner profile and a local PIN. The Worker separately verifies Google identity for privileged API requests. The PIN stays on the device. Script lock requires server approval. The installation signature checks request consistency and freshness. It is not proof of Google identity.
+
+The public website includes a bilingual recording guide, Help Center and OAuth callback. The Worker handles lock checks, sign-in, feedback, role permissions and published updates. A version number or URL alone cannot publish an update. Live Chat remains a future feature.
+
+## Optional services
+
+The Python services are independent experiments. Android does not send recorded takes to them or require them for final processing. No GPU hosting or API key is required for the Android recording path.
