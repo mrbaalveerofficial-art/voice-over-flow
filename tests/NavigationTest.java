@@ -256,6 +256,175 @@ public class NavigationTest {
         android.content.Intent mail = chooser.getParcelableExtra(android.content.Intent.EXTRA_INTENT);
         assertTrue(mail.getDataString().startsWith("mailto:socialwhispercontact@gmail.com?"));
     }
+    OnlineAccess approveForRecording() throws Exception {
+        android.app.Activity screen = Robolectric.buildActivity(android.app.Activity.class).setup().get();
+        android.net.ConnectivityManager cm = (android.net.ConnectivityManager)screen.getSystemService(android.content.Context.CONNECTIVITY_SERVICE);
+        org.robolectric.shadows.ShadowConnectivityManager shadow = org.robolectric.shadow.api.Shadow.extract(cm);
+        android.net.Network n = cm.getActiveNetwork();
+        assertNotNull(n);
+        android.net.NetworkCapabilities caps = org.robolectric.shadows.ShadowNetworkCapabilities.newInstance();
+        org.robolectric.shadows.ShadowNetworkCapabilities sc = org.robolectric.shadow.api.Shadow.extract(caps);
+        sc.addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        shadow.setNetworkCapabilities(n,caps);
+        sc.addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+        int[] events = new int[3];
+        java.util.concurrent.atomic.AtomicBoolean server = new java.util.concurrent.atomic.AtomicBoolean(true);
+        OnlineAccess gate = new OnlineAccess(screen, new OnlineAccess.Listener() {
+            public void approved() { events[0]++; }
+            public void interrupted() { events[1]++; }
+            public void announceError() { events[2]++; }
+        }, network -> server.get());
+        set("online",gate);
+        gate.start();
+        for (int i=0;i<100 && !gate.allowed();i++) {
+            Thread.sleep(10);
+            org.robolectric.shadows.ShadowLooper.getShadowMainLooper().idle();
+        }
+        assertTrue(gate.allowed());
+        app.getWindowManager().addView(app.getWindow().getDecorView(),new WindowManager.LayoutParams());
+        return gate;
+    }
+    void awaitSave() throws Exception {
+        for (int i=0;i<200 && (boolean)get("savingTake");i++) {
+            Thread.sleep(10);
+            org.robolectric.shadows.ShadowLooper.getShadowMainLooper().idle();
+        }
+        assertFalse((boolean)get("savingTake"));
+    }
+    @SuppressWarnings("unchecked")
+    @Test public void suppliedTranscriptThroughReview() throws Exception {
+        studio(false);
+        OnlineAccess gate = approveForRecording();
+        set("current",0);
+        set("lines",java.util.Arrays.asList("आज हम घर जाते हैं","दूसरी लाइन"));
+        byte[] pcm = new byte[128000];
+        for (int i=0;i<pcm.length;i++) pcm[i]=(byte)i;
+        java.io.File raw = new java.io.File((java.io.File)run("takesDir"),"check.pcm");
+        java.nio.file.Files.write(raw.toPath(),pcm);
+        set("recordTempFile",raw);
+        set("recording",true);
+        set("takeSeq",(int)get("takeSeq")+1);
+        ((java.util.List<String>)get("heardAlternatives")).add("आज हम घर जाते हैं");
+        long start=System.nanoTime();
+        run("stopAndCheck");
+        awaitSave();
+        require("Preview");
+        long elapsed=System.nanoTime()-start;
+        System.out.println("Robolectric stop to review, supplied transcript (no ASR): "+elapsed/1e6+" ms");
+        assertEquals("PASS",get("lastVerdict"));
+        assertEquals(100,get("lastMatchPct"));
+        click("Next line");
+        assertEquals(1,get("current"));
+        assertArrayEquals(pcm,AudioUtil.readPcm(((java.io.File[])get("takes"))[0]));
+        gate.stop();
+    }
+    void awaitFinal() throws Exception {
+        for (int i=0;i<200 && ((java.util.concurrent.atomic.AtomicBoolean)get("mixing")).get();i++) {
+            Thread.sleep(10);
+            org.robolectric.shadows.ShadowLooper.getShadowMainLooper().idle();
+        }
+        require(Lang.t("download"));
+    }
+    @SuppressWarnings("unchecked")
+    @Test public void lineEightReplacement() throws Exception {
+        studio(false);
+        OnlineAccess gate = approveForRecording();
+        java.io.File[] takes = new java.io.File[9];
+        java.util.List<String> lines = new java.util.ArrayList<>();
+        for (int i=0;i<9;i++) {
+            lines.add("आज हम घर जाते हैं");
+            takes[i] = wav("line"+i);
+            byte[] pcm = new byte[3200];
+            java.util.Arrays.fill(pcm,(byte)(10+i));
+            AudioUtil.writeWav(takes[i],pcm);
+        }
+        set("lines",lines);
+        set("takes",takes);
+        set("failCounts",new int[9]);
+        set("firstTry",new boolean[9]);
+        set("lockedTakes",new boolean[9]);
+        run("mergeAndShowFinal");
+        awaitFinal();
+        java.io.File output = (java.io.File)run("finalFile");
+        byte[] original = AudioUtil.readPcm(output);
+        java.io.File old = takes[7];
+        java.util.ArrayList<View> buttons = new java.util.ArrayList<>();
+        app.findViewById(android.R.id.content).findViewsWithText(buttons,"Retake",View.FIND_VIEWS_WITH_TEXT);
+        buttons.removeIf(v -> !(v instanceof Button));
+        assertEquals(9,buttons.size());
+        assertTrue(buttons.get(7).performClick());
+        assertEquals(7,get("current"));
+        assertEquals(View.VISIBLE,((View)get("micButton")).getVisibility());
+        java.io.File pcm = new java.io.File((java.io.File)run("takesDir"),"eight.pcm");
+        byte[] changed = new byte[3200];
+        for (int i=0;i<changed.length;i++) changed[i]=(byte)i;
+        java.nio.file.Files.write(pcm.toPath(),changed);
+        set("recordTempFile",pcm);
+        set("recording",true);
+        set("takeSeq",(int)get("takeSeq")+1);
+        ((java.util.List<String>)get("heardAlternatives")).add("आज हम घर जाते हैं");
+        run("stopAndCheck");
+        awaitSave();
+        awaitFinal();
+        assertNotEquals(old,takes[7]);
+        assertEquals(old,get("undoTakeBackup"));
+        byte[] expected = original.clone();
+        int offset = 7*((original.length-3200)/8);
+        System.arraycopy(changed,0,expected,offset,changed.length);
+        assertArrayEquals(expected,AudioUtil.readPcm(output));
+        click(Lang.t("undo"));
+        awaitFinal();
+        assertArrayEquals(original,AudioUtil.readPcm(output));
+        gate.stop();
+    }
+    @Test public void numberedReplacementFromFinal() throws Exception {
+        java.util.List<java.io.File> files = studio(true);
+        OnlineAccess gate = approveForRecording();
+        java.io.File old = files.get(0), second = files.get(1);
+        run("mergeAndShowFinal");
+        awaitFinal();
+        click("Review or replace");
+        assertTrue(clickExactButton(app.findViewById(android.R.id.content),"Retake"));
+        assertEquals(0,get("fullRetakeIndex"));
+        java.io.File pcm = new java.io.File((java.io.File)run("takesDir"),"new.pcm");
+        byte[] changed = new byte[3200];
+        for (int i=0;i<changed.length;i++) changed[i]=(byte)i;
+        java.nio.file.Files.write(pcm.toPath(),changed);
+        set("recordTempFile",pcm);
+        set("recording",true);
+        set("takeSeq",(int)get("takeSeq")+1);
+        run("stopAndCheck");
+        awaitSave();
+        awaitFinal();
+        assertNotEquals(old,files.get(0));
+        assertEquals(second,files.get(1));
+        assertEquals(2,files.size());
+        assertArrayEquals(changed,java.util.Arrays.copyOf(AudioUtil.readPcm((java.io.File)run("finalFile")),changed.length));
+        click("Undo retake");
+        awaitFinal();
+        assertEquals(old,files.get(0));
+        gate.stop();
+    }
+    @Test public void budgetIncludesSavingAndPreservesCandidate() throws Exception {
+        studio(false);
+        java.io.File take=wav("slow");
+        set("pendingTakeFile",take);
+        set("pendingTakeLine",1);
+        set("takeSeq",4);
+        set("checking",true);
+        set("checkStartedAt",android.os.SystemClock.elapsedRealtime());
+        org.robolectric.shadows.ShadowLooper.getShadowMainLooper().idleFor(java.time.Duration.ofMillis(1300));
+        run("armVerdictWatchdog",4);
+        org.robolectric.shadows.ShadowLooper.getShadowMainLooper().idleFor(java.time.Duration.ofMillis(1549));
+        assertTrue((boolean)get("checking"));
+        org.robolectric.shadows.ShadowLooper.getShadowMainLooper().idleFor(java.time.Duration.ofMillis(1));
+        assertFalse((boolean)get("checking"));
+        assertEquals("RESCUE",get("lastVerdict"));
+        assertEquals(take,get("pendingTakeFile"));
+        require("Preview");
+        run("judgeTake",take,4);
+        assertEquals("RESCUE",get("lastVerdict"));
+    }
     @Test public void onlineApproval() throws Exception {
         android.app.Activity screen = Robolectric.buildActivity(android.app.Activity.class).setup().get();
         android.net.ConnectivityManager cm = (android.net.ConnectivityManager)screen.getSystemService(android.content.Context.CONNECTIVITY_SERVICE);

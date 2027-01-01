@@ -17,4 +17,4 @@
 - `python3 tests/site.py` uses Playwright and Chromium with local assets.
 - `python3 tests/servers.py` uses the process server Python environment and FFmpeg. ASR and VAD are simulated. Sidon runs in mock mode.
 
-The manifest sets versionCode 49, display version 1.0, minimum SDK 24 and target SDK 36. The shell build uses the platform 34 compile stubs. The release build checks the model digest and expects the existing release signing identity. Keep the native libraries, model, keystore, passwords and APK outside version control.
+The manifest sets versionCode 50, display version 1.0, minimum SDK 24 and target SDK 36. The shell build uses the platform 34 compile stubs. The release build checks the model digest and expects the existing release signing identity. Keep the native libraries, model, keystore, passwords and APK outside version control.
