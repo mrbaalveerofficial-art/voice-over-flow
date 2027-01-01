@@ -198,8 +198,7 @@ async function handleAppConfig(request, env) {
     otp_enabled: otpEnabled(env),
     otp_sender: otpSenderEmail(env),
     live_chat_enabled: live.live_chat_enabled === true,
-    support_email: isValidEmailStr(live.support_email) ? live.support_email.trim()
-      : (isValidEmailStr(env && env.SUPPORT_EMAIL) ? env.SUPPORT_EMAIL.trim() : 'socialwhisper88@gmail.com'),
+    support_email: 'socialwhispercontact@gmail.com',
     your_version: url.searchParams.get('version') || '',
     server_time: new Date().toISOString(),
   });

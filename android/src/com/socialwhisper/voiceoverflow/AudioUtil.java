@@ -168,6 +168,10 @@ public final class AudioUtil {
 
     /** Stream the original samples, including quiet edges. Only insert the selected gaps. */
     public static void mergeFinal(List<File> takes, File out, int[] gapsMs) throws IOException {
+        mergeFinal(takes, out, gapsMs, new java.util.concurrent.atomic.AtomicBoolean());
+    }
+    public static void mergeFinal(List<File> takes, File out, int[] gapsMs,
+                                  java.util.concurrent.atomic.AtomicBoolean cancelled) throws IOException {
         if (takes.isEmpty() || gapsMs.length != takes.size() - 1)
             throw new IOException("Invalid take list");
         File tmp = File.createTempFile("mix", ".tmp", out.getAbsoluteFile().getParentFile());
@@ -186,6 +190,7 @@ public final class AudioUtil {
                         in.seek(w.dataOffset);
                         long left = w.dataLength;
                         while (left > 0) {
+                            if (cancelled.get()) throw new java.io.InterruptedIOException("Join cancelled");
                             int n = (int)Math.min(buf.length, left);
                             in.readFully(buf, 0, n);
                             fos.write(buf, 0, n);
@@ -202,6 +207,7 @@ public final class AudioUtil {
                 wav.seek(40);
                 wav.writeInt(Integer.reverseBytes((int)size));
             }
+            if (cancelled.get()) throw new java.io.InterruptedIOException("Join cancelled");
             if (!tmp.renameTo(out)) throw new IOException("Cannot save mix");
         } finally { tmp.delete(); }
     }
@@ -223,7 +229,7 @@ public final class AudioUtil {
         public double peak;      // 0..32768 scale
         public double rmsDb;     // dBFS
         public double peakDb;    // dBFS
-        public double voiceRatio;// fraction of 20ms frames above -45 dBFS
+        public double voiceRatio;// fraction of 20ms frames above the quiet input threshold
         public double seconds;
         public boolean silent;   // no real voice reached the file
         public boolean clipped;  // peak near full scale (>= 32400)
@@ -246,7 +252,7 @@ public final class AudioUtil {
             }
             double frms = Math.sqrt(fs / frame);
             totalFrames++;
-            if (frms > 65) voiceFrames++;
+            if (frms > 18) voiceFrames++;
         }
         for (int i = 0; i < frames; i++) {
             int raw = sample(pcm, i);
@@ -260,7 +266,7 @@ public final class AudioUtil {
         st.rmsDb = 20 * Math.log10(Math.max(1e-6, st.rms / 32768.0));
         st.peakDb = 20 * Math.log10(Math.max(1e-6, st.peak / 32768.0));
         st.voiceRatio = totalFrames > 0 ? (double) voiceFrames / totalFrames : 0;
-        st.silent = st.peak < 90 || (st.rms < 45 && st.voiceRatio < 0.03);
+        st.silent = st.peak < 32 || (st.rms < 12 && voiceFrames < 3);
         st.level = (int) Math.max(0, Math.min(100, Math.round((st.peakDb + 50.0) * 2.0)));
         return st;
     }
@@ -320,7 +326,7 @@ public final class AudioUtil {
                         peak = Math.max(peak, Math.abs(v));
                         frameSum += sq;
                         if (++frameCount == frame) {
-                            if (Math.sqrt(frameSum / frame) > 65) voiceFrames++;
+                            if (Math.sqrt(frameSum / frame) > 18) voiceFrames++;
                             totalFrames++;
                             frameSum = 0; frameCount = 0;
                         }
@@ -333,7 +339,7 @@ public final class AudioUtil {
             st.rmsDb = 20 * Math.log10(Math.max(1e-6, st.rms / 32768.0));
             st.peakDb = 20 * Math.log10(Math.max(1e-6, st.peak / 32768.0));
             st.voiceRatio = totalFrames > 0 ? (double) voiceFrames / totalFrames : 0;
-            st.silent = st.peak < 90 || (st.rms < 45 && st.voiceRatio < 0.03);
+            st.silent = st.peak < 32 || (st.rms < 12 && voiceFrames < 3);
             st.level = (int) Math.max(0, Math.min(100, Math.round((st.peakDb + 50.0) * 2.0)));
             return st;
         } catch (Exception e) {
@@ -760,9 +766,24 @@ public final class AudioUtil {
         return out;
     }
 
-    /** Trim edge silence (250ms pad kept), DC-remove, peak-normalize to -3 dBFS
+    /** Pick a quiet 40 ms boundary within the final two seconds of an ASR window.
+     * The next window starts at this exact sample. The original WAV is never rewritten. */
+    static int asrWindowEnd(float[] samples, int start) {
+        int end = Math.min(samples.length, start + 20 * SAMPLE_RATE);
+        if (end == samples.length) return end;
+        int split = end;
+        double min = Double.POSITIVE_INFINITY;
+        for (int pos = end; pos >= end - 2 * SAMPLE_RATE; pos -= 320) {
+            double energy = 0;
+            for (int j = pos - 640; j < pos; j++) energy += samples[j] * samples[j];
+            if (energy < min) { min = energy; split = pos - 320; }
+        }
+        return split;
+    }
+
+    /** Trim edge silence (125ms pad kept), DC-remove, peak-normalize to -3 dBFS
      *  (gated on silent takes so room noise is never blown up +32 dB),
-     *  fade edges 5ms, add 200ms silence both ends for endpointing. */
+     *  fade edges 5ms, add 100ms silence both ends for endpointing. */
     public static byte[] prepareForAsr(byte[] pcm) {
         if (pcm == null || pcm.length < 2) return new byte[0];
         int frames = pcm.length / 2;
@@ -770,7 +791,7 @@ public final class AudioUtil {
         for (int i = 0; i < frames; i++) mean += sample(pcm, i);
         mean /= frames;
         Stats st = analyse(pcm);
-        int threshold = Math.max(35, (int) (st.peak * 0.01));
+        int threshold = Math.max(14, (int)Math.min(48, st.peak * 0.005));
         int first = 0, last = frames - 1;
         while (first < frames && Math.abs(sample(pcm, first) - mean) < threshold) first++;
         while (last > first && Math.abs(sample(pcm, last) - mean) < threshold) last--;
@@ -784,7 +805,7 @@ public final class AudioUtil {
             peak = Math.max(peak, Math.abs(sample(pcm, i) - mean));
         double target = 32767 * 0.708; // -3 dBFS
         // Avoid blowing up pure silence/noise (+32 dB) which causes Whisper hallucinations.
-        double maxGain = (st.silent || st.voiceRatio < 0.02) ? 2.0 : 12.0;
+        double maxGain = st.silent ? 1.0 : 48.0;
         double gain = peak > 0 ? Math.min(target / peak, maxGain) : 1.0;
         int silence = SAMPLE_RATE / 10; // 100ms endpointing pad
         int fade = Math.min(count / 4, SAMPLE_RATE / 200); // 5ms fade-in/out
