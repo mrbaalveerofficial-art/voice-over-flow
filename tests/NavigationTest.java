@@ -375,6 +375,38 @@ public class NavigationTest {
         click(Lang.t("undo"));
         awaitFinal();
         assertArrayEquals(original,AudioUtil.readPcm(output));
+        String session=((android.content.SharedPreferences)get("prefs")).getString("session","");
+        run("restoreSession",new org.json.JSONObject(session));
+        require(Lang.t("ready"));
+        assertEquals(9, ((java.io.File[])get("takes")).length);
+        gate.stop();
+    }
+    @Test public void failedFinalCheckNeverMovesToNextLine() throws Exception {
+        studio(false);
+        OnlineAccess gate=approveForRecording();
+        java.io.File[] takes=(java.io.File[])get("takes");
+        java.io.File first=takes[0], second=takes[1];
+        run("mergeAndShowFinal");
+        awaitFinal();
+        click("Retake");
+        assertEquals(0,get("finalRetakeSlot"));
+        java.io.File replacement=wav("review");
+        byte[] voice=new byte[32000];
+        for(int i=0;i<voice.length;i++) voice[i]=(byte)i;
+        AudioUtil.writeWav(replacement,voice);
+        set("pendingTakeFile",replacement);
+        set("pendingTakeLine",0);
+        set("lastTakeStats",AudioUtil.analyse(voice));
+        run("showTakeOptions","FAIL","Different words");
+        assertEquals(first,takes[0]);
+        click("Keep anyway");
+        awaitFinal();
+        assertEquals(replacement,takes[0]);
+        assertEquals(second,takes[1]);
+        click("Retake");
+        click("‹ Download");
+        require(Lang.t("ready"));
+        assertEquals(replacement,takes[0]);
         gate.stop();
     }
     @Test public void numberedReplacementFromFinal() throws Exception {
@@ -415,7 +447,7 @@ public class NavigationTest {
         set("checkStartedAt",android.os.SystemClock.elapsedRealtime());
         org.robolectric.shadows.ShadowLooper.getShadowMainLooper().idleFor(java.time.Duration.ofMillis(1300));
         run("armVerdictWatchdog",4);
-        org.robolectric.shadows.ShadowLooper.getShadowMainLooper().idleFor(java.time.Duration.ofMillis(1549));
+        org.robolectric.shadows.ShadowLooper.getShadowMainLooper().idleFor(java.time.Duration.ofMillis(4199));
         assertTrue((boolean)get("checking"));
         org.robolectric.shadows.ShadowLooper.getShadowMainLooper().idleFor(java.time.Duration.ofMillis(1));
         assertFalse((boolean)get("checking"));
@@ -424,6 +456,72 @@ public class NavigationTest {
         require("Preview");
         run("judgeTake",take,4);
         assertEquals("RESCUE",get("lastVerdict"));
+    }
+    @Test public void optionalUpdateCanDeferBeforeDownload() throws Exception {
+        OnlineAccess gate=approveForRecording();
+        run("showUpdatePopup",52,"Release notes","","https://example.test/app.apk",false);
+        android.app.AlertDialog dialog=(android.app.AlertDialog)get("updateDialog");
+        assertTrue(dialog.isShowing());
+        View root=dialog.getWindow().getDecorView();
+        assertNotNull(find(root,"Release notes"));
+        assertNull(find(root,"Install"));
+        assertTrue(find(root,"Later").performClick());
+        assertEquals(52,((android.content.SharedPreferences)get("prefs")).getInt("update_later_vc",0));
+        assertFalse(dialog.isShowing());
+        run("showUpdatePopup",53,"New build","","https://example.test/app.apk",true);
+        dialog=(android.app.AlertDialog)get("updateDialog");
+        assertNull(find(dialog.getWindow().getDecorView(),"Later"));
+        dialog.dismiss();
+        gate.stop();
+    }
+    @Test public void managerProfileAndRevocation() throws Exception {
+        Store store=(Store)get("store");
+        run("saveGoogleToken",java.util.UUID.randomUUID().toString(),3600);
+        org.json.JSONObject ent=new org.json.JSONObject().put("email",store.sessionEmail())
+            .put("verified",true).put("role","manager").put("max_premium_months",3)
+            .put("permissions",new org.json.JSONArray().put("premium_grant"))
+            .put("entitlement_exp_ms",System.currentTimeMillis()+300000)
+            .put("profile",new org.json.JSONObject().put("name","Creator Two").put("updated",10));
+        assertTrue((boolean)run("applyEntitlement",ent));
+        run("showAccount");
+        require("Creator Two");
+        require("Manager Panel");
+        click("creator@example.test");
+        require("Choose photo");
+        require("Save profile");
+        run("showManagerPanel");
+        require("Manage Premium");
+        assertNull(find(app.findViewById(android.R.id.content),"Team & Permissions"));
+        run("applyEntitlement",ent.put("role","admin"));
+        run("showAccount");
+        require("Admin Panel");
+        run("applyEntitlement",ent.put("role","user").put("permissions",new org.json.JSONArray()));
+        assertFalse(store.isManager());
+        assertFalse(store.hasPermission("premium_grant"));
+        assertFalse((boolean)run("applyEntitlement",ent.put("email","other@example.test").put("role","admin")));
+        assertFalse(store.isAdmin());
+    }
+    @Test public void ownerBackgroundPreservesView() throws Exception {
+        Store store=(Store)get("store");
+        store.signInGoogle("Owner",Store.OWNER_EMAIL,"");
+        run("loadAccountPrefs");
+        approveForRecording();
+        set("ownerUnlocked",true);
+        run("showOwnerControl");
+        View before=require("Owner Control Center");
+        run("onStop");
+        run("onStart");
+        OnlineAccess gate=(OnlineAccess)get("online");
+        for (int i=0;i<100 && !gate.allowed();i++) {
+            Thread.sleep(10);
+            org.robolectric.shadows.ShadowLooper.getShadowMainLooper().idle();
+        }
+        assertTrue(gate.allowed());
+        gate.stop();
+        assertTrue((boolean)get("ownerUnlocked"));
+        assertSame(before,require("Owner Control Center"));
+        run("showHome");
+        assertFalse((boolean)get("ownerUnlocked"));
     }
     @Test public void onlineApproval() throws Exception {
         android.app.Activity screen = Robolectric.buildActivity(android.app.Activity.class).setup().get();
@@ -444,6 +542,8 @@ public class NavigationTest {
         }, network -> server.get());
         gate.start();
         assertFalse(gate.allowed());
+        assertFalse(gate.errorVisible());
+        org.robolectric.shadows.ShadowLooper.getShadowMainLooper().idleFor(java.time.Duration.ofMillis(1200));
         assertTrue(gate.errorVisible());
         assertEquals(1,events[2]);
         sc.addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
@@ -456,6 +556,7 @@ public class NavigationTest {
         gate.stop();
         server.set(true);
         gate.start();
+        assertFalse(gate.errorVisible());
         for (int i=0;i<100 && !gate.allowed();i++) {
             Thread.sleep(10);
             org.robolectric.shadows.ShadowLooper.getShadowMainLooper().idle();

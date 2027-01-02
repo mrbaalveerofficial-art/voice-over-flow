@@ -189,13 +189,26 @@ public final class Store {
             saveUser(u); audit("signup_google", email);
         }else{
             try{
-                if(name!=null && !name.isEmpty()) u.put("name", name);
+                if(!u.has("profileUpdated") && name!=null && !name.isEmpty()) u.put("name", name);
                 if(picture!=null && !picture.isEmpty()) u.put("picture", picture);
                 saveUser(u);
             }catch(Exception ignored){}
         }
         setSession(email);
         return null;
+    }
+    public boolean applyProfile(String email, JSONObject profile) {
+        if (profile == null || !sessionEmail().equalsIgnoreCase(email)) return false;
+        JSONObject user = currentUser();
+        if (user == null || profile.optLong("updated") <= user.optLong("profileUpdated")) return false;
+        String name = profile.optString("name","").trim();
+        if (name.isEmpty() || name.length()>60) return false;
+        try {
+            user.put("name",name).put("avatar",profile.optString("avatar",""))
+                .put("profileUpdated",profile.getLong("updated"));
+            saveUser(user);
+            return true;
+        } catch (Exception invalid) { return false; }
     }
     public void setSession(String email){
         String norm = email==null?"":email.trim().toLowerCase(java.util.Locale.ROOT);
@@ -222,12 +235,6 @@ public final class Store {
             String r=p.getString("server_ent_role","user");
             return "manager".equals(r) || "admin".equals(r);
         }
-        String checked=p.getString("server_manager_email","");
-        if(!checked.isEmpty() && e.equalsIgnoreCase(checked)){
-            return p.getBoolean("server_manager_ok", false);
-        }
-        JSONArray m=arr("managers");
-        for(int i=0;i<m.length();i++) if(e.equalsIgnoreCase(m.optString(i))) return true;
         return false;
     }
     public boolean isAdmin(){
@@ -269,8 +276,7 @@ public final class Store {
             if("admin".equals(r) && "manage_staff".equals(perm)) return true;
             return serverPermissions().contains(perm);
         }
-        // Unverified legacy manager fallback before first server response
-        return isManager() && ("support_reply".equals(perm) || "premium_grant".equals(perm));
+        return false;
     }
     public int maxPremiumMonths(){
         if(isOwner()) return 12;
@@ -354,6 +360,9 @@ public final class Store {
     }
 
     // ---------- owner settings ----------
+    public void applyServiceSettings(boolean maintenance, boolean signups) {
+        p.edit().putBoolean("maintenance",maintenance).putBoolean("signups_on",signups).apply();
+    }
     public boolean maintenance(){ return p.getBoolean("maintenance", false); }
     public void setMaintenance(boolean v){ p.edit().putBoolean("maintenance",v).apply(); audit("maintenance", ""+v); }
     public boolean signupsOn(){ return p.getBoolean("signups_on", true); }

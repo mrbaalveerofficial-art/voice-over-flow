@@ -67,6 +67,16 @@ public class StudioTest {
         check(TextUtil.splitLines(script, 10).size() > TextUtil.splitLines(script, 19).size(), "line length");
         check(!OtpLogic.isValidCode("12345") && OtpLogic.isValidCode("012345"), "OTP length");
         check(!OtpLogic.canCompleteEmailSignup(true, "user@example.test", ""), "OTP required");
+        byte[] apkHead = {'P','K',3,4};
+        check(UpdateLogic.validDownload(200000,-1,apkHead,4),"unknown download length");
+        check(!UpdateLogic.validDownload(200000,200001,apkHead,4),"truncated APK");
+        check(!UpdateLogic.validDownload(200000,200000,new byte[4],4),"invalid APK header");
+        check(!UpdateLogic.isValidHttpsApkUrl("https://someone@example.test/app"),"no URL credentials");
+        check(UpdateLogic.validRelease("a","a",50,51,51,true),"valid release");
+        check(!UpdateLogic.validRelease("a","b",50,51,51,true),"wrong package");
+        check(!UpdateLogic.validRelease("a","a",50,51,51,false),"wrong signer");
+        check(!UpdateLogic.validRelease("a","a",50,51,52,true),"wrong release");
+        check(!UpdateLogic.validRelease("a","a",51,51,51,true),"no downgrade");
         check(UpdateLogic.decidePublished(false, "", "https://example.test/app", 47, 48, 48, true, 0, 0, 1)
                 == UpdateLogic.Action.NONE, "unpublished");
         check(TextUtil.match("एटॉमिक एक्स में एटॉमिक्स और एलियन एक्स की स्पीशीज़ एक हो गई थी और ये तुम्हारे होश उड़ा देगा",
@@ -106,6 +116,7 @@ public class StudioTest {
         check(!AudioUtil.analyse(quiet).silent && !AudioUtil.analyseFile(first).silent, "quiet capture");
         check(AudioUtil.analyse(silence).silent, "silent capture");
         check(AudioUtil.analyse(AudioUtil.prepareForAsr(quiet)).peak > 1000, "ASR gain");
+        check(AudioUtil.analyse(AudioUtil.prepareForAsrStrong(quiet)).peak > 1000, "quiet retry gain");
         check(Arrays.equals(AudioUtil.readPcm16kMono(first), quiet), "raw intact");
         List<File> takes = new ArrayList<>(Arrays.asList(first, middle, end));
         AudioUtil.mergeFinal(takes, mix, new int[]{100, 200});
