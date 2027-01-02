@@ -17,4 +17,11 @@
 - `python3 tests/site.py` uses Playwright and Chromium with local assets.
 - `python3 tests/servers.py` uses the process server Python environment and FFmpeg. ASR and VAD are simulated. Sidon runs in mock mode.
 
-The manifest sets versionCode 50, display version 1.0, minimum SDK 24 and target SDK 36. The shell build uses the platform 34 compile stubs. The release build checks the model digest and expects the existing release signing identity. Keep the native libraries, model, keystore, passwords and APK outside version control.
+The manifest sets versionCode 51, display version 1.0, minimum SDK 24 and target SDK 36. The shell build uses the platform 34 compile stubs. The release build checks the model digest and expects the existing release signing identity. Keep the native libraries, model, keystore, passwords and APK outside version control.
+
+## Worker and update prerequisites for build 51
+
+- The Android endpoints use the existing voiceoverflow.pages.dev site and its web/_worker.js. A Git branch alone does not update running services. Bind the existing free KV namespace as VOF_KV in the intended environment. Keep the existing Google OAuth configuration, owner address and OTP sender. Keep secrets in Worker settings. ENTITLEMENT_TOKEN_SECRET enables signed entitlement receipts. No additional provider is required.
+- With missing KV the management and profile APIs return 503. Check the binding before testing with two verified Google accounts. Older installations that lost the account credential may need to use the Google sign-in button once. KV is eventually consistent. Allow for propagation and a foreground refresh before concluding a grant failed. Avoid simultaneous edits to the shared staff or Premium lists. Stay within free quotas.
+- For a future approved release, use the existing signing identity, a higher versionCode and a direct HTTPS URL for the complete APK on a free host that supports the file size. Do not put APKs in Git or bundle them as Pages assets. Owner Control → Update Popup Control publishes the link, build number, notes and optional minimum supported build. Upload alone does not publish. Confirm the URL serves the APK and test an optional update before forcing it.
+- A build 51 client accepts a matching package, signing identity and advertised higher version up to 512 MiB. Android requires user consent to install and may require permission to install from this source. Already installed older clients retain their own installer UI until upgraded.

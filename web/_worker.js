@@ -24,6 +24,11 @@ function json(obj, status) {
 // so OAuth polling, support tickets, and rate limits work consistently across all PoPs.
 // Falls back to caches.default when VOF_KV is not yet bound in Cloudflare dashboard.
 async function kvPut(env, key, valueStr, ttlSeconds) {
+  if (['live_config','version_config','staff_roles','server_premium_map'].includes(key)) {
+    if (!env.VOF_KV) throw new Error('durable_storage_required');
+    await env.VOF_KV.put(key, valueStr);
+    return 'kv';
+  }
   if (env && env.VOF_KV && typeof env.VOF_KV.put === 'function') {
     await env.VOF_KV.put(key, valueStr, { expirationTtl: Math.max(60, ttlSeconds || 600) });
     return 'kv';
@@ -106,6 +111,22 @@ async function handleTokenExchange(request, env) {
   const text = await resp.text();
   let data;
   try { data = JSON.parse(text); } catch (e) { data = { error: 'bad_token_response' }; }
+  // Only a successful Google code exchange can mint a device session.
+  if (resp.ok && body.device_session === true && env.VOF_KV && data.access_token) {
+    const email = await verifyGoogleUser(data.access_token, env);
+    if (email) {
+      const session = 'vof_' + crypto.randomUUID() + crypto.randomUUID();
+      const ttl = 7 * 86400;
+      try {
+        await env.VOF_KV.put('session:' + await sha256hex(session),
+          JSON.stringify({email, expires: Date.now() + ttl * 1000}), {expirationTtl:ttl});
+        data.device_session = session;
+        data.session_seconds = ttl;
+      } catch {
+        // Keep the short-lived Google access token usable if session storage fails.
+      }
+    }
+  }
   return json(data, resp.status);
 }
 
@@ -169,7 +190,7 @@ async function handleAppConfig(request, env) {
   try {
     const raw = await kvGet(env, 'live_config');
     if (raw) live = JSON.parse(raw) || {};
-  } catch (e) { live = {}; }
+  } catch (e) { return json({ok:false,error:"config_unavailable"},503); }
   const extraAliases = (live.extra_aliases && typeof live.extra_aliases === 'object')
     ? live.extra_aliases : {};
   const disabledFeatures = Array.isArray(live.disabled_features)
@@ -177,6 +198,7 @@ async function handleAppConfig(request, env) {
   return json({
     ok: true,
     maintenance: live.maintenance !== undefined ? !!live.maintenance : (env.APP_MAINTENANCE === '1'),
+    signups: live.signups !== false,
     ads: false,
     message: typeof live.message === 'string' ? live.message : (env.APP_MESSAGE || ''),
     latest_version: typeof live.latest_version === 'string' ? live.latest_version : (env.APP_LATEST_VERSION || '1.0'),
@@ -215,8 +237,10 @@ async function handleAdminConfigUpdate(request, env) {
   let body = {};
   try { body = await request.json(); } catch (e) { return json({ error: 'invalid_json' }, 400); }
   let cur = {};
-  try { const raw = await kvGet(env, 'live_config'); if (raw) cur = JSON.parse(raw) || {}; } catch (e) {}
+  const previous = await kvGet(env, 'live_config');
+  if (previous) cur = JSON.parse(previous);
   const next = { ...cur };
+  if (typeof body.signups === "boolean") next.signups = body.signups;
   if (typeof body.maintenance === 'boolean') next.maintenance = body.maintenance;
   next.ads = false;
   if (typeof body.live_chat_enabled === 'boolean') next.live_chat_enabled = body.live_chat_enabled;
@@ -257,7 +281,7 @@ function isSafeHttpsUrl(u) {
   if (!s) return false;
   try {
     const parsed = new URL(s);
-    return parsed.protocol === 'https:' && !parsed.username && !parsed.password && parsed.hostname.includes('.');
+    return /^https:\/\/[^\s#]+$/.test(s) && parsed.protocol === 'https:' && !parsed.username && !parsed.password && parsed.hostname.includes('.');
   } catch (e) { return false; }
 }
 function isSafePlayUrl(u) {
@@ -276,7 +300,7 @@ async function getVersionConfig(env) {
   try {
     const raw = await kvGet(env, 'version_config');
     if (raw) saved = JSON.parse(raw) || {};
-  } catch (e) { saved = {}; }
+  } catch (e) { throw new Error("version_config_unavailable"); }
   const envLatestRaw = env && env.APP_LATEST_VERSION_CODE ? parseInt(env.APP_LATEST_VERSION_CODE, 10) : 0;
   const envLatest = Number.isFinite(envLatestRaw) && envLatestRaw > 0 ? envLatestRaw : 0;
   const envMin = parseInt((env && env.APP_MIN_VERSION_CODE) || '1', 10) || 1;
@@ -299,7 +323,7 @@ async function getVersionConfig(env) {
     : ((env && env.APP_UPDATE_MESSAGE_EN) || 'Update the app for new fixes and improved voice quality.');
   const forceUpdate = saved.forceUpdate !== undefined ? !!saved.forceUpdate : ((env && env.APP_FORCE_UPDATE) === '1');
   const hasTarget = isSafePlayUrl(playStoreUrl) || isSafeHttpsUrl(updateUrl);
-  const explicitPublished = saved.updatePublished === true && saved.updatedBy === ownerEmail(env);
+  const explicitPublished = saved.updatePublished === true && saved.updatedBy === ownerEmail(env) && isSafeHttpsUrl(saved.updateUrl);
   const updatePublished = explicitPublished && latestVersionCode > 0 && hasTarget;
   return {
     updatePublished,
@@ -389,7 +413,7 @@ async function handleAdminVersionConfig(request, env) {
     if (latestVersionCode < 1) {
       return json({ ok: false, error: 'invalid_latest_version_code' }, 400);
     }
-    if (!isSafePlayUrl(playStoreUrl) && !isSafeHttpsUrl(updateUrl)) {
+    if (!isSafeHttpsUrl(updateUrl)) {
       return json({ ok: false, error: 'update_url_required_to_publish' }, 400);
     }
   }
@@ -471,10 +495,13 @@ async function rateLimit(env, install, bucket, limit) {
   if (!install) return true;
   const minute = Math.floor(Date.now() / 60000);
   const k = 'rl:' + bucket + ':' + install + ':' + minute;
-  const raw = await kvGet(env, k);
+  // Foreground entitlement polling should not spend a durable write on every read.
+  // This counter is edge-local. Privileged actions still verify live KV permissions.
+  const counters = bucket === 'entitlement' && globalThis.caches?.default ? {} : env;
+  const raw = await kvGet(counters, k);
   const count = raw ? parseInt(raw, 10) || 0 : 0;
   if (count >= limit) return false;
-  await kvPut(env, k, String(count + 1), 120);
+  await kvPut(counters, k, String(count + 1), 120);
   return true;
 }
 function errJson(code, message, status) {
@@ -508,7 +535,12 @@ function bearerToken(request) {
   if (!auth.startsWith('Bearer ')) return '';
   return auth.slice(7).trim();
 }
-async function verifyGoogleUser(token) {
+async function verifyGoogleUser(token, env) {
+  if (token && token.startsWith('vof_')) {
+    if (!env.VOF_KV || token.length !== 76) return null;
+    const session = JSON.parse(await env.VOF_KV.get('session:' + await sha256hex(token)) || 'null');
+    return session && session.expires > Date.now() && isValidEmailStr(session.email) ? session.email : null;
+  }
   if (!token || token.length < 16) return null;
   try {
     const r = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
@@ -582,6 +614,7 @@ async function getStaffRolesMap(env) {
   try {
     const raw = await kvGet(env, 'staff_roles');
     const parsed = raw ? JSON.parse(raw) : {};
+    if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') throw new Error('invalid_staff');
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       for (const [k, v] of Object.entries(parsed)) {
         const em = String(k || '').trim().toLowerCase();
@@ -597,8 +630,9 @@ async function getStaffRolesMap(env) {
         };
       }
     }
-  } catch (e) {}
-  // Backward compatibility: merge legacy managers_list entries not yet in staff_roles
+    if (raw !== null && raw !== undefined) return out;
+  } catch (e) { throw new Error("staff_read_failed"); }
+  // Backward compatibility: import legacy entries only before the first authoritative write
   try {
     const rawLeg = await kvGet(env, 'managers_list');
     const parsedLeg = rawLeg ? JSON.parse(rawLeg) : [];
@@ -617,7 +651,7 @@ async function getStaffRolesMap(env) {
         };
       }
     }
-  } catch (e) {}
+  } catch (e) { throw new Error("legacy_staff_read_failed"); }
   return out;
 }
 async function saveStaffRolesMap(env, map) {
@@ -639,7 +673,7 @@ async function saveStaffRolesMap(env, map) {
     legacyList.push(em);
   }
   const backend = await kvPut(env, 'staff_roles', JSON.stringify(clean), 31536000);
-  await kvPut(env, 'managers_list', JSON.stringify(legacyList), 31536000);
+  // A stale legacy list must never restore a revoked grant.
   return { backend, staffMap: clean, managers: legacyList };
 }
 async function getManagersList(env) {
@@ -647,18 +681,15 @@ async function getManagersList(env) {
   return Object.keys(map);
 }
 async function getServerPremiumMap(env) {
-  try {
-    const raw = await kvGet(env, 'server_premium_map');
-    const parsed = raw ? JSON.parse(raw) : {};
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  } catch (e) {
-    return {};
-  }
+  const raw = await kvGet(env, 'server_premium_map');
+  const map = raw ? JSON.parse(raw) : {};
+  if (!map || typeof map !== 'object' || Array.isArray(map)) throw new Error('invalid_premium');
+  return map;
 }
 async function resolveActorAccess(request, env, requiredPerm) {
   const tok = bearerToken(request);
   if (!tok) return { ok: false, status: 401, error: 'unauthorized' };
-  const email = await verifyGoogleUser(tok);
+  const email = await verifyGoogleUser(tok, env);
   if (!email) return { ok: false, status: 401, error: 'unauthorized' };
   if (email === ownerEmail(env)) {
     return {
@@ -705,7 +736,7 @@ async function handleManagerStatus(request, env) {
   const g = await guard(request, env, 'manager-status', 'manager', 60);
   if (g.error) return g.error;
   const tok = bearerToken(request);
-  const email = await verifyGoogleUser(tok);
+  const email = await verifyGoogleUser(tok, env);
   if (!email) {
     // Never reveal staff emails or trust unverified local email claims
     return json({ ok: true, role: 'user', is_manager: false, is_admin: false, is_owner: false,
@@ -853,12 +884,11 @@ async function handleAdminPremium(request, env) {
   const now = Date.now();
   if (revoke) {
     delete map[target];
-    await appendServerAudit(env, 'premium_revoke', target, actor.email);
   } else if (lifetime) {
     map[target] = { until: -1, by: actor.email, at: new Date(now).toISOString() };
-    await appendServerAudit(env, 'premium_grant', target + ' lifetime', actor.email);
   } else {
-    const months = Math.max(1, Math.min(12, Math.round(Number(body.months) || 1)));
+    const months = Number(body.months);
+    if (!ALLOWED_PREMIUM_MONTHS.includes(months)) return json({ok:false,error:'invalid_months'},400);
     if (!actor.is_owner && months > actor.max_premium_months) {
       return json({ ok: false, error: 'max_months_exceeded', max_allowed: actor.max_premium_months }, 403);
     }
@@ -866,9 +896,10 @@ async function handleAdminPremium(request, env) {
     const base = existing === -1 ? -1 : Math.max(now, existing);
     const until = base === -1 ? -1 : base + months * 30 * 24 * 3600 * 1000;
     map[target] = { until, by: actor.email, at: new Date(now).toISOString() };
-    await appendServerAudit(env, 'premium_grant', target + ' ' + months + 'mo', actor.email);
   }
   const backend = await kvPut(env, 'server_premium_map', JSON.stringify(map), 31536000);
+  await appendServerAudit(env, revoke ? 'premium_revoke' : 'premium_grant',
+    revoke ? target : target + (lifetime ? ' lifetime' : ' ' + body.months + 'mo'), actor.email);
   return json({ ok: true, email: target, entry: map[target] || null,
     revoked: revoke, durable: backend === 'kv',
     server_time: new Date().toISOString() });
@@ -968,7 +999,7 @@ async function handleAdminSupportReply(request, env) {
 async function handleMySupport(request, env) {
   const g = await guard(request, env, 'my-support', 'support', 30);
   if (g.error) return g.error;
-  const email = await verifyGoogleUser(bearerToken(request));
+  const email = await verifyGoogleUser(bearerToken(request), env);
   if (!email) return json({ ok: false, error: 'google_signin_required' }, 401);
   const replies = await getRepliesFor(env, email);
   return json({ ok: true, email, replies, server_time: new Date().toISOString() });
@@ -976,22 +1007,10 @@ async function handleMySupport(request, env) {
 async function handlePremiumStatus(request, env) {
   const g = await guard(request, env, 'premium-status', 'premium', 60);
   if (g.error) return g.error;
-  const email = g.body && typeof g.body.email === 'string'
-    ? g.body.email.trim().toLowerCase().slice(0, 120) : '';
-  const list = (env.PREMIUM_EMAILS || '').toLowerCase().split(',').map(x => x.trim()).filter(Boolean);
-  let active = !!email && list.includes(email);
-  let until = active ? -1 : 0;
-  if (email && !active) {
-    const map = await getServerPremiumMap(env);
-    const entry = map[email];
-    if (entry && typeof entry.until === 'number') {
-      if (entry.until === -1 || entry.until > Date.now()) {
-        active = true;
-        until = entry.until;
-      }
-    }
-  }
-  return json({ ok: true, premium: active, until,
+  const email = await verifyGoogleUser(bearerToken(request), env);
+  if (!email) return json({ok:false,error:'google_signin_required'},401);
+  const ent = await resolveEntitlementForEmail(env,email);
+  return json({ ok: true, premium: ent.premium, until: ent.premium_until,
     source: 'server', message: env.APP_PREMIUM_MESSAGE || '',
     server_time: new Date().toISOString() });
 }
@@ -1014,7 +1033,50 @@ export default {
   },
 };
 
+async function profileKey(email) {
+  return 'profile:' + await sha256hex(email);
+}
+async function readProfile(env, email) {
+  return JSON.parse(await env.VOF_KV.get(await profileKey(email)) || 'null');
+}
+async function handleProfile(request, env) {
+  const email = await verifyGoogleUser(bearerToken(request), env);
+  if (!email) return json({ok:false,error:'google_signin_required'},401);
+  if (request.method === 'GET') return json({ok:true,email,profile:await readProfile(env,email)});
+  if (request.method !== 'POST') return json({ok:false,error:'method_not_allowed'},405);
+  if (Number(request.headers.get('Content-Length')) > 70000) return json({ok:false,error:'too_large'},413);
+  let body;
+  try { body = await request.json(); } catch { return json({ok:false,error:'invalid_json'},400); }
+  const name = typeof body?.name === 'string' ? body.name.trim() : '';
+  const avatar = body?.avatar;
+  if (!name || name.length > 60 || /[\x00-\x1f\x7f]/.test(name)
+      || typeof avatar !== 'string' || avatar.length > 65536
+      || (avatar && !/^\/9j\/[A-Za-z0-9+/]*={0,2}$/.test(avatar)))
+    return json({ok:false,error:'invalid_profile'},400);
+  if (avatar) {
+    try { if (!atob(avatar).endsWith('\xff\xd9')) throw new Error(); }
+    catch { return json({ok:false,error:'invalid_avatar'},400); }
+  }
+  const profile = {name, avatar, updated:Date.now()};
+  await env.VOF_KV.put(await profileKey(email),JSON.stringify(profile));
+  return json({ok:true,email,profile,durable:true});
+}
+
 async function routeApi(request, env, url) {
+    if (request.method !== 'OPTIONS' && !env.VOF_KV &&
+        ['/api/admin/managers','/api/admin/premium','/api/admin/config','/api/admin/version-config',
+         '/api/profile','/api/entitlement','/api/entitlement/verify','/api/premium-status','/api/manager-status','/api/session/logout'].includes(url.pathname))
+      return json({ok:false,error:'durable_storage_required'},503);
+    if (url.pathname === '/api/profile' || url.pathname === '/api/session/logout') {
+      if (request.method === 'OPTIONS') return new Response(null, {status:204,headers:CORS});
+      if (url.pathname === '/api/profile') return handleProfile(request,env);
+    }
+    if (url.pathname === '/api/session/logout' && request.method === 'POST') {
+      const token = bearerToken(request);
+      if (token && token.startsWith('vof_')) await env.VOF_KV.delete('session:' + await sha256hex(token));
+      return json({ok:true});
+    }
+    if (url.pathname === '/api/profile') return new Response(null,{status:204,headers:CORS});
     if (url.pathname === '/api/health') {
       if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
       if (request.method !== 'GET') return json({ error: 'method_not_allowed' }, 405);
@@ -1526,7 +1588,7 @@ async function verifyEntitlementToken(env, token, expectedEmail) {
 async function handleEntitlement(request, env) {
   const g = await guard(request, env, 'entitlement', 'entitlement', 60);
   if (g.error) return g.error;
-  const email = await verifyGoogleUser(bearerToken(request));
+  const email = await verifyGoogleUser(bearerToken(request), env);
   if (!email) {
     return json({ ok: false, error: 'google_signin_required', verified: false }, 401);
   }
@@ -1538,6 +1600,7 @@ async function handleEntitlement(request, env) {
     ok: true,
     verified: true,
     ...ent,
+    profile: await readProfile(env,email),
     entitlement_token: sig.token,
     entitlement_exp_ms: sig.exp,
     signed: sig.signed,

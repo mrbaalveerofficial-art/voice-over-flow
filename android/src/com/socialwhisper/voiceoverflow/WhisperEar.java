@@ -468,10 +468,10 @@ public final class WhisperEar {
             altLang = "hi";
         } else {
             firstLang = "hi";
-            altLang = expectedLine.matches("(?s).*[a-zA-Z0-9०-९].*") ? "en" : "ur";
+            altLang = expectedLine.matches("(?s).*[a-zA-Z0-9०-९].*") ? "en" : "hi";
         }
         long t0 = android.os.SystemClock.elapsedRealtime();
-        int primaryBudget = maxMs >= 8000 ? maxMs * 2 / 3 : maxMs;
+        int primaryBudget = maxMs;
         String firstText = transcribeWithLang(wav, firstLang, primaryBudget, request);
         if (request != cancellations.get()) return null;
         if (firstText != null && !firstText.isEmpty()) {
@@ -479,7 +479,7 @@ public final class WhisperEar {
             if (firstMatch.pass) return firstText;
             long rem = maxMs - (android.os.SystemClock.elapsedRealtime() - t0);
             if (rem < 1100) return firstText;
-            String altText = transcribeWithLang(wav, altLang, (int) rem, request);
+            String altText = transcribeWithLang(wav, altLang, (int) rem, request, true);
             if (altText == null || altText.isEmpty()) {
                 lastTranscript = firstText;
                 lastLanguage = firstLang;
@@ -496,7 +496,7 @@ public final class WhisperEar {
         }
         long rem = maxMs - (android.os.SystemClock.elapsedRealtime() - t0);
         if (rem >= 900) {
-            return transcribeWithLang(wav, altLang, (int) rem, request);
+            return transcribeWithLang(wav, firstLang, (int) rem, request, true);
         }
         return firstText;
     }
@@ -505,6 +505,11 @@ public final class WhisperEar {
         return transcribeWithLang(wav, lang, maxMs, cancellations.get());
     }
     private static String transcribeWithLang(File wav, String lang, int maxMs, long request) {
+        return transcribeWithLang(wav, lang, maxMs, request, false);
+    }
+
+    // Retry only within the original deadline. This copy never reaches the final mix.
+    private static String transcribeWithLang(File wav, String lang, int maxMs, long request, boolean strong) {
         long t0 = android.os.SystemClock.elapsedRealtime();
         synchronized (LOCK) {
             if (request != cancellations.get() || android.os.SystemClock.elapsedRealtime()-t0 >= maxMs) return null;
@@ -518,7 +523,7 @@ public final class WhisperEar {
             }
             try {
                 byte[] pcm16k = AudioUtil.readPcm16kMono(wav);
-                byte[] asr = AudioUtil.prepareForAsr(pcm16k);
+                byte[] asr = strong ? AudioUtil.prepareForAsrStrong(pcm16k) : AudioUtil.prepareForAsr(pcm16k);
                 float[] f = AudioUtil.pcm16ToFloat(asr);
                 String safeLang = (lang == null || lang.isEmpty()) ? "ur" : lang;
                 lastSamples = f.length;

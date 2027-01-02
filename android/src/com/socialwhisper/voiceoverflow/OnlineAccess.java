@@ -22,13 +22,16 @@ final class OnlineAccess {
         void interrupted();
         void announceError();
     }
-    static final String ERROR = "इंटरनेट या सर्वर से संपर्क नहीं हो रहा है। इंटरनेट चालू करके दोबारा कोशिश करो।";
+    static final String ERROR = "इंटरनेट बंद है। इंटरनेट चालू करके दोबारा कोशिश करो।";
+    static final String SERVER_ERROR = "सर्वर से संपर्क नहीं हुआ। थोड़ी देर में फिर कोशिश करो।";
+    String problem() { return current == null ? ERROR : SERVER_ERROR; }
     private final Activity activity;
     private final ConnectivityManager manager;
     private final Listener listener;
     private final Probe probe;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable poll = this::refresh;
+    private boolean settling;
     private boolean started, registered, checking, announced;
     private int generation;
     private Network current, approved;
@@ -78,7 +81,13 @@ final class OnlineAccess {
         started = true;
         try { manager.registerDefaultNetworkCallback(changes); registered = true; }
         catch (RuntimeException unavailable) { registered = false; }
-        refresh();
+        // Android may publish the default network just before its validated capability.
+        // Block input immediately but let initial callbacks settle before announcing offline.
+        settling = validated() == null;
+        if (settling) main.postDelayed(() -> {
+            if (started && settling) { settling = false; refresh(); }
+        }, 1200);
+        else refresh();
     }
 
     void stop() {
@@ -99,13 +108,14 @@ final class OnlineAccess {
         changed();
         return approved != null;
     }
-    boolean errorVisible() { return started && approved == null && !checking; }
+    boolean errorVisible() { return started && !settling && approved == null && !checking; }
     private void changed() {
         if (started && !java.util.Objects.equals(current, validated())) refresh();
     }
     private void refresh() {
         if (!started || activity.isFinishing() || activity.isDestroyed()) return;
         Network network = validated();
+        settling = false;
         if (checking && network != null && network.equals(current)) return;
         main.removeCallbacks(poll);
         final int request = ++generation;
@@ -144,6 +154,8 @@ final class OnlineAccess {
         boolean interrupt = approved != null;
         approved = null;
         if (interrupt) listener.interrupted();
+        // Hold input invisibly while a validated connection is being checked.
+        if (checking && barrier == null) return;
         if (barrier == null) {
             barrier = new AlertDialog.Builder(activity)
                     .setTitle("Voice Over Flow")
@@ -155,8 +167,8 @@ final class OnlineAccess {
             barrier.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> refresh());
             barrier.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener(v -> activity.moveTaskToBack(true));
         }
-        barrier.setMessage(checking ? "इंटरनेट जाँच रहे हैं…\nChecking connection…"
-                : ERROR + "\n\nInternet and server approval required. Reconnect and retry.");
+        barrier.setMessage(problem() + (current == null ? "\n\nConnect to the internet to continue."
+                : "\n\nService unavailable. Please retry."));
         barrier.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(!checking);
         if (!checking && !announced) { announced = true; listener.announceError(); }
     }

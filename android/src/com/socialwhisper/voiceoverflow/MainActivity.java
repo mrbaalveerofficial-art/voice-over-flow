@@ -85,6 +85,7 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -232,6 +233,7 @@ public class MainActivity extends Activity {
         takes[0] = fullTakes.get(fullTakes.size() - 1);
         fullRetakeIndex = -1;
         clearFullUndo();
+        sessionProduced = false;
         saveSessionState();
         if (replaced != null && !fullTakes.contains(replaced)) replaced.delete();
         if (reviewingNumberedFinal) mergeAndShowFinal();
@@ -263,7 +265,9 @@ public class MainActivity extends Activity {
     private int staffEditorMaxMonths = 12;
     private String serverAuditStatus = "";
     private final List<JSONObject> serverAuditCache = new ArrayList<>();
-    private volatile boolean entFetchBusy = false;
+    private static final String API = "https://voiceoverflow.pages.dev/api/";
+    private int syncGeneration;
+    private int profileGeneration;
     private volatile boolean ownerPinResetBusy = false;
     private String ownerPinResetStatus = "";
     private boolean ownerPinOtpSent = false;
@@ -285,6 +289,8 @@ public class MainActivity extends Activity {
     private int current = 0;
     private boolean retakeMode = false;
     private boolean reviewingNumberedFinal;
+    private int finalRetakeSlot = -1;
+    private boolean sessionProduced;
     private String replacementNote;
     private boolean practiceMode = false;
     private String lastHeard = "";
@@ -302,7 +308,7 @@ public class MainActivity extends Activity {
     private File pendingTakeFile = null;
     private int pendingTakeLine = -1;
     private Runnable verdictWatchdog = null;
-    private static final long CHECK_HARD_LOCK_MS = 2850L;
+    private static final long CHECK_HARD_LOCK_MS = 5500L;
     private LineCheck runningCheck;
     private static long checkClock() { return android.os.SystemClock.elapsedRealtime(); }
     private void stopCheckWorkers() {
@@ -474,6 +480,10 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {}
             if (prevCrashHandler != null) prevCrashHandler.uncaughtException(t, e);
         });
+        LinearLayout opening = column();
+        opening.setGravity(Gravity.CENTER);
+        opening.addView(logo(94));
+        setContentView(opening);
         online = new OnlineAccess(this, new OnlineAccess.Listener() {
             public void approved() {
                 stopSpeaking();
@@ -486,6 +496,9 @@ public class MainActivity extends Activity {
                     deferredRedirect = null;
                     handleOAuthRedirect(redirect);
                 }
+                ui.removeCallbacks(serviceRefresh);
+                serviceRefresh.run();
+                resumePendingInstall();
                 if (oauthPolling) new Thread(MainActivity.this::checkOAuthResultOnce).start();
             }
             public void interrupted() {
@@ -512,7 +525,7 @@ public class MainActivity extends Activity {
         if (ttsReady && tts != null && !recording) {
             tts.setLanguage(new Locale("hi","IN"));
             tts.setSpeechRate(0.95f);
-            tts.speak(OnlineAccess.ERROR, TextToSpeech.QUEUE_FLUSH, null, "internet");
+            tts.speak(online.problem(), TextToSpeech.QUEUE_FLUSH, null, "internet");
         }
     }
     @Override protected void onStart() {
@@ -524,9 +537,23 @@ public class MainActivity extends Activity {
             return true;
         return super.dispatchTouchEvent(event);
     }
+    private Runnable refreshAccountView;
+    private final Runnable serviceRefresh = new Runnable() {
+        public void run() {
+            if (!online.allowed() || isFinishing() || isDestroyed()) return;
+            if (!recording && !checking && !savingTake && !mixing.get()) {
+                fetchAppConfig(false, true);
+                if (hasValidGoogleToken()) fetchEntitlementToken(false,null);
+                if (updateDialog == null || !updateDialog.isShowing()) checkForAppUpdate(true);
+            }
+            ui.postDelayed(this, 90000);
+        }
+    };
+    @Override public boolean dispatchKeyEvent(android.view.KeyEvent e) {
+        if (online != null && !online.allowed() && e.getKeyCode()!=android.view.KeyEvent.KEYCODE_BACK) return true;
+        return super.dispatchKeyEvent(e);
+    }
     private void openApprovedApp() {
-        fetchAppConfig();
-        checkForAppUpdate(false);
         // Internal ear: unpack + load bundled model using ApplicationContext (no Activity leak).
         final android.content.Context appCtx = getApplicationContext();
         new Thread(() -> WhisperEar.prepare(appCtx)).start();
@@ -573,12 +600,11 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        ui.removeCallbacks(serviceRefresh);
         online.stop();
+        // The owner unlock is scoped to this live Activity and signed-in account.
+        // Backgrounding must not replace the current view or erase editor input.
         super.onStop();
-        if (ownerUnlocked) {
-            ownerUnlocked = false;
-            if (!isFinishing() && store.isOwner()) showOwnerGate();
-        }
     }
 
     @Override
@@ -586,6 +612,8 @@ public class MainActivity extends Activity {
         super.onResume();
         // Returning from the browser: check the server result off the main thread.
         if (oauthPolling && online.allowed()) new Thread(this::checkOAuthResultOnce).start();
+    }
+    private void resumePendingInstall() {
         if (pendingInstallApk != null && pendingInstallApk.exists()) {
             boolean canInstall = android.os.Build.VERSION.SDK_INT < 26
                     || getPackageManager().canRequestPackageInstalls();
@@ -679,6 +707,7 @@ public class MainActivity extends Activity {
     private void clearUserState() {
         // Clear EVERYTHING user-specific on account switch/sign-out.
         accountEpoch++;
+        avatarPreview = null; draftAvatar = ""; profileGeneration++;
         ownerUnlocked = false;
         supportDraftText = "";
         supportReturn = this::showHome;
@@ -731,7 +760,7 @@ public class MainActivity extends Activity {
         clearBitmapCache();
         script = ""; lines = new ArrayList<>(); takes = new File[0];
         failCounts = new int[0]; firstTry = new boolean[0]; current = 0;
-        reviewingNumberedFinal = false; replacementNote = null;
+        reviewingNumberedFinal = false; replacementNote = null; finalRetakeSlot = -1; sessionProduced = false;
         retakeMode = false; practiceMode = false;
         lockedTakes = new boolean[0]; undoTakeBackup = null; undoTakeIndex = -1;
         guidanceSpoken.clear(); heardAlternatives.clear(); recognizedSegments.clear();
@@ -829,15 +858,21 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
     }
     private void afterAuthChanged() {
+        if (store.sessionEmail().isEmpty()) {
+            String previous = googleAccessToken();
+            if (previous.startsWith("vof_")) new Thread(() -> {
+                try { httpJsonWithAuth(API + "session/logout","POST","{}",previous); } catch (Exception ignored) {}
+            }).start();
+            clearGoogleToken();
+        }
         loadAccountPrefs();
         if (store.sessionEmail().isEmpty()) {
-            clearGoogleToken();
             store.clearServerManager();
         }
     }
     private void saveGoogleToken(String token, int expiresInSec) {
         if (token == null || token.isEmpty()) return;
-        long ttl = Math.max(300L, Math.min(7200L, expiresInSec > 0 ? expiresInSec : 3600L));
+        long ttl = Math.max(300L, Math.min(604800L, expiresInSec > 0 ? expiresInSec : 3600L));
         long exp = System.currentTimeMillis() + (ttl - 120L) * 1000L;
         prefs.edit().putString("google_access_tok", token)
                 .putLong("google_access_exp", exp).apply();
@@ -857,6 +892,8 @@ public class MainActivity extends Activity {
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL(urlStr).openConnection();
+            c.setUseCaches(false);
+            c.setInstanceFollowRedirects(false);
             c.setRequestMethod(method);
             c.setConnectTimeout(8000);
             c.setReadTimeout(10000);
@@ -917,142 +954,58 @@ public class MainActivity extends Activity {
         }
         store.replaceManagers(syncedEmails);
     }
-    private void fetchEntitlementToken(boolean notifyIfChanged, Runnable onDone) {
-        final String curEmail = store.sessionEmail();
-        if (curEmail.isEmpty()) {
-            if (onDone != null) ui.post(onDone);
+    private void fetchEntitlementToken(boolean notify, Runnable onDone) {
+        if (!hasValidGoogleToken()) {
+            if (notify) startGoogleSignIn();
             return;
         }
-        final String tok = hasValidGoogleToken() ? googleAccessToken() : "";
-        if (tok.isEmpty()) {
-            fetchManagerStatus(notifyIfChanged, onDone);
-            return;
-        }
-        if (entFetchBusy) {
-            if (onDone != null) ui.post(onDone);
-            return;
-        }
-        entFetchBusy = true;
-        final String wasRole = store.serverRole();
+        final String email = store.sessionEmail(), token = googleAccessToken();
+        final int epoch = accountEpoch, sync = ++syncGeneration;
+        final View origin = screenScroll;
         new Thread(() -> {
-            boolean fellBack = false;
+            JSONObject result = null;
             try {
-                JSONObject req = new JSONObject();
-                req.put("install_id", installId());
-                req.put("version", APP_VERSION);
-                signRequest(req, "entitlement");
-                JSONObject r = httpJsonWithAuth(ENTITLEMENT_ENDPOINT, "POST", req.toString(), tok);
-                int code = r.optInt("_http_status", 0);
-                if (code == 200 && r.optBoolean("ok", false) && r.optBoolean("verified", false)) {
-                    String role = r.optString("role", "user");
-                    JSONArray pa = r.optJSONArray("permissions");
-                    List<String> perms = new ArrayList<>();
-                    if (pa != null) {
-                        for (int i = 0; i < pa.length(); i++) {
-                            String ps = pa.optString(i, "").trim();
-                            if (!ps.isEmpty()) perms.add(ps);
-                        }
-                    }
-                    int maxMo = r.optInt("max_premium_months", 0);
-                    boolean prem = r.optBoolean("premium", false);
-                    long premUntil = r.optLong("premium_until", 0L);
-                    String entTok = r.optString("entitlement_token", "");
-                    long entExp = r.optLong("entitlement_exp_ms", System.currentTimeMillis() + 300000L);
-                    store.setServerEntitlement(curEmail, role, perms, maxMo, prem, premUntil, entTok, entExp);
-                    if (notifyIfChanged && !role.equals(wasRole)) {
-                        ui.post(() -> toast("admin".equals(role)
-                                ? L("Admin access activated!", "एडमिन एक्सेस चालू हो गया!")
-                                : ("manager".equals(role)
-                                    ? L("Manager access activated!", "मैनेजर एक्सेस चालू हो गया!")
-                                    : L("Staff access updated.", "स्टाफ एक्सेस अपडेट हो गया।"))));
-                    }
-                } else if (code == 401) {
-                    clearGoogleToken();
-                } else if (code == 404 || code == 405) {
-                    fellBack = true;
-                }
-            } catch (Exception ignored) {
-            } finally {
-                entFetchBusy = false;
-            }
-            if (fellBack) {
-                fetchManagerStatus(notifyIfChanged, onDone);
-            } else if (onDone != null) {
-                ui.post(onDone);
-            }
-        }).start();
-    }
-    private void fetchManagerStatus(boolean notifyIfChanged, Runnable onDone) {
-        final String curEmail = store.sessionEmail();
-        if (curEmail.isEmpty()) {
-            if (onDone != null) ui.post(onDone);
-            return;
-        }
-        final boolean wasMgr = store.isManager();
-        final String tok = hasValidGoogleToken() ? googleAccessToken() : "";
-        new Thread(() -> {
-            try {
-                JSONObject req = new JSONObject();
-                req.put("email", curEmail);
-                req.put("version", APP_VERSION);
-                signRequest(req, "manager-status");
-                JSONObject r = httpJsonWithAuth(MANAGER_STATUS_ENDPOINT, "POST", req.toString(), tok);
-                int code = r.optInt("_http_status", 0);
-                if (code == 200 && r.optBoolean("ok", false)) {
-                    boolean verified = r.optBoolean("verified", false);
-                    if (verified) {
-                        boolean isMgr = r.optBoolean("is_manager", false);
-                        if (r.has("role")) {
-                            String role = r.optString("role", isMgr ? "manager" : "user");
-                            JSONArray pa = r.optJSONArray("permissions");
-                            List<String> perms = new ArrayList<>();
-                            if (pa != null) {
-                                for (int i = 0; i < pa.length(); i++) {
-                                    String ps = pa.optString(i, "").trim();
-                                    if (!ps.isEmpty()) perms.add(ps);
-                                }
-                            }
-                            int maxMo = r.optInt("max_premium_months", isMgr ? 12 : 0);
-                            store.setServerEntitlement(curEmail, role, perms, maxMo,
-                                    prefs.getBoolean("server_premium", false),
-                                    prefs.getLong("server_ent_premium_until", 0L),
-                                    store.serverEntitlementToken(),
-                                    store.serverEntitlementExpMs());
-                        } else {
-                            store.setServerManager(curEmail, isMgr);
-                        }
-                        if (notifyIfChanged && isMgr != wasMgr) {
-                            ui.post(() -> toast(isMgr
-                                    ? L("Manager access activated!", "मैनेजर एक्सेस चालू हो गया!")
-                                    : L("Manager access removed.", "मैनेजर एक्सेस हटा दिया गया।")));
-                        }
-                    } else if (!tok.isEmpty()) {
-                        clearGoogleToken();
-                    }
-                }
+                JSONObject req = new JSONObject().put("version",APP_VERSION);
+                signRequest(req,"entitlement");
+                result = httpJsonWithAuth(ENTITLEMENT_ENDPOINT,"POST",req.toString(),token);
             } catch (Exception ignored) {}
-            if (onDone != null) ui.post(onDone);
-        }).start();
+            final JSONObject response = result;
+            ui.post(() -> {
+                if (epoch != accountEpoch || sync != syncGeneration || !email.equals(store.sessionEmail())
+                        || !token.equals(googleAccessToken()) || isDestroyed()) return;
+                if (response == null || !response.optBoolean("verified") || !response.optBoolean("ok")
+                        || !email.equalsIgnoreCase(response.optString("email"))) {
+                    if (response != null && response.optInt("_http_status")==401) {
+                        clearGoogleToken();
+                        store.clearServerEntitlement();
+                        if (refreshAccountView != null) refreshAccountView.run();
+                    }
+                    if (notify) toast(L("Sync failed. Check your Google sign-in and retry.",
+                            "सिंक नहीं हुआ। Google साइन-इन जाँचकर फिर कोशिश करो।"));
+                    return;
+                }
+                boolean changed = applyEntitlement(response);
+                if (notify && changed) toast(L("Role and profile updated","रोल और प्रोफ़ाइल अपडेट हो गए"));
+                if (onDone != null && origin == screenScroll) onDone.run();
+                else if (changed && refreshAccountView != null && drawerPanel == null) refreshAccountView.run();
+            });
+        },"account-sync").start();
+    }
+    private boolean applyEntitlement(JSONObject r) {
+        String email = store.sessionEmail();
+        if (!r.optBoolean("verified") || email.isEmpty() || !email.equalsIgnoreCase(r.optString("email"))) return false;
+        String before = store.serverRole()+store.serverPermissions()+store.maxPremiumMonths()+store.premiumLabel(email);
+        JSONArray pa = r.optJSONArray("permissions");
+        List<String> perms = new ArrayList<>();
+        if (pa != null) for (int i=0;i<pa.length();i++) perms.add(pa.optString(i));
+        store.setServerEntitlement(email,r.optString("role","user"),perms,r.optInt("max_premium_months"),
+                r.optBoolean("premium"),r.optLong("premium_until"),r.optString("entitlement_token",""),
+                r.optLong("entitlement_exp_ms"));
+        boolean profile = store.applyProfile(email,r.optJSONObject("profile"));
+        return profile || !before.equals(store.serverRole()+store.serverPermissions()+store.maxPremiumMonths()+store.premiumLabel(email));
     }
     private void refreshRoleAndPlanFromServer(Runnable onDone) {
-        final String curEmail = store.sessionEmail();
-        if (curEmail.isEmpty()) {
-            if (onDone != null) onDone.run();
-            return;
-        }
-        new Thread(() -> {
-            try {
-                JSONObject req = new JSONObject();
-                req.put("email", curEmail);
-                req.put("version", APP_VERSION);
-                signRequest(req, "premium-status");
-                JSONObject r = httpJsonWithAuth(PREMIUM_STATUS_ENDPOINT, "POST", req.toString(), "");
-                if (r.optInt("_http_status", 0) == 200 && r.optBoolean("ok", false)) {
-                    prefs.edit().putBoolean("server_premium", r.optBoolean("premium", false)).apply();
-                }
-            } catch (Exception ignored) {}
-            fetchEntitlementToken(true, onDone);
-        }).start();
+        fetchEntitlementToken(true,onDone);
     }
     private void syncManagersFromServer(Runnable onDone) {
         if (managersSyncBusy) return;
@@ -1065,9 +1018,12 @@ public class MainActivity extends Activity {
         managersSyncBusy = true;
         lastManagersFetchMs = System.currentTimeMillis();
         final String tok = googleAccessToken();
+        final int epoch = accountEpoch;
+        final View origin = screenScroll;
         new Thread(() -> {
             try {
                 JSONObject r = httpJsonWithAuth(ADMIN_MANAGERS_ENDPOINT, "GET", null, tok);
+                if (epoch != accountEpoch) return;
                 int code = r.optInt("_http_status", 0);
                 if (code == 200 && r.optBoolean("ok", false)) {
                     applyStaffListResponse(r);
@@ -1095,7 +1051,7 @@ public class MainActivity extends Activity {
             } finally {
                 managersSyncBusy = false;
             }
-            if (onDone != null) ui.post(onDone);
+            if (onDone != null) ui.post(() -> { if (epoch == accountEpoch && origin == screenScroll) onDone.run(); });
         }).start();
     }
     private void syncServerAuditLog(Runnable onDone) {
@@ -1494,6 +1450,7 @@ public class MainActivity extends Activity {
     private void applyRemoteConfigJson(JSONObject r) {
         if (r == null) return;
         serverMaintenance = r.optBoolean("maintenance", serverMaintenance);
+        store.applyServiceSettings(serverMaintenance, r.optBoolean("signups",true));
         serverMessage = r.optString("message", "");
         String hiMode = r.optString("whisper_hindi_mode", "auto");
         WhisperEar.setRemoteHindiMode(hiMode);
@@ -1548,30 +1505,38 @@ public class MainActivity extends Activity {
     private void fetchAppConfig() {
         fetchAppConfig(false);
     }
-    private void fetchAppConfig(boolean force) {
-        securitySelfCheck();
-        loadCachedRemoteConfig();
-        if (configFetched && !force) return;
+    private void fetchAppConfig(boolean force) { fetchAppConfig(force, false); }
+    private boolean maintenanceVisible;
+    private int configRequest;
+    private void fetchAppConfig(boolean force, boolean poll) {
+        if (!configFetched) {
+            securitySelfCheck();
+            loadCachedRemoteConfig();
+        } else if (!force && !poll) return;
+        final int request = ++configRequest;
         configFetched = true;
+        final int configEpoch = accountEpoch;
         new Thread(() -> {
             try {
                 HttpURLConnection c = (HttpURLConnection) new URL(
                         APP_CONFIG_ENDPOINT + "?version=" + APP_VERSION).openConnection();
+                c.setUseCaches(false);
                 c.setConnectTimeout(6000); c.setReadTimeout(6000);
-                JSONObject r = readJson(c);
-                if (r == null) return;
-                if (r.optBoolean("ok", true)) {
+                JSONObject r;
+                try { r = readJson(c); } finally { c.disconnect(); }
+                if (r == null || !r.optBoolean("ok")) return;
+                ui.post(() -> {
+                    if (request != configRequest || configEpoch != accountEpoch || isDestroyed()) return;
+                    String previousMessage = serverMessage;
                     prefs.edit().putString("cached_remote_config", r.toString()).apply();
                     applyRemoteConfigJson(r);
-                }
-                String latest = r.optString("latest_version", APP_VERSION);
-                ui.post(() -> {
-                    if (serverMaintenance && store != null && !store.isOwner()
-                            && !store.sessionEmail().isEmpty()) showMaintenance();
-                    else if (!latest.equals(APP_VERSION) && !force)
-                        toast(L("New version " + latest + " is available",
-                                "नया वर्ज़न " + latest + " आ गया है"));
-                    if (!serverMessage.isEmpty() && !force) toast(serverMessage);
+                    if (serverMaintenance && !maintenanceVisible && !store.isOwner()
+                            && !store.sessionEmail().isEmpty() && !recording && !checking && !mixing.get()) showMaintenance();
+                    else if (maintenanceVisible && !serverMaintenance) {
+                        maintenanceVisible = false;
+                        routeAfterSplash();
+                    }
+                    if (!serverMessage.isEmpty() && !force && !serverMessage.equals(previousMessage)) toast(serverMessage);
                     if (force) toast(L("Live rules updated (rev " + remoteConfigRevision + ")",
                             "लाइव नियम अपडेट हो गए (rev " + remoteConfigRevision + ")"));
                 });
@@ -1579,29 +1544,7 @@ public class MainActivity extends Activity {
                 if (force) ui.post(() -> toast(L("Offline — using cached rules",
                         "ऑफ़लाइन — पुराने सेव नियम चल रहे हैं")));
             }
-            // premium status + ads config + assistant routing from server
-            try {
-                JSONObject req = new JSONObject();
-                req.put("email", store.sessionEmail());
-                req.put("version", APP_VERSION);
-                signRequest(req, "premium-status");
-                HttpURLConnection c = (HttpURLConnection) new URL(
-                        PREMIUM_STATUS_ENDPOINT).openConnection();
-                c.setRequestMethod("POST"); c.setDoOutput(true);
-                c.setConnectTimeout(6000); c.setReadTimeout(6000);
-                c.setRequestProperty("Content-Type", "application/json");
-                try (OutputStream os = c.getOutputStream()) {
-                    os.write(req.toString().getBytes(StandardCharsets.UTF_8));
-                }
-                JSONObject r = readJson(c);
-                if (r != null && r.optBoolean("ok", false) && r.has("premium"))
-                    prefs.edit().putBoolean("server_premium", r.optBoolean("premium", false)).apply();
-            } catch (Exception ignored) {}
-            if (store != null && !store.sessionEmail().isEmpty() && hasValidGoogleToken()) {
-                fetchEntitlementToken(false, null);
-            }
-            fetchManagerStatus(false, null);
-        }).start();
+        },"app-config").start();
     }
     private void submitSupportToServer(String email, String text, String category, String screenshotB64, Button send) {
         final int epoch = accountEpoch;
@@ -2399,7 +2342,14 @@ public class MainActivity extends Activity {
     }
     /** Wrap content with bottom tab bar (when signed in). */
     private void setScreen(LinearLayout content, boolean tabs) {
+        if (avatarPreview != null) {
+            avatarPreview = null;
+            profileSave = null;
+            draftAvatar = "";
+            profileGeneration++;
+        }
         if (tabs && store.currentUser() == null) { showAuth(); return; }
+        refreshAccountView = null;
         releaseTransientResources();
         drawerScrim = null; drawerPanel = null;
         FrameLayout frame = new FrameLayout(this);
@@ -2843,10 +2793,7 @@ public class MainActivity extends Activity {
         ui.postDelayed(splashRunnable, 1300);
     }
     private void routeAfterSplash() {
-        if (forceUpdateBlocking) {
-            checkForAppUpdate(true);
-            return;
-        }
+        if (forceUpdateBlocking) return;
         if (store.sessionEmail().isEmpty()) {
             showAuth();
             return;
@@ -2857,6 +2804,9 @@ public class MainActivity extends Activity {
         showHome();
     }
     private void showMaintenance() {
+        maintenanceVisible = true;
+        refreshAccountView = null;
+        backAction = () -> moveTaskToBack(true);
         LinearLayout l = column();
         l.setGravity(Gravity.CENTER);
         l.addView(logo(110)); space(l, 16);
@@ -2868,7 +2818,7 @@ public class MainActivity extends Activity {
                 "थोड़ी देर बाद फिर से खोलो।"), 16, MUTED, false);
         s.setGravity(Gravity.CENTER); l.addView(s);
         Button retry = bigButton("🔄  " + L("Retry", "फिर कोशिश करो"), CYAN, DARK_ON_CYAN);
-        retry.setOnClickListener(v -> routeAfterSplash());
+        retry.setOnClickListener(v -> fetchAppConfig(true));
         l.addView(retry);
         setContentView(scroll(l));
         speak(L("The app is under maintenance. Please try again soon.",
@@ -2886,6 +2836,7 @@ public class MainActivity extends Activity {
         otpBusy = false;
         backAction = null;
         screenRoot = null;
+        refreshAccountView = null;
         releaseTransientResources();
         drawerScrim = null; drawerPanel = null;
 
@@ -3577,6 +3528,7 @@ public class MainActivity extends Activity {
                 if (savedVerifier.isEmpty()) throw new Exception("missing pkce verifier");
                 JSONObject req = new JSONObject();
                 req.put("code", code);
+                req.put("device_session",true);
                 req.put("code_verifier", savedVerifier);
                 req.put("redirect_uri", GOOGLE_REDIRECT_URI);
                 JSONObject tok = httpPostJson(GOOGLE_TOKEN_ENDPOINT, req.toString());
@@ -3589,8 +3541,8 @@ public class MainActivity extends Activity {
                 if (email.isEmpty()) throw new Exception("no email");
                 if (!info.optBoolean("email_verified", false))
                     throw new Exception("email not verified by Google");
-                final int expSec = tok.optInt("expires_in", 3600);
-                final String gTok = access;
+                final int expSec = tok.optInt("session_seconds",tok.optInt("expires_in",3600));
+                final String gTok = tok.optString("device_session",access);
                 ui.post(() -> {
                     oauthFinishing = false;
                     if (epoch != accountEpoch || isFinishing() || isDestroyed()) return;
@@ -3601,8 +3553,8 @@ public class MainActivity extends Activity {
                         speakEssential(signErr);
                         return;
                     }
-                    saveGoogleToken(gTok, expSec);
                     afterAuthChanged();
+                    saveGoogleToken(gTok, expSec);
                     fetchEntitlementToken(true, null);
                     speakEssential(L("Signed in with Google as " + store.sessionEmail() + ". Welcome.",
                             "गूगल से साइन इन हो गया। अकाउंट है " + store.sessionEmail() + "। स्वागत है।"));
@@ -3673,6 +3625,7 @@ public class MainActivity extends Activity {
 
     // ---------------- home + drawer ----------------
     private void showHome() {
+        finalRetakeSlot = -1;
         reviewingNumberedFinal = false;
         replacementNote = null;
         if (practiceMode) {
@@ -3736,6 +3689,7 @@ public class MainActivity extends Activity {
         avatar.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
         attachClickFeedback(avatar, Lang.t("account"));
         avatar.setOnClickListener(v -> showAccount());
+        if (user != null) renderAvatar(avatar,user.optString("avatar",""));
         top.addView(avatar);
         l.addView(top);
         space(l, 18);
@@ -3833,6 +3787,7 @@ public class MainActivity extends Activity {
                     staffPanelSummary(), this::showManagerPanel));
 
         setScreen(l, true);
+        refreshAccountView = () -> refreshInPlace(this::showHome);
         if (!maybeStartTour("tour_home_v33", Arrays.asList(
                 new TourStep(menu,
                         L("Menu & Settings", "मेनू और सेटिंग"),
@@ -3897,11 +3852,18 @@ public class MainActivity extends Activity {
             }
             return false;
         });
-        panel.addView(logo(64)); space(panel, 8);
+        TextView photo = labelRaw(nameOrInitial(user == null ? "V" : user.optString("name","V")),20,DARK_ON_CYAN,true);
+        photo.setBackground(rounded(CYAN,999));
+        photo.setGravity(Gravity.CENTER);
+        if (user != null) renderAvatar(photo,user.optString("avatar",""));
+        panel.addView(photo,new LinearLayout.LayoutParams(dp(64),dp(64)));
+        space(panel,8);
         TextView nm = labelRaw(user != null ? user.optString("name") : "Voice Over Flow", 19, TEXT, true);
         nm.setGravity(Gravity.CENTER); panel.addView(nm);
         TextView em = labelRaw(user != null ? user.optString("email") : "", 13.5f, MUTED, false);
         em.setGravity(Gravity.CENTER); panel.addView(em);
+        for (View target : new View[]{photo,nm,em})
+            target.setOnClickListener(v -> { closeDrawer(false); showAccount(origin); });
         if (store.isOwner()) {
             TextView own = label(L("Owner", "मालिक"), 12.5f, GOLD, true);
             own.setGravity(Gravity.CENTER); panel.addView(own);
@@ -4128,6 +4090,7 @@ public class MainActivity extends Activity {
             + "4. तुम्हारा डेटा कहाँ रहता है\nतुम्हारी स्क्रिप्ट, रिकॉर्डिंग, प्रोजेक्ट, डिक्शनरी और सेटिंग डिफ़ॉल्ट रूप से तुम्हारे फोन में ही रहती हैं। डाउनलोड किया ऑडियो तुम्हारे फोन के डाउनलोड फोल्डर में जाता है।\n\n"
             + "5. अकाउंट डेटा\nईमेल साइन-अप में नाम, ईमेल और पासवर्ड का सुरक्षित हैश फोन में रहता है; असली पासवर्ड कभी सेव नहीं होता। ओनर पिन भी हैश के रूप में रहता है।\n\n"
             + "6. Google साइन-इन\nGoogle से साइन-इन करने पर ऐप सिर्फ़ बेसिक प्रोफ़ाइल माँगता है: नाम, ईमेल और फ़ोटो। ऐप तुम्हारा Gmail, Drive, कॉन्टैक्ट या कोई और Google डेटा नहीं माँगता और नहीं पढ़ता।\n\n"
+            + "चुना हुआ नाम और छोटी प्रोफ़ाइल फ़ोटो हमारे सर्वर पर सेव होते हैं। Google से सत्यापित सत्र सात दिन तक रह सकता है।\n\n"
             + "7. आवाज़ की जाँच और टेक जोड़ने का काम फोन पर होती है।\n\n"
             + "8. डेटा बेचना और विज्ञापन\nहम तुम्हारा डेटा बेचते नहीं हैं। तुम्हारी रिकॉर्डिंग विज्ञापन के लिए कभी इस्तेमाल नहीं होती।\n\n"
             + "9. तुम्हारा कंट्रोल और डिलीट\nतुम ऐप के अंदर से स्क्रिप्ट, रिकॉर्डिंग, प्रोजेक्ट और पिछला डेटा खुद हटा सकते हो। ऐप अनइंस्टॉल करने से फोन में रखा ऐप डेटा हट जाता है।\n\n"
@@ -4142,6 +4105,7 @@ public class MainActivity extends Activity {
             + "4. Where your data stays\nYour scripts, recordings, projects, dictionary and settings stay on your phone by default. Downloaded audio goes to your phone's Downloads folder.\n\n"
             + "5. Account data\nFor email sign-up, your name, email and a secure hash of your password are stored on the device; the real password is never stored. The owner PIN is also stored only as a hash.\n\n"
             + "6. Google sign-in\nIf you sign in with Google, the app requests only basic profile information: name, email and photo. The app does not request or read your Gmail, Drive, contacts or any other Google data.\n\n"
+            + "Your chosen display name and cropped profile photo are saved on our server. A Google-verified app session can last seven days.\n\n"
             + "7. The app checks and joins recorded takes on your phone.\n\n"
             + "8. Data sale and advertising\nWe do not sell your data. Your recordings are never used for advertising.\n\n"
             + "9. Your control and deletion\nYou can delete scripts, recordings, projects and previous data inside the app. Uninstalling the app removes app data stored on the phone.\n\n"
@@ -4242,6 +4206,142 @@ public class MainActivity extends Activity {
         setScreen(l, store.currentUser() != null);
         backAction = safeBack;
     }
+    private static final int PROFILE_PHOTO = 5151;
+    private TextView avatarPreview;
+    private Button profileSave;
+    private String draftAvatar;
+    private int editingProfileEpoch;
+    private void renderAvatar(TextView view, String avatar) {
+        if (avatar == null || avatar.isEmpty() || avatar.length()>65536) return;
+        try {
+            byte[] data = android.util.Base64.decode(avatar,android.util.Base64.DEFAULT);
+            android.graphics.BitmapFactory.Options info = new android.graphics.BitmapFactory.Options();
+            info.inJustDecodeBounds = true;
+            android.graphics.BitmapFactory.decodeByteArray(data,0,data.length,info);
+            if (info.outWidth>256 || info.outHeight>256 || info.outWidth<1 || info.outHeight<1) return;
+            Bitmap image = android.graphics.BitmapFactory.decodeByteArray(data,0,data.length);
+            if (image == null) return;
+            view.setText("");
+            view.setBackground(new android.graphics.drawable.BitmapDrawable(getResources(),image));
+            view.setOutlineProvider(new android.view.ViewOutlineProvider() {
+                public void getOutline(View v, android.graphics.Outline o) {
+                    o.setOval(0,0,v.getWidth(),v.getHeight());
+                }
+            });
+            view.setClipToOutline(true);
+        } catch (IllegalArgumentException invalid) { /* keep initial */ }
+    }
+    private void showProfileEditor(Runnable back) {
+        if (!hasValidGoogleToken()) { startGoogleSignIn(); return; }
+        JSONObject user = store.currentUser();
+        if (user == null) { showAuth(); return; }
+        editingProfileEpoch = accountEpoch;
+        draftAvatar = user.optString("avatar","");
+        LinearLayout card = column();
+        card.addView(label(L("Edit profile","प्रोफ़ाइल बदलो"),24,TEXT,true));
+        TextView preview = labelRaw(nameOrInitial(user.optString("name","V")),26,DARK_ON_CYAN,true);
+
+        preview.setGravity(Gravity.CENTER);
+        preview.setBackground(rounded(CYAN,999));
+        LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(dp(96),dp(96));
+        size.gravity = Gravity.CENTER_HORIZONTAL;
+        card.addView(preview,size);
+        renderAvatar(preview,draftAvatar);
+        Button choose = bigButton(L("Choose photo","फ़ोटो चुनो"),CARD2,CYAN);
+        choose.setOnClickListener(v -> {
+            try {
+                startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"),PROFILE_PHOTO);
+            } catch (RuntimeException missing) { toast(L("Photo picker unavailable","फ़ोटो नहीं खुली")); }
+        });
+        preview.setOnClickListener(v -> choose.performClick());
+        card.addView(choose);
+        Button remove = bigButton(L("Use initials","नाम का पहला अक्षर"),CARD2,TEXT);
+        remove.setOnClickListener(v -> {
+            profileGeneration++;
+            profileSave.setEnabled(true);
+            draftAvatar = "";
+            preview.setBackground(rounded(CYAN,999));
+            preview.setText(nameOrInitial(user.optString("name","V")));
+        });
+        card.addView(remove);
+        card.addView(labelRaw(store.sessionEmail(),14,MUTED,false));
+        EditText field = inputField(L("Display name","दिखने वाला नाम"),false,false);
+        field.setText(user.optString("name",""));
+        card.addView(field);
+        Button save = bigButton(L("Save profile","प्रोफ़ाइल सेव करो"),CYAN,DARK_ON_CYAN);
+        save.setOnClickListener(v -> {
+            String name = field.getText().toString().trim();
+            if (name.isEmpty() || name.length()>60) { field.setError(L("Use 1–60 characters","१ से ६० अक्षर लिखो")); return; }
+            final String email = store.sessionEmail(), token = googleAccessToken(), photo = draftAvatar;
+            final int epoch = accountEpoch;
+            save.setEnabled(false);
+            new Thread(() -> {
+                JSONObject result = null;
+                try {
+                    result = httpJsonWithAuth(API+"profile","POST",
+                            new JSONObject().put("name",name).put("avatar",photo).toString(),token);
+                } catch (Exception ignored) {}
+                final JSONObject r = result;
+                ui.post(() -> {
+                    if (accountEpoch != epoch || !email.equals(store.sessionEmail())) return;
+                    save.setEnabled(true);
+                    if (r != null && r.optBoolean("durable") && email.equalsIgnoreCase(r.optString("email"))
+                            && store.applyProfile(email,r.optJSONObject("profile"))) {
+                        if (preview == avatarPreview && preview.isAttachedToWindow()) back.run();
+                        speakEssential(L("Profile saved","प्रोफ़ाइल सेव हो गई।"));
+                    } else {
+                        toast(L("Not saved. Check your sign-in and retry.","सेव नहीं हुआ। साइन-इन जाँचकर फिर कोशिश करो।"));
+                        if (r != null && r.optInt("_http_status")==401) clearGoogleToken();
+                    }
+                });
+            },"profile-save").start();
+        });
+        card.addView(save);
+        Button cancel = bigButton(Lang.t("back"),CARD,TEXT);
+        cancel.setOnClickListener(v -> back.run());
+        card.addView(cancel);
+        setScreen(card,true);
+        avatarPreview = preview;
+        profileSave = save;
+        backAction = back;
+    }
+    private void loadProfilePhoto(Uri uri) {
+        final TextView preview = avatarPreview;
+        if (preview == null || editingProfileEpoch != accountEpoch) return;
+        final int id = ++profileGeneration;
+        profileSave.setEnabled(false);
+        new Thread(() -> {
+            try {
+                android.graphics.BitmapFactory.Options opt = new android.graphics.BitmapFactory.Options();
+                opt.inJustDecodeBounds = true;
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    android.graphics.BitmapFactory.decodeStream(in,null,opt);
+                }
+                if (opt.outWidth<1 || opt.outHeight<1) throw new java.io.IOException();
+                opt.inJustDecodeBounds = false;
+                opt.inSampleSize = 1;
+                while (Math.max(opt.outWidth,opt.outHeight)/opt.inSampleSize>512) opt.inSampleSize*=2;
+                Bitmap image;
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    image = android.graphics.BitmapFactory.decodeStream(in,null,opt);
+                }
+                if (image == null) throw new java.io.IOException();
+                Bitmap thumb = android.media.ThumbnailUtils.extractThumbnail(image,192,192);
+                java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                if (!thumb.compress(Bitmap.CompressFormat.JPEG,82,out) || out.size()>49152) throw new java.io.IOException();
+                String jpg = android.util.Base64.encodeToString(out.toByteArray(),android.util.Base64.NO_WRAP);
+                ui.post(() -> {
+                    if (id!=profileGeneration || preview!=avatarPreview || editingProfileEpoch!=accountEpoch) return;
+                    draftAvatar = jpg;
+                    renderAvatar(preview,jpg);
+                });
+            } catch (Exception bad) { ui.post(() -> toast(L("Choose a different photo","कोई दूसरी फ़ोटो चुनो"))); }
+            finally { ui.post(() -> {
+                if (preview == avatarPreview && id == profileGeneration) profileSave.setEnabled(true);
+            }); }
+        },"avatar-thumbnail").start();
+    }
     private void showAccount() { showAccount(this::showHome); }
     private void showAccount(Runnable backTo) {
         final Runnable safeBack = backTo != null ? backTo : this::showHome;
@@ -4261,6 +4361,7 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(dp(64), dp(64));
             avLp.gravity = Gravity.CENTER_HORIZONTAL;
             av.setLayoutParams(avLp);
+            renderAvatar(av,user.optString("avatar",""));
             c.addView(av);
             space(c, 12);
             TextView nm = labelRaw(uName.isEmpty() ? uEmail : uName, 20, TEXT, true);
@@ -4294,6 +4395,11 @@ public class MainActivity extends Activity {
                 badges.addView(role);
             }
             c.addView(badges);
+            Button edit = bigButton(hasValidGoogleToken() ? L("Edit profile","प्रोफ़ाइल बदलो")
+                    : L("Verify with Google for profile and roles","प्रोफ़ाइल और रोल के लिए Google से जुड़ो"), CARD2,CYAN);
+            for (View target : new View[]{edit,av,nm,em})
+                target.setOnClickListener(v -> showProfileEditor(() -> showAccount(safeBack)));
+            c.addView(edit);
             l.addView(c);
         }
         space(l, 14);
@@ -4334,6 +4440,7 @@ public class MainActivity extends Activity {
         back.setOnClickListener(v -> safeBack.run());
         l.addView(back);
         setScreen(l, true);
+        refreshAccountView = () -> refreshInPlace(() -> showAccount(safeBack));
         backAction = safeBack;
     }
 
@@ -4793,7 +4900,7 @@ public class MainActivity extends Activity {
         sessionStartedAt = System.currentTimeMillis();
         lines = newLines;
         lockedTakes = new boolean[lines.size()];
-        reviewingNumberedFinal = false; replacementNote = null;
+        reviewingNumberedFinal = false; replacementNote = null; finalRetakeSlot = -1; sessionProduced = false;
         undoTakeBackup = null; undoTakeIndex = -1;
         takes = new File[lines.size()];
         failCounts = new int[lines.size()];
@@ -5038,6 +5145,10 @@ public class MainActivity extends Activity {
         return n;
     }
     private void showStudio() {
+        if (finalRetakeSlot >= 0 && finalRetakeSlot < lines.size()) {
+            current = finalRetakeSlot;
+            retakeMode = true;
+        }
         currentTab = "home";
         stopPlayer();
         if (lines.isEmpty() || current >= lines.size()) { showHome(); return; }
@@ -5063,7 +5174,8 @@ public class MainActivity extends Activity {
         JSONObject stUser = store.currentUser();
         String stName = stUser != null ? stUser.optString("name", "") : "";
         Button exitTop = new Button(this);
-        exitTop.setText("✕  " + L("Exit Script", "बाहर निकलो"));
+        boolean fromFinal = finalRetakeSlot >= 0 || reviewingNumberedFinal;
+        exitTop.setText(fromFinal ? L("‹ Download", "‹ डाउनलोड") : "✕  " + L("Exit Script", "बाहर निकलो"));
         exitTop.setTextSize(13.5f);
         exitTop.setTextColor(Color.parseColor("#FCA5A5"));
         exitTop.setTypeface(sans(true));
@@ -5077,9 +5189,11 @@ public class MainActivity extends Activity {
         exitTop.setSoundEffectsEnabled(false);
         exitTop.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)));
-        attachClickFeedback(exitTop, L("Exit script", "स्क्रिप्ट से बाहर"));
+        attachClickFeedback(exitTop, exitTop.getText().toString());
         exitTop.setOnClickListener(v -> {
-            if (!recording && !checking) confirmExitScript();
+            if (recording || checking || savingTake) return;
+            if (fromFinal) { clearPendingTakeAndVerdict(); showFinal(); }
+            else confirmExitScript();
         });
         top.addView(exitTop);
         View topSpace2 = new View(this);
@@ -5809,6 +5923,7 @@ public class MainActivity extends Activity {
                     if (recording || checking) return;
                     stopPlayer();
                     fullRetakeIndex = -1;
+                    sessionProduced = false;
                     saveSessionState();
                     mergeAndShowFinal();
                 });
@@ -5953,7 +6068,7 @@ public class MainActivity extends Activity {
                                     if (idx >= fullTakes.size() || !tf.equals(fullTakes.get(idx))) return;
                                     rememberFullEdit(idx, null);
                                     fullTakes.remove(idx);
-                                    reviewingNumberedFinal = false; // Produce again after a structural edit.
+                                    sessionProduced = reviewingNumberedFinal = false; // Produce again after a structural edit.
                                     takes[0] = fullTakes.isEmpty() ? null : fullTakes.get(fullTakes.size() - 1);
                                     if (fullRetakeIndex == idx) fullRetakeIndex = -1;
                                     else if (fullRetakeIndex > idx) fullRetakeIndex--;
@@ -6215,7 +6330,7 @@ public class MainActivity extends Activity {
 
         space(more, 14);
         more.addView(label(L("SCRIPT & MIC", "स्क्रिप्ट और माइक"), 12, CYAN, true));
-        if (!fullMultiHdr && !practiceMode) {
+        if (!fullMultiHdr && !practiceMode && finalRetakeSlot < 0) {
             more.addView(rowButton("📋", Lang.t("my_lines"),
                     L("Listen to all lines", "सारी लाइनें सुनो"), this::showMyLines));
             more.addView(rowButton("✂", Lang.t("edit_lines"),
@@ -6564,6 +6679,7 @@ public class MainActivity extends Activity {
             JSONArray locks = new JSONArray();
             for (boolean locked : lockedTakes) locks.put(locked);
             o.put("locked_takes", locks);
+            o.put("finished", sessionProduced);
             o.put("full_mode", numberedSession);
             o.put("full_take_counter", fullTakeCounter);
             JSONArray fta = new JSONArray();
@@ -7546,6 +7662,7 @@ public class MainActivity extends Activity {
                         savedNum = fullTakes.size();
                     }
                     fullRetakeIndex = -1;
+                    sessionProduced = false;
                     if (takes.length > 0) takes[0] = take;
                     saveSessionState();
                     playSfx("save");
@@ -7860,11 +7977,13 @@ public class MainActivity extends Activity {
             replacementNote = L("Line ", "लाइन ") + (current + 1) + L(" replaced", " बदल गई")
                     + (lastMatchPct >= 0 ? " · " + lastMatchPct + "% · " + lastHeard : "");
         }
+        sessionProduced = false;
         takes[current] = pendingTakeFile;
     }
     private void advance() {
         clearPendingTakeAndVerdict();
-        if (retakeMode) {
+        if (retakeMode || finalRetakeSlot >= 0) {
+            finalRetakeSlot = -1;
             retakeMode = false;
             saveSessionState();
             mergeAndShowFinal();
@@ -7951,6 +8070,8 @@ public class MainActivity extends Activity {
                     if (savedHistory) prefs.edit().putLong("last_final_at", System.currentTimeMillis()).apply();
                     else toast(L("History copy failed. Download this track now.", "कॉपी सेव नहीं हुई। अभी डाउनलोड करो।"));
                     store.recordVoiceoverDone();
+                    sessionProduced = true;
+                    saveSessionState();
                     showFinal();
                     if (replacementNote != null) {
                         speakEssential(replacementNote + L(". Preview or download.", "। सुनो या डाउनलोड करो।"));
@@ -8063,6 +8184,7 @@ public class MainActivity extends Activity {
         toast(msg);
     }
     private void showFinal() {
+        finalRetakeSlot = -1;
         retakeMode = reviewingNumberedFinal = false;
         fullRetakeIndex = -1;
         currentTab = "home";
@@ -8129,6 +8251,7 @@ public class MainActivity extends Activity {
                     File restored = newLineTake(uIdx);
                     copyFile(undoTakeBackup, restored);
                     replacementNote = null;
+                    sessionProduced = false;
                     takes[uIdx] = restored;
                     saveSessionState();
                     undoTakeBackup = null; undoTakeIndex = -1;
@@ -8204,6 +8327,7 @@ public class MainActivity extends Activity {
                 }
                 stopPlayer();
                 clearPendingTakeAndVerdict();
+                finalRetakeSlot = idx;
                 current = idx;
                 retakeMode = true;
                 speak("लाइन " + (idx + 1) + " फिर से बोलो। पुरानी रिकॉर्डिंग तब तक सुरक्षित है।");
@@ -8782,7 +8906,7 @@ public class MainActivity extends Activity {
                             15, MUTED, false));
                     LinearLayout row = new LinearLayout(this);
                     row.setOrientation(LinearLayout.HORIZONTAL);
-                    Button cont = smallButton("▶ " + L("Continue", "जारी रखो"));
+                    Button cont = smallButton("▶ " + (o.optBoolean("finished") ? L("Download", "डाउनलोड") : L("Continue", "जारी रखो")));
                     cont.setOnClickListener(v -> restoreSession(o));
                     Button discard = smallButton("🗑 " + L("Delete", "हटाओ"));
                     discard.setOnClickListener(v -> confirm(L("Delete saved recording?", "अधूरी रिकॉर्डिंग हटाएँ?"),
@@ -8911,7 +9035,7 @@ public class MainActivity extends Activity {
             lines = new ArrayList<>();
             for (int i = 0; i < la.length(); i++) lines.add(la.optString(i, ""));
             JSONArray ta = o.optJSONArray("takes");
-            reviewingNumberedFinal = false; replacementNote = null;
+            reviewingNumberedFinal = false; replacementNote = null; finalRetakeSlot = -1; sessionProduced = false;
             undoTakeBackup = null; undoTakeIndex = -1;
             takes = new File[lines.size()];
             lockedTakes = new boolean[lines.size()];
@@ -8951,6 +9075,12 @@ public class MainActivity extends Activity {
             clearPendingTakeAndVerdict();
             current = Math.max(0, Math.min(o.optInt("current", 0), lines.size() - 1));
             retakeMode = false; practiceMode = false;
+            boolean intact = numberedSession ? !fullTakes.isEmpty() && fta != null && fullTakes.size() == fta.length() : allTakesDone();
+            if (intact && o.optBoolean("finished", true) && finalFile().isFile()) {
+                sessionProduced = true;
+                showFinal();
+                return;
+            }
             speak(L("Session restored. Continuing at line " + (current + 1) + ".",
                     "अधूरी रिकॉर्डिंग वापस आ गई। लाइन " + (current + 1) + " से जारी रखो।"));
             showStudio();
@@ -9132,6 +9262,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == PROFILE_PHOTO) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) loadProfilePhoto(data.getData());
+            return;
+        }
         if (requestCode == REQ_PICK_SCREENSHOT && resultCode == RESULT_OK && data != null && data.getData() != null) {
             final Uri uri = data.getData();
             final int epoch = accountEpoch;
@@ -11569,6 +11703,7 @@ public class MainActivity extends Activity {
         back.setOnClickListener(v -> returnTo.run());
         l.addView(back);
         setScreen(l, true);
+        refreshAccountView = () -> refreshInPlace(this::showSettings);
         backAction = returnTo;
         guide("settings", L("Settings. Choose Mic and Recording, Voice and Language, Tutorial, or Account.",
                 "सेटिंग खुल गई। माइक, आवाज़ और भाषा, ट्यूटोरियल या अकाउंट चुनें।"));
@@ -12023,35 +12158,48 @@ public class MainActivity extends Activity {
         setScreen(rl, true);
         backAction = this::showOwnerGate;
     }
+    private void publishSetting(String setting, boolean enabled, Button button) {
+        if (!requireOwnerUnlocked()) return;
+        if (!hasValidGoogleToken()) { startGoogleSignIn(); return; }
+        final String token = googleAccessToken();
+        final int epoch = accountEpoch;
+        button.setEnabled(false);
+        new Thread(() -> {
+            JSONObject result = null;
+            try {
+                result = httpJsonWithAuth(API+"admin/config","POST",
+                        new JSONObject().put(setting,enabled).toString(),token);
+            } catch (Exception ignored) {}
+            final JSONObject r = result;
+            ui.post(() -> {
+                if (epoch != accountEpoch || !store.isOwner()) return;
+                button.setEnabled(true);
+                if (r != null && r.optBoolean("durable") && r.optBoolean("ok")) {
+                    configRequest++;
+                    if ("maintenance".equals(setting)) { store.setMaintenance(enabled); serverMaintenance = enabled; }
+                    else store.setSignupsOn(enabled);
+                    if (button.isAttachedToWindow()) refreshInPlace(this::showOwnerControl);
+                    speakEssential(L("Server settings saved","सर्वर पर सेटिंग सेव हो गई।"));
+                } else toast(L("Server did not save this setting. Retry.","सर्वर पर सेव नहीं हुआ। फिर कोशिश करो।"));
+            });
+        },"owner-config").start();
+    }
     private void showOwnerControl() {
         if (!requireOwnerUnlocked()) return;
         LinearLayout l = column();
         l.addView(label("👑 Owner Control Center", 24, TEXT, true));
         space(l, 6);
-        l.addView(label("पूरा कंट्रोल तुम्हारे पास है। सर्वर लगने पर यही कंट्रोल सब फोन पर चलेगा।",
+        l.addView(label("सेटिंग बदलने के लिए सर्वर से पुष्टि ज़रूरी है।",
                 14.5f, MUTED, false));
         Button maint = bigButton(store.maintenance()
                 ? "🛠 Maintenance: ON\nदूसरे यूज़र को ऐप बंद दिखेगा"
                 : "🛠 Maintenance: OFF", CARD, TEXT);
-        maint.setOnClickListener(v -> {
-            boolean nxt = !store.maintenance();
-            store.setMaintenance(nxt);
-            playToggleSfx(nxt);
-            speak(nxt ? "मेंटेनेंस चालू। दूसरे यूज़र को ऐप बंद दिखेगा।"
-                    : "मेंटेनेंस बंद। ऐप सबके लिए खुला है।");
-            refreshInPlace(this::showOwnerControl);
-        });
+        maint.setOnClickListener(v -> publishSetting("maintenance", !store.maintenance(), maint));
         l.addView(maint);
         Button signups = bigButton(store.signupsOn()
                 ? "✚ Sign-ups: ON\nनए अकाउंट बन सकते हैं"
                 : "✚ Sign-ups: OFF", CARD, TEXT);
-        signups.setOnClickListener(v -> {
-            boolean nxt = !store.signupsOn();
-            store.setSignupsOn(nxt);
-            playToggleSfx(nxt);
-            speak(nxt ? "नए अकाउंट चालू।" : "नए अकाउंट बंद।");
-            refreshInPlace(this::showOwnerControl);
-        });
+        signups.setOnClickListener(v -> publishSetting("signups", !store.signupsOn(), signups));
         l.addView(signups);
         l.addView(rowButton("💬", L("Help Center Inbox", "हेल्प सेंटर इनबॉक्स"), L("User feedback & screenshots", "यूज़र फीडबैक और स्क्रीनशॉट"),
                 () -> showOwnerSupport(this::showOwnerControl, "")));
@@ -12086,8 +12234,8 @@ public class MainActivity extends Activity {
                 }));
         l.addView(rowButtonIcon("refresh", CYAN, Color.parseColor("#112C45"),
                 L("Update Popup Control", "अपडेट पॉपअप सेटिंग"),
-                L("Edit updateMessage, updateUrl, playStoreUrl & forceUpdate",
-                    "मैसेज, APK लिंक, Play Store लिंक और Force Update बदलो"),
+                L("Publish a signed APK link and release notes",
+                    "साइन किए APK का लिंक और संदेश प्रकाशित करो"),
                 () -> {
                     showOwnerVersionConfig();
                     syncVersionConfigFromServer(() -> {
@@ -12225,9 +12373,7 @@ public class MainActivity extends Activity {
                 if (store.isPremium(email)) {
                     Button revoke = compactButton("✕ प्रीमियम हटाओ");
                     revoke.setOnClickListener(v -> confirm("प्रीमियम हटाएँ?", email + " से प्रीमियम हट जाएगा।", () -> {
-                        store.revokePremium(email);
-                        speak("प्रीमियम हट गया।");
-                        showOwnerUsers();
+                        pushServerPremium(email,0,false,true);
                     }));
                     c.addView(revoke);
                 }
@@ -12277,9 +12423,7 @@ public class MainActivity extends Activity {
                 b.setOnClickListener(v -> {
                     String e = email.getText().toString().trim();
                     if (!isValidEmail(e)) { speak("पहले सही ईमेल लिखो।"); return; }
-                    store.activatePremium(e, m, false);
                     pushServerPremium(e, m, false, false);
-                    speak("प्रीमियम चालू हो गया।");
                 });
                 l.addView(b);
             }
@@ -12289,9 +12433,7 @@ public class MainActivity extends Activity {
             life.setOnClickListener(v -> {
                 String e = email.getText().toString().trim();
                 if (!isValidEmail(e)) { speak("पहले सही ईमेल लिखो।"); return; }
-                store.activatePremium(e, 0, true);
                 pushServerPremium(e, 0, true, false);
-                speak("लाइफटाइम प्रीमियम चालू हो गया।");
             });
             l.addView(life);
         }
@@ -12301,9 +12443,7 @@ public class MainActivity extends Activity {
                 String e = email.getText().toString().trim();
                 if (!isValidEmail(e)) { speak("पहले सही ईमेल लिखो।"); return; }
                 confirm("प्रीमियम हटाएँ?", e + " से प्रीमियम हट जाएगा।", () -> {
-                    store.revokePremium(e);
                     pushServerPremium(e, 0, false, true);
-                    speak("प्रीमियम हट गया।");
                 });
             });
             l.addView(revoke);
@@ -12321,10 +12461,12 @@ public class MainActivity extends Activity {
     }
     private void pushServerPremium(String email, int months, boolean lifetime, boolean revoke) {
         if (!hasValidGoogleToken()) {
-            toast(L("Saved locally — sign in with Google to sync globally.",
-                    "लोकल सेव — सभी फोन पर सिंक के लिए Google साइन-इन करो।"));
+            toast(L("Sign in with Google to save.",
+                    "सेव करने के लिए Google साइन-इन करो।"));
+            startGoogleSignIn();
             return;
         }
+        final int epoch = accountEpoch;
         final String gTok = googleAccessToken();
         new Thread(() -> {
             try {
@@ -12335,7 +12477,10 @@ public class MainActivity extends Activity {
                 req.put("revoke", revoke);
                 JSONObject r = httpJsonWithAuth(ADMIN_PREMIUM_ENDPOINT, "POST", req.toString(), gTok);
                 int code = r.optInt("_http_status", 0);
-                if (code == 200 && r.optBoolean("ok", false)) {
+                if (epoch != accountEpoch) return;
+                if (code == 200 && r.optBoolean("ok", false) && r.optBoolean("durable")) {
+                    if (revoke) store.revokePremium(email);
+                    else store.activatePremium(email,months,lifetime);
                     ui.post(() -> toast(revoke
                             ? L("Premium revoked globally ✓", "प्रीमियम हर फोन से हट गया ✓")
                             : L("Premium synced globally ✓", "प्रीमियम हर फोन पर चालू ✓")));
@@ -12350,8 +12495,8 @@ public class MainActivity extends Activity {
                             "सर्वर अपडेट नहीं हुआ (" + code + ")।")));
                 }
             } catch (Exception e) {
-                ui.post(() -> toast(L("Offline — saved locally only.",
-                        "ऑफ़लाइन — सिर्फ़ इस फोन पर सेव।")));
+                ui.post(() -> toast(L("Could not save. Retry.",
+                        "सेव नहीं हुआ। फिर कोशिश करो।")));
             }
         }).start();
     }
@@ -12365,6 +12510,8 @@ public class MainActivity extends Activity {
             return;
         }
         final String gTok = googleAccessToken();
+        final int epoch = accountEpoch;
+        final View origin = screenScroll;
         new Thread(() -> {
             try {
                 JSONObject req = new JSONObject();
@@ -12378,9 +12525,11 @@ public class MainActivity extends Activity {
                     req.put("max_premium_months", maxMonths);
                 }
                 JSONObject r = httpJsonWithAuth(ADMIN_MANAGERS_ENDPOINT, "POST", req.toString(), gTok);
+                if (epoch != accountEpoch) return;
                 int code = r.optInt("_http_status", 0);
-                if (code == 200 && r.optBoolean("ok", false)) {
+                if (code == 200 && r.optBoolean("ok", false) && r.optBoolean("durable")) {
                     applyStaffListResponse(r);
+                    staffEditorEmail = "";
                     boolean dur = r.optBoolean("durable", false);
                     int cnt;
                     synchronized (staffRolesCache) { cnt = staffRolesCache.size(); }
@@ -12395,7 +12544,7 @@ public class MainActivity extends Activity {
                         toast("remove".equals(action)
                                 ? L("Removed globally ✓", "हर फोन से हट गया ✓")
                                 : L("Saved & synced globally ✓", "सेव होकर हर फोन पर सिंक ✓"));
-                        if (refreshUi != null) refreshInPlace(refreshUi);
+                        if (refreshUi != null && origin == screenScroll && epoch == accountEpoch) refreshInPlace(refreshUi);
                     });
                 } else if (code == 401) {
                     clearGoogleToken();
@@ -12403,21 +12552,21 @@ public class MainActivity extends Activity {
                             "Google सेशन समाप्त — सिंक के लिए फिर साइन-इन करो।");
                     ui.post(() -> {
                         toast(managersSyncStatus);
-                        if (refreshUi != null) refreshInPlace(refreshUi);
+                        if (refreshUi != null && origin == screenScroll && epoch == accountEpoch) refreshInPlace(refreshUi);
                     });
                 } else if (code == 403) {
                     String err = r.optString("error", "forbidden");
                     managersSyncStatus = L("Not allowed: " + err, "अनुमति नहीं: " + err);
                     ui.post(() -> {
                         toast(managersSyncStatus);
-                        if (refreshUi != null) refreshInPlace(refreshUi);
+                        if (refreshUi != null && origin == screenScroll && epoch == accountEpoch) refreshInPlace(refreshUi);
                     });
                 } else if (code == 404 || code == 405) {
                     managersSyncStatus = L("Deploy updated web/_worker.js on Cloudflare Pages first.",
                             "पहले नया web/_worker.js Cloudflare Pages पर डिप्लॉय करो।");
                     ui.post(() -> {
                         toast(managersSyncStatus);
-                        if (refreshUi != null) refreshInPlace(refreshUi);
+                        if (refreshUi != null && origin == screenScroll && epoch == accountEpoch) refreshInPlace(refreshUi);
                     });
                 } else {
                     String err = r.optString("error", "server_error");
@@ -12435,7 +12584,7 @@ public class MainActivity extends Activity {
             if (android.os.Build.VERSION.SDK_INT >= 28) return (int) pi.getLongVersionCode();
             return pi.versionCode;
         } catch (Exception e) {
-            return 50;
+            return 51;
         }
     }
     private void checkForAppUpdate(boolean forceRecheck) {
@@ -12464,7 +12613,7 @@ public class MainActivity extends Activity {
                 String msgHi = r.optString("updateMessageHi", r.optString("updateMessage", ""));
                 String msgEn = r.optString("updateMessageEn", r.optString("updateMessage", ""));
                 String msg = UpdateLogic.pickMessage(isHi, msgHi, msgEn, r.optString("updateMessage", ""));
-                String playUrl = r.optString("playStoreUrl", "");
+                String playUrl = "";
                 String apkUrl = r.optString("updateUrl", "");
                 int deferredVc = prefs.getInt("update_later_vc", -1);
                 long deferredAt = prefs.getLong("update_later_at_ms", 0L);
@@ -12477,7 +12626,7 @@ public class MainActivity extends Activity {
                 }
                 final boolean forced = (act == UpdateLogic.Action.FORCE);
                 ui.post(() -> {
-                    if (epoch != accountEpoch || recording || checking || mixing.get()) { updateCheckDone = false; return; }
+                    if (epoch != accountEpoch || !online.allowed() || recording || checking || mixing.get()) { updateCheckDone = false; return; }
                     forceUpdateBlocking = forced;
                     if (isFinishing() || isDestroyed()) return;
                     showUpdatePopup(latestVc, msg, playUrl, apkUrl, forced);
@@ -12486,9 +12635,7 @@ public class MainActivity extends Activity {
         }).start();
     }
     private void showUpdatePopup(int latestVc, String message, String playUrl, String apkUrl, boolean forced) {
-        if (updateDialog != null && updateDialog.isShowing()) {
-            try { updateDialog.dismiss(); } catch (Exception ignored) {}
-        }
+        if (updateDialog != null && updateDialog.isShowing()) return;
         String title = L("New update available", "नया update आया है");
         String bodyText = message + "\n\n" + L("Version 1.0 · Build " + latestVc,
                 "वर्ज़न 1.0 · बिल्ड " + latestVc);
@@ -12537,6 +12684,7 @@ public class MainActivity extends Activity {
             subRow.addView(sp);
             Button laterBtn = compactButton(L("Later", "बाद में"));
             laterBtn.setOnClickListener(v -> {
+                if (!updateBtn.isEnabled()) return;
                 prefs.edit().putInt("update_later_vc", latestVc)
                         .putLong("update_later_at_ms", System.currentTimeMillis()).apply();
                 if (updateDialog != null) updateDialog.dismiss();
@@ -12545,7 +12693,9 @@ public class MainActivity extends Activity {
         }
         box.addView(subRow);
 
-        AlertDialog.Builder b = new AlertDialog.Builder(this).setView(box);
+        ScrollView updateScroll = new ScrollView(this);
+        updateScroll.addView(box);
+        AlertDialog.Builder b = new AlertDialog.Builder(this).setView(updateScroll);
         AlertDialog dlg = b.create();
         dlg.setCancelable(!forced);
         dlg.setCanceledOnTouchOutside(!forced);
@@ -12553,17 +12703,10 @@ public class MainActivity extends Activity {
             dlg.setOnKeyListener((d, code, ev) -> code == android.view.KeyEvent.KEYCODE_BACK);
         }
         updateBtn.setOnClickListener(v -> {
-            if (UpdateLogic.isValidPlayUrl(playUrl)) {
-                try {
-                    Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(playUrl.trim()));
-                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(i);
-                } catch (Exception e) {
-                    toast(L("Could not open Play Store.", "Play Store नहीं खुल सका।"));
-                }
-                return;
-            }
+            if (!online.allowed()) return;
             if (UpdateLogic.isValidHttpsApkUrl(apkUrl)) {
+                dlg.setCancelable(false);
+                dlg.setCanceledOnTouchOutside(false);
                 updateBtn.setEnabled(false);
                 progWrap.setVisibility(View.VISIBLE);
                 pctText.setText(L("Starting download… 0%", "डाउनलोड शुरू हो रहा है… 0%"));
@@ -12618,7 +12761,7 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             File sharesDir = new File(getCacheDir(), "shares");
             if (!sharesDir.exists()) sharesDir.mkdirs();
-            File part = new File(sharesDir, "VoiceOverFlow-vc" + latestVc + ".apk.part");
+            File part = new File(sharesDir, "VoiceOverFlow-vc" + latestVc + ".partial.apk");
             File dest = new File(sharesDir, "VoiceOverFlow-vc" + latestVc + ".apk");
             HttpURLConnection c = null;
             try {
@@ -12643,6 +12786,7 @@ public class MainActivity extends Activity {
                 }
                 if (code != 200) throw new Exception("HTTP " + code);
                 long total = c.getContentLengthLong();
+                if (total > UpdateLogic.MAX_BYTES) throw new Exception("APK too large");
                 long readTotal = 0;
                 int lastPct = -2;
                 long lastUiAt = 0;
@@ -12660,9 +12804,10 @@ public class MainActivity extends Activity {
                         }
                         out.write(buf, 0, n);
                         readTotal += n;
+                        if (readTotal > UpdateLogic.MAX_BYTES) throw new Exception("APK too large");
                         int pct = UpdateLogic.computePercent(readTotal, total);
                         long now = System.currentTimeMillis();
-                        if (pct != lastPct && (now - lastUiAt >= 200L || pct == 100 || pct - lastPct >= 2)) {
+                        if ((pct < 0 || pct != lastPct) && (now - lastUiAt >= 200L || pct == 100 || pct - lastPct >= 2)) {
                             lastPct = pct;
                             lastUiAt = now;
                             final int fPct = pct;
@@ -12679,24 +12824,38 @@ public class MainActivity extends Activity {
                         }
                     }
                 }
-                if (readTotal < 100_000L || !UpdateLogic.isZipMagic(head, headLen)) {
+                if (!UpdateLogic.validDownload(readTotal, total, head, headLen)) {
                     part.delete();
                     throw new Exception("Downloaded file is not a valid APK");
                 }
-                if (dest.exists()) dest.delete();
+                PackageManager pm = getPackageManager();
+                android.content.pm.PackageInfo candidate = pm.getPackageArchiveInfo(
+                        part.getAbsolutePath(), PackageManager.GET_SIGNATURES);
+                android.content.pm.PackageInfo installed = pm.getPackageInfo(
+                        getPackageName(), PackageManager.GET_SIGNATURES);
+                if (candidate == null || !UpdateLogic.validRelease(getPackageName(), candidate.packageName,
+                        currentVersionCode(), latestVc, android.os.Build.VERSION.SDK_INT >= 28
+                                ? candidate.getLongVersionCode() : candidate.versionCode,
+                        installed.signatures != null && installed.signatures.length > 0
+                                && Arrays.equals(installed.signatures, candidate.signatures))) {
+                    throw new Exception("Wrong app, build or signing certificate");
+                }
                 if (!part.renameTo(dest)) {
                     throw new Exception("Could not finalize APK file");
                 }
-                Intent installIntent = buildInstallIntent(dest);
-                notifyUpdateProgress(100,
-                        L("Download complete — tap to install", "डाउनलोड पूरा — इंस्टॉल करने के लिए दबाओ"),
-                        true, installIntent);
+                String ready = L("Download verified · 100%", "डाउनलोड पूरा और जाँच सफल · 100%");
+                notifyUpdateProgress(100, ready, true, null);
                 ui.post(() -> {
                     pb.setIndeterminate(false);
                     pb.setProgress(100);
-                    pctText.setText(L("100% — Opening installer…", "100% — इंस्टॉल स्क्रीन खुल रही है…"));
+                    pctText.setText(ready);
+                    updateBtn.setText(L("Install", "इंस्टॉल करो"));
+                    updateBtn.setOnClickListener(v -> {
+                        if (online.allowed()) launchApkInstall(dest);
+                    });
                     updateBtn.setEnabled(true);
-                    launchApkInstall(dest);
+                    if (!forced && updateDialog != null) updateDialog.setCancelable(true);
+                    speakEssential("डाउनलोड पूरा हो गया। इंस्टॉल दबाओ।");
                 });
             } catch (Exception e) {
                 part.delete();
@@ -12706,9 +12865,7 @@ public class MainActivity extends Activity {
                     updateBtn.setEnabled(true);
                     pctText.setText(L("Failed: " + errMsg, "फेल: " + errMsg));
                     toast(L("Download failed: " + errMsg, "डाउनलोड फेल: " + errMsg));
-                    if (!forced) {
-                        // User can retry or press Later
-                    }
+                    if (!forced && updateDialog != null) updateDialog.setCancelable(true);
                 });
             } finally {
                 if (c != null) c.disconnect();
@@ -12727,7 +12884,7 @@ public class MainActivity extends Activity {
     private void launchApkInstall(File apkFile) {
         if (apkFile == null || !apkFile.exists()) return;
         if (android.os.Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
-            pendingInstallApk = apkFile;
+
             new AlertDialog.Builder(this)
                     .setTitle(L("Allow installing updates", "अपडेट इंस्टॉल की इजाज़त दो"))
                     .setMessage(L("Turn on 'Allow from this source' in Android Settings, then come back to install the update.",
@@ -12736,6 +12893,7 @@ public class MainActivity extends Activity {
                         try {
                             Intent si = new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                                     Uri.parse("package:" + getPackageName()));
+                            pendingInstallApk = apkFile;
                             startActivity(si);
                         } catch (Exception e) {
                             toast(L("Could not open Settings.", "सेटिंग नहीं खुली।"));
@@ -12753,19 +12911,20 @@ public class MainActivity extends Activity {
     }
     private void syncVersionConfigFromServer(Runnable onDone) {
         if (verCfgBusy) return;
+        final View origin = screenScroll;
+        final int epoch = accountEpoch;
+        final String token = googleAccessToken();
         verCfgBusy = true;
         new Thread(() -> {
             try {
-                HttpURLConnection c = (HttpURLConnection) new URL(
-                        VERSION_CHECK_ENDPOINT + "?version=" + APP_VERSION
-                                + "&versionCode=" + currentVersionCode() + "&lang=hi").openConnection();
-                c.setConnectTimeout(7000);
-                c.setReadTimeout(7000);
-                JSONObject r = readJson(c);
-                c.disconnect();
-                if (r != null && r.optBoolean("ok", false)) {
+                JSONObject response = httpJsonWithAuth(ADMIN_VERSION_CONFIG_ENDPOINT, "GET", null, token);
+                if (epoch != accountEpoch) return;
+                JSONObject r = response.optJSONObject("config");
+                if (r == null || !response.optBoolean("ok")) {
+                    verCfgStatus = L("Could not load. Verify Google sign-in.", "Google साइन-इन जाँचो।");
+                } else {
                     verCfgPublished = r.optBoolean("updatePublished", false);
-                    int lv = r.optInt("latestVersionCode", 0);
+                    int lv = r.optInt("savedLatestVersionCode", 0);
                     verCfgLatest = lv > 0 ? lv : currentVersionCode();
                     verCfgMin = r.optInt("minSupportedVersionCode", 1);
                     verCfgUrl = r.optString("updateUrl", "");
@@ -12784,7 +12943,9 @@ public class MainActivity extends Activity {
             } finally {
                 verCfgBusy = false;
             }
-            if (onDone != null) ui.post(onDone);
+            if (onDone != null) ui.post(() -> {
+                if (epoch == accountEpoch && origin == screenScroll && ownerUnlocked) onDone.run();
+            });
         }).start();
     }
     private void showOwnerVersionConfig() { showOwnerVersionConfig(this::showOwnerControl); }
@@ -12838,11 +12999,6 @@ public class MainActivity extends Activity {
         urlEt.setText(verCfgUrl);
         l.addView(urlEt);
 
-        l.addView(label(L("Google Play URL (leave empty until live)", "Google Play लिंक (लाइव होने पर डालो)"), 13.5f, TEXT, true));
-        EditText playEt = inputField("https://play.google.com/store/apps/details?id=...", false, false);
-        playEt.setText(verCfgPlayUrl);
-        l.addView(playEt);
-
         Button forceBtn = bigButton(verCfgForce
                 ? "🔒 Force Update: ON (no Later button)"
                 : "🔓 Force Update: OFF (Later allowed)",
@@ -12855,7 +13011,7 @@ public class MainActivity extends Activity {
             verCfgMsgHi = hiEt.getText().toString();
             verCfgMsgEn = enEt.getText().toString();
             verCfgUrl = urlEt.getText().toString();
-            verCfgPlayUrl = playEt.getText().toString();
+
             refreshInPlace(() -> showOwnerVersionConfig(safeBack));
         });
         l.addView(forceBtn);
@@ -12872,18 +13028,13 @@ public class MainActivity extends Activity {
             String mHi = hiEt.getText().toString().trim();
             String mEn = enEt.getText().toString().trim();
             String uApk = urlEt.getText().toString().trim();
-            String uPlay = playEt.getText().toString().trim();
+            String uPlay = "";
             if (!uApk.isEmpty() && !UpdateLogic.isValidHttpsApkUrl(uApk)) {
                 toast(L("updateUrl must start with https://", "updateUrl https:// से शुरू होना चाहिए।"));
                 return;
             }
-            if (!uPlay.isEmpty() && !UpdateLogic.isValidPlayUrl(uPlay)) {
-                toast(L("Invalid Play Store URL.", "सही Play Store लिंक डालो।"));
-                return;
-            }
-            if (uApk.isEmpty() && uPlay.isEmpty()) {
-                toast(L("Add an APK https:// link or Play Store link before pushing an update.",
-                        "अपडेट पुश करने से पहले APK https:// लिंक या Play Store लिंक डालो।"));
+            if (uApk.isEmpty()) {
+                toast(L("Add the direct HTTPS link to the signed APK.", "साइन किए APK का सीधा HTTPS लिंक डालो।"));
                 return;
             }
             verCfgLatest = lvc; verCfgMin = mvc; verCfgMsgHi = mHi; verCfgMsgEn = mEn;
@@ -12902,14 +13053,9 @@ public class MainActivity extends Activity {
                     req.put("forceUpdate", verCfgForce);
                     JSONObject r = httpJsonWithAuth(ADMIN_VERSION_CONFIG_ENDPOINT, "POST", req.toString(), tok);
                     int code = r.optInt("_http_status", 0);
-                    if (code == 200 && r.optBoolean("ok", false)) {
+                    if (code == 200 && r.optBoolean("ok", false) && r.optBoolean("durable", false)) {
                         verCfgPublished = true;
-                        boolean dur = r.optBoolean("durable", false);
-                        verCfgStatus = dur
-                                ? L("Update PUBLISHED live ✓ (latest vc " + lvc + ")",
-                                    "अपडेट लाइव पुश हो गया ✓ (latest vc " + lvc + ")")
-                                : L("Saved (bind VOF_KV in Cloudflare for permanent storage)",
-                                    "सेव हुआ (स्थायी सेव के लिए VOF_KV जोड़ो)");
+                        verCfgStatus = L("Published build " + lvc, "बिल्ड प्रकाशित हुआ " + lvc);
                         ui.post(() -> {
                             toast(L("Update pushed live ✓", "अपडेट लाइव पुश हो गया ✓"));
                             refreshInPlace(() -> showOwnerVersionConfig(safeBack));
@@ -12947,7 +13093,7 @@ public class MainActivity extends Activity {
                     req.put("forceUpdate", false);
                     JSONObject r = httpJsonWithAuth(ADMIN_VERSION_CONFIG_ENDPOINT, "POST", req.toString(), tok);
                     int code = r.optInt("_http_status", 0);
-                    if (code == 200 && r.optBoolean("ok", false)) {
+                    if (code == 200 && r.optBoolean("ok", false) && r.optBoolean("durable")) {
                         verCfgPublished = false;
                         verCfgForce = false;
                         verCfgStatus = L("Update popup turned OFF — hidden from all users ✓",
@@ -13008,7 +13154,11 @@ public class MainActivity extends Activity {
         final Runnable safeBack = backTo != null ? backTo : (isOwnerActor ? this::showOwnerControl : this::showManagerPanel);
         final int actorMaxMo = isOwnerActor ? 12 : store.maxPremiumMonths();
         if (staffEditorMaxMonths > actorMaxMo) staffEditorMaxMonths = Math.max(1, actorMaxMo);
-        if (!isOwnerActor) staffEditorRole = "manager";
+        if (!isOwnerActor) {
+            staffEditorRole = "manager";
+            staffEditorPerms.retainAll(store.serverPermissions());
+            staffEditorMaxMonths = Math.min(staffEditorMaxMonths,store.maxPremiumMonths());
+        }
 
         if (hasValidGoogleToken() && System.currentTimeMillis() - lastManagersFetchMs > 8000L) {
             syncManagersFromServer(() -> refreshInPlace(() -> showOwnerManagers(safeBack)));
@@ -13163,7 +13313,7 @@ public class MainActivity extends Activity {
             }
             List<String> chosen = new ArrayList<>(staffEditorPerms);
             if ("admin".equals(staffEditorRole) && !chosen.contains("manage_staff")) chosen.add("manage_staff");
-            staffEditorEmail = "";
+            staffEditorEmail = e;
             mutateServerStaff("upsert", e, staffEditorRole, chosen, staffEditorMaxMonths, () -> showOwnerManagers(safeBack));
         });
         editor.addView(saveBtn);
@@ -13316,9 +13466,8 @@ public class MainActivity extends Activity {
     }
     private void showManagerPanel() {
         if (!store.isOwner() && !store.isManager()) { showHome(); return; }
-        if (store.serverEntitlementStale() && hasValidGoogleToken()) {
-            fetchEntitlementToken(false, () -> refreshInPlace(this::showManagerPanel));
-        }
+        if (store.serverEntitlementStale() && hasValidGoogleToken())
+            fetchEntitlementToken(false, null);
         LinearLayout l = column();
         l.addView(label("🛡 " + (store.isAdmin() ? L("Admin Panel", "एडमिन पैनल") : L("Manager Panel", "मैनेजर पैनल")), 24, TEXT, true));
         space(l, 6);
@@ -13362,6 +13511,7 @@ public class MainActivity extends Activity {
         back.setOnClickListener(v -> showHome());
         l.addView(back);
         setScreen(l, true);
+        refreshAccountView = () -> refreshInPlace(this::showManagerPanel);
         backAction = this::showHome;
     }
 

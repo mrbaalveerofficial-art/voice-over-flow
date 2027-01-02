@@ -52,10 +52,24 @@ public final class UpdateLogic {
         if (url == null) return false;
         String u = url.trim();
         if (!u.startsWith("https://") || u.length() < 12) return false;
-        String rest = u.substring(8);
-        int slash = rest.indexOf('/');
-        String host = slash >= 0 ? rest.substring(0, slash) : rest;
-        return !host.trim().isEmpty() && host.contains(".");
+        try {
+            java.net.URI uri = java.net.URI.create(u);
+            return uri.getHost() != null && uri.getHost().contains(".")
+                    && uri.getUserInfo() == null && uri.getFragment() == null;
+        } catch (IllegalArgumentException invalid) { return false; }
+    }
+
+    public static final long MAX_BYTES = 512L * 1024 * 1024;
+
+    public static boolean validDownload(long actual, long total, byte[] head, int len) {
+        return actual >= 100000 && actual <= MAX_BYTES && (total < 0 || actual == total)
+                && isZipMagic(head, len);
+    }
+
+    public static boolean validRelease(String installed, String candidate, int current,
+                                       int advertised, long downloaded, boolean sameSigner) {
+        return sameSigner && installed != null && installed.equals(candidate)
+                && advertised > current && advertised == downloaded;
     }
 
     /** Returns playStoreUrl when valid, else HTTPS updateUrl when valid, else "". */
@@ -85,8 +99,8 @@ public final class UpdateLogic {
     }
 
     public static boolean isZipMagic(byte[] firstBytes, int len) {
-        return firstBytes != null && len >= 4
+        return firstBytes != null && firstBytes.length >= 4 && len >= 4
                 && firstBytes[0] == 'P' && firstBytes[1] == 'K'
-                && (firstBytes[2] == 3 || firstBytes[2] == 5 || firstBytes[2] == 7);
+                && firstBytes[2] == 3 && firstBytes[3] == 4;
     }
 }
